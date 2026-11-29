@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.ResultReceiver;
+import android.os.SystemClock;
 import java.util.function.Consumer;
 
 /** Keeps the authenticated device connection alive while the system document picker covers the viewer. */
@@ -20,6 +21,7 @@ public final class ViewerFilePickerService extends Service {
     private static final String CHANNEL = "remotedesk-file-picker";
     private static final String READY = "ready";
     private static final int NOTIFICATION = 56570;
+    private static final long START_TIMEOUT_MS = 10_000;
     // Activity callbacks and service lifecycle callbacks run on the same main looper.
     private static int pickers;
     private static ViewerFilePickerService active;
@@ -27,11 +29,20 @@ public final class ViewerFilePickerService extends Service {
 
     static void acquire(Context context, Consumer<Boolean> onReady) {
         pickers++;
-        ResultReceiver ready = new ResultReceiver(new Handler(Looper.getMainLooper())) {
-            @Override protected void onReceiveResult(int result, Bundle ignored) { onReady.accept(result == 1); }
+        Handler main = new Handler(Looper.getMainLooper());
+        ResultReceiver ready = new ResultReceiver(main) {
+            private boolean delivered;
+            @Override protected void onReceiveResult(int result, Bundle ignored) {
+                if (delivered) return;
+                delivered = true;
+                main.removeCallbacksAndMessages(this);
+                onReady.accept(result == 1);
+            }
         };
+        main.postAtTime(() -> ready.send(0, null), ready, SystemClock.uptimeMillis() + START_TIMEOUT_MS);
         try {
-            context.startForegroundService(new Intent(context, ViewerFilePickerService.class).putExtra(READY, ready));
+            Intent start = new Intent(context, ViewerFilePickerService.class).putExtra(READY, ready);
+            if (context.startForegroundService(start) == null) ready.send(0, null);
         } catch (RuntimeException ex) {
             AndroidSessionLog.error("Could not start the document picker connection service.", ex);
             ready.send(0, null);

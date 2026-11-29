@@ -4065,7 +4065,7 @@ class LinuxHostSession:
                         self._write_control(
                             encode_clipboard_status(
                                 False,
-                                "Linux clipboard text is unavailable.",
+                                _clipboard_access_error(writing=False),
                             )
                         )
                     else:
@@ -4079,7 +4079,7 @@ class LinuxHostSession:
                             ok,
                             "Linux clipboard updated."
                             if ok
-                            else "Linux clipboard text write failed.",
+                            else _clipboard_access_error(writing=True),
                         )
                     )
                 elif operation.kind == CONTROL_CLIPBOARD_SNAPSHOT_REQUEST:
@@ -4094,7 +4094,7 @@ class LinuxHostSession:
                     if not getattr(self, "host_capabilities", 0) & CAPABILITY_CLIPBOARD_TEXT:
                         self._write_clipboard_snapshot_failure(operation.request_id, "此会话不允许读取剪贴板。")
                     elif text is None:
-                        self._write_clipboard_snapshot_failure(operation.request_id, "Linux 剪贴板暂不可读取。")
+                        self._write_clipboard_snapshot_failure(operation.request_id, _clipboard_access_error(writing=False))
                     else:
                         raw = text.encode("utf-8")
                         if len(raw) > MAX_CLIPBOARD_SNAPSHOT_UTF8_BYTES or len(text.encode("utf-16-le")) // 2 > MAX_CLIPBOARD_TEXT_CHARS:
@@ -5039,6 +5039,18 @@ def _read_clipboard_command_bounded(command: list[str], deadline: float,
             pass
 
 
+def _clipboard_access_error(*, writing: bool) -> str:
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+    helpers = ["xclip", "xsel"]
+    if wayland:
+        helpers.append("wl-copy" if writing else "wl-paste")
+    if not any(shutil.which(helper) for helper in helpers):
+        package = "wl-clipboard" if wayland else "xclip 或 xsel"
+        return f"被控 Linux 缺少剪贴板工具，请安装 {package} 后重试。"
+    action = "写入" if writing else "读取"
+    return f"无法{action}被控 Linux 的文字剪贴板，请检查图形会话后重试。"
+
+
 def read_clipboard_snapshot_text(is_active: Callable[[], bool] | None = None) -> str | None:
     """Bounded, read-only snapshot; None means unavailable, never empty success.
 
@@ -5048,52 +5060,60 @@ def read_clipboard_snapshot_text(is_active: Callable[[], bool] | None = None) ->
     """
     active = is_active or (lambda: True)
     deadline = time.monotonic() + 2.0
-    backends: list[tuple[list[str] | None, list[str]]] = []
-    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
-        backends.extend((
-            (["wl-paste", "--list-types"], ["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"]),
-            (None, ["wl-paste", "--no-newline", "--type", "text/plain"]),
-        ))
-    if shutil.which("xclip"):
-        backends.append((["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"],
-                         ["xclip", "-selection", "clipboard", "-o"]))
-    if shutil.which("xsel"):
-        backends.append((None, ["xsel", "-ob"]))
-    for targets_command, read_command in backends:
-        if targets_command is not None:
-            targets = _read_clipboard_command_bounded(targets_command, deadline, active, 16 * 1024)
-            if targets is not None:
-                formats = targets.decode("utf-8", errors="strict").casefold().splitlines()
-                text_available = any(value in ("utf8_string", "string", "text", "compound_text")
-                                     or value.startswith("text/plain") for value in formats)
-                if not text_available:
-                    return ""
-        raw = _read_clipboard_command_bounded(read_command, deadline, active, MAX_CLIPBOARD_SNAPSHOT_UTF8_BYTES)
-        if raw is None:
-            continue
-        text = raw.decode("utf-8", errors="strict")
+    def read(command, limit=MAX_CLIPBOARD_SNAPSHOT_UTF8_BYTES):
+        return _read_clipboard_command_bounded(command, deadline, active, limit)
+
+    def decode(raw, encoding):
+        text = raw.decode(encoding)
         if len(text.encode("utf-16-le")) // 2 > MAX_CLIPBOARD_TEXT_CHARS:
             raise ProtocolError("Clipboard snapshot text exceeds the character limit.")
         return text
+
+    backends = []
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        backends.append((["wl-paste", "--list-types"], ["wl-paste", "--no-newline", "--type"],
+                         ("text/plain;charset=utf-8", "text/plain")))
+    if shutil.which("xclip"):
+        command = ["xclip", "-selection", "clipboard", "-o", "-t"]
+        backends.append((command + ["TARGETS"], command, ("UTF8_STRING",)))
+    enumerated = False
+    for list_command, read_command, defaults in backends:
+        targets = read(list_command, 16 * 1024)
+        if targets is None:
+            choices = [(target, "utf-8") for target in defaults]
+        else:
+            enumerated = True
+            # MIME names compare case-insensitively, but X11 needs the exact atom.
+            advertised = {name.casefold().replace(" ", "").replace('"', ""): name
+                          for name in targets.decode("utf-8", errors="replace").splitlines()}
+            formats = (("utf8_string", "utf-8"), ("text/plain;charset=utf-8", "utf-8"),
+                       ("text/plain", "utf-8"), ("text/plain;charset=us-ascii", "ascii"),
+                       ("text/plain;charset=iso-8859-1", "latin-1"), ("string", "latin-1"))
+            choices = [(advertised[name], encoding) for name, encoding in formats if name in advertised]
+            if not choices and not any(name in ("text", "compound_text") or name.startswith("text/plain;")
+                                       for name in advertised):
+                return ""
+        for target, encoding in choices:
+            raw = read(read_command + [target])
+            if raw is not None:
+                try:
+                    return decode(raw, encoding)
+                except UnicodeDecodeError:
+                    continue
+    # xsel can report success with zero bytes when conversion is unsupported.
+    # Once a selection advertised text, a failed conversion must not clear it.
+    if shutil.which("xsel"):
+        raw = read(["xsel", "-ob"])
+        if raw is not None and (raw or not enumerated):
+            return decode(raw, "utf-8")
     return None
 
 
 def read_clipboard_text() -> str | None:
-    commands: list[list[str]] = []
-    if os.environ.get("WAYLAND_DISPLAY"):
-        commands.append(["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"])
-        commands.append(["wl-paste", "--no-newline", "--type", "text/plain"])
-    commands.extend((["xclip", "-selection", "clipboard", "-o"], ["xsel", "-ob"]))
-    for command in commands:
-        if not shutil.which(command[0]):
-            continue
-        try:
-            result = subprocess.run(command, check=False, capture_output=True, timeout=2)
-            if result.returncode == 0:
-                return result.stdout.decode("utf-8")
-        except Exception:
-            continue
-    return None
+    try:
+        return read_clipboard_snapshot_text()
+    except (OSError, UnicodeError, ProtocolError):
+        return None
 
 
 def write_clipboard_text(text: str) -> bool:

@@ -18,7 +18,7 @@ internal static class ClipboardSystemProbe
             !IPAddress.TryParse(ownedRelay.ServerAddress, out var address) || !IPAddress.IsLoopback(address)))
             throw new InvalidOperationException("Explicit fixture relay must be owned loopback.");
         Directory.CreateDirectory(output);
-        nint station = CreateWindowStation(null, 0, 0x000F037F, 0);
+        nint station = CreatePrivateClipboardStation();
         if (station == 0 || !SetProcessWindowStation(station)) throw new Win32Exception();
         nint desktop = CreateDesktop("Default", null, 0, 0, 0x000F01FF, 0);
         if (desktop == 0) throw new Win32Exception();
@@ -143,6 +143,27 @@ internal static class ClipboardSystemProbe
         internal string Text { get; } = text;
         internal TaskCompletionSource<bool> Received { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<bool> Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private static nint CreatePrivateClipboardStation()
+    {
+        const uint createOnly = 1, access = 0x000F037F;
+        nint station = CreateWindowStation($"RemoteDeskProbe-{Guid.NewGuid():N}", createOnly, access, 0);
+        if (station != 0) return station;
+        int error = Marshal.GetLastWin32Error();
+        if (error is not (5 or 1314)) throw new Win32Exception(error);
+
+        // Standard accounts get a logon-derived station name. Wait for exclusive
+        // ownership so concurrent probes cannot replace each other's clipboard.
+        long deadline = Environment.TickCount64 + 90_000;
+        while (true)
+        {
+            station = CreateWindowStation(null, createOnly, access, 0);
+            if (station != 0) return station;
+            error = Marshal.GetLastWin32Error();
+            if (error != 183 || Environment.TickCount64 >= deadline) throw new Win32Exception(error);
+            Thread.Sleep(100);
+        }
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

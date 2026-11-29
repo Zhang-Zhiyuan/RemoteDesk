@@ -261,7 +261,7 @@ internal static class ClipboardContextMenuProbe
             timeout.Cancel();
             await host;
         }
-        Program.Save(Path.Combine(output, "clipboard-context-menus.json"), new { complete = true, failures,
+        Program.Save(Path.Combine(output, "clipboard-context-menus.json"), new { complete = true, passed = failures == 0, failures,
             scope = "Private Windows clipboard, native TextBox menu handlers, real viewer mouse routing; encrypted synthetic Windows/Linux peers; no user clipboard/input access", checks });
         return failures == 0 ? 0 : 1;
     }

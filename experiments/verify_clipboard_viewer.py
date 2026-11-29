@@ -40,6 +40,8 @@ def main():
     parser.add_argument("--touch-apk", type=Path, default=Path(__file__).resolve().parent /
         "AndroidViewerProbe/build/outputs/apk/debug/RemoteDeskAndroidViewerProbe-debug.apk")
     parser.add_argument("--files", action="store_true", help="Also exercise the real SAF picker and confirmed upload UI")
+    parser.add_argument("--check-picker-recovery", action="store_true",
+        help="Temporarily disable the owned probe's picker service and verify the user can retry")
     parser.add_argument("--mumu-manager", type=Path,
         help="Optional installed MuMuManager.exe; verifies a loopback serial is its running emulator")
     parser.add_argument("--file-silence-seconds", type=float, default=0,
@@ -52,6 +54,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.file_silence_seconds <= 120 or (args.file_silence_seconds or args.upload_only) and not args.files:
         parser.error("File silence (0..120 seconds) and upload-only require --files")
+    if args.check_picker_recovery and not args.files:
+        parser.error("--check-picker-recovery requires --files and an owned AVD")
     if not args.serial.startswith("emulator-"):
         if not args.mumu_manager or not args.mumu_manager.is_file() or not args.serial.startswith("127.0.0.1:"):
             raise RuntimeError("This clipboard test is restricted to a disposable emulator")
@@ -81,8 +85,8 @@ def main():
         fixtures.append((second, "/sdcard/Download/" + second.name, b"second synthetic document\n" * 137))
     touch_apk = "/data/local/tmp/remotedesk-saf-touch-" + uuid.uuid4().hex[:8] + ".apk"
     if args.files:
-        if not args.avd or not args.serial.startswith("emulator-") or not args.touch_apk.is_file():
-            raise RuntimeError("SAF requires an owned --avd and a built --touch-apk fixture")
+        if not args.avd or not args.serial.startswith("emulator-"):
+            raise RuntimeError("SAF requires an owned --avd")
         for host, _, content in fixtures:
             host.write_bytes(content)
         (output / "received").mkdir()
@@ -110,12 +114,39 @@ def main():
 
     if args.files and args.avd not in adb("emu", "avd", "name").splitlines():
         raise RuntimeError("Serial does not match the explicitly owned AVD")
+    legacy_picker_touch = args.files and int(adb("shell", "getprop", "ro.build.version.sdk")) < 34
+    if legacy_picker_touch and not args.touch_apk.is_file():
+        raise RuntimeError("This older system picker requires a built --touch-apk fixture")
+    picker_packages = set()
+    if args.files:
+        installed = set(adb("shell", "pm", "list", "packages").splitlines())
+        picker_packages = {p for p in ("com.android.documentsui", "com.google.android.documentsui")
+                           if "package:" + p in installed}
+
+    snapshot_path = "/data/local/tmp/remotedesk-clipboard-" + uuid.uuid4().hex + ".xml"
+
+    def ui_tree():
+        for attempt in range(3):
+            adb("shell", "rm", "-f", snapshot_path)
+            try:
+                adb("shell", "uiautomator", "dump", snapshot_path)
+            except subprocess.CalledProcessError as failure:
+                if failure.returncode not in (135, 137, 139):
+                    raise
+                if b"dumped to:" not in failure.stdout:
+                    if attempt == 2:
+                        raise
+                    time.sleep(.4)
+                    continue
+            # Accept only a complete tree from this attempt. Never replay a tap.
+            return ET.fromstring(adb("shell", "cat", snapshot_path))
 
     def capture(name):
-        adb("shell", "uiautomator", "dump", "/data/local/tmp/remotedesk-clipboard-test.xml")
-        (output / (name + ".xml")).write_text(adb("shell", "cat", "/data/local/tmp/remotedesk-clipboard-test.xml"), encoding="utf-8")
+        tree = ui_tree()
+        (output / (name + ".xml")).write_bytes(ET.tostring(tree, encoding="utf-8"))
         (output / (name + ".png")).write_bytes(subprocess.run(adb_prefix + ["exec-out", "screencap", "-p"],
             capture_output=True, check=True, timeout=25).stdout)
+        return "\n".join(node.get("text", "") for node in tree.iter("node") if node.get("package") == PACKAGE)
 
     def server():
         incoming = None
@@ -131,6 +162,7 @@ def main():
                 if args.files:
                     caps |= wire.CAPABILITY_FILE_RECEIVE | wire.CAPABILITY_FILE_CHECKSUM | wire.CAPABILITY_FILE_TRANSFER_CANCEL | wire.CAPABILITY_FILE_TRANSFER_RECEIPT
                     if args.legacy_no_file_receipt: caps &= ~wire.CAPABILITY_FILE_TRANSFER_RECEIPT
+                    else: caps |= wire.CAPABILITY_FILE_RECEIVE_LOCATION
                 send(wire.MESSAGE_CONTROL, wire.encode_device_info("Clipboard test PC", "Windows", caps))
                 def frames():
                     try:
@@ -163,6 +195,9 @@ def main():
                         elif control["kind"] == wire.CONTROL_CLIPBOARD_GET_TEXT:
                             peer["gets"] += 1
                             send(wire.MESSAGE_CONTROL, wire.encode_clipboard_text(peer["clipboard"]))
+                        elif control["kind"] == wire.CONTROL_FILE_RECEIVE_LOCATION_REQUEST:
+                            send(wire.MESSAGE_CONTROL, wire.encode_file_receive_location(
+                                control["transferId"], True, str(output / "received"), "重名文件将自动改名。"))
                         elif control["kind"] == wire.CONTROL_FILE_TRANSFER_START:
                             peer["file_starts"] += 1
                             incoming = wire.start_incoming_file_transfer(payload, output / "received", True)
@@ -220,22 +255,7 @@ def main():
 
     def tap(text, hold=False, resource_id=None):
         labels = (text,) if isinstance(text, str) else text
-        for attempt in range(3):
-            # Never use a previous page's bounds after a failed snapshot.
-            adb("shell", "rm", "-f", "/data/local/tmp/remotedesk-clipboard-test.xml")
-            try:
-                adb("shell", "uiautomator", "dump", "/data/local/tmp/remotedesk-clipboard-test.xml")
-                break
-            except subprocess.CalledProcessError as failure:
-                # MuMu's uiautomator process can crash during an Activity transition.
-                # Retry only this read-only snapshot; never replay an input gesture.
-                if failure.returncode in (135, 139) and b"dumped to:" in failure.stdout:
-                    report["toolWarning"] = "MuMu uiautomator crashed on exit after writing a fresh XML snapshot; only the fresh scoped tree was used"
-                    break
-                if failure.returncode not in (135, 139) or attempt == 2:
-                    raise
-                time.sleep(.4)
-        tree = ET.fromstring(adb("shell", "cat", "/data/local/tmp/remotedesk-clipboard-test.xml"))
+        tree = ui_tree()
         allowed = {PACKAGE, "com.android.documentsui", "com.google.android.documentsui"}
         matches = [node for node in tree.iter("node") if node.get("package") in allowed
             and (node.get("text") in labels or node.get("content-desc") in labels)
@@ -256,7 +276,7 @@ def main():
                 candidate = parents[candidate]
         x1, y1, x2, y2 = map(int, re.findall(r"\d+", target.get("bounds")))
         x, y = (x1+x2)//2, (y1+y2)//2
-        if target.get("package") in {"com.android.documentsui", "com.google.android.documentsui"} and args.files:
+        if legacy_picker_touch and target.get("package") in picker_packages:
             # API 30's shell input command sets SOURCE_TOUCHSCREEN but leaves
             # TOOL_TYPE_UNKNOWN. DocumentsUI's SelectionTracker only routes
             # FINGER/STYLUS gestures, unlike ordinary toolbar Views. Inject a
@@ -280,7 +300,8 @@ def main():
             # A failed picker run can leave DocumentsUI above the now-finished
             # calling Activity. This is exclusively an owned AVD; reset only
             # those two fixture processes, and never accept a stale snapshot.
-            adb("shell", "am", "force-stop", "com.android.documentsui")
+            for picker_package in picker_packages:
+                adb("shell", "am", "force-stop", picker_package)
             adb("shell", "am", "force-stop", PACKAGE)
             adb("shell", "run-as", PACKAGE, "rm", "-f", "files/viewer-state.json")
         adb("reverse", "tcp:" + str(port), "tcp:" + str(port))
@@ -291,7 +312,19 @@ def main():
         wait(lambda: state().get("frame", [0, 0])[0] == 1280)
         check("actual viewer receives encrypted fixture frames", True)
         if args.files:
-            adb("push", str(args.touch_apk), touch_apk)
+            if args.check_picker_recovery:
+                # Use the debug app's own UID. DONT_KILL_APP keeps the same viewer connected.
+                try:
+                    action("disable_picker_service")
+                    tap("更多"); tap(("发送文件…", "发送多个文件…"))
+                    wait(lambda: "文件选择服务未能启动" in state().get("status", ""))
+                    check("unavailable picker service releases file task without sending data",
+                          not state().get("fileBusy", True) and peer["file_starts"] == 0)
+                    tap("知道了")
+                finally:
+                    action("restore_picker_service")
+            if legacy_picker_touch:
+                adb("push", str(args.touch_apk), touch_apk)
             for host, device, _ in fixtures:
                 if not args.provider_case:
                     adb("push", str(host), device)
@@ -317,7 +350,12 @@ def main():
                     tap(fixtures[1][0].name)
                     capture("system-multi-selected")
                     tap(("OPEN", "Open", "打开", "选择", "SELECT", "Select"))
-                capture("upload-confirmation")
+                confirmation = capture("upload-confirmation")
+                if args.provider_case != "unknown-size":
+                    check("confirmation shows selected names and the destination before sending",
+                          all(host.name in confirmation for host, _, _ in fixtures) and
+                          ("位置未确认" in confirmation if args.legacy_no_file_receipt else
+                           confirmation.count(str(output / "received")) == 1))
             select_file()
             if args.provider_case == "unknown-size":
                 wait(lambda: "未提供大小" in state().get("status", ""))
@@ -335,16 +373,19 @@ def main():
             original_owner = state().get("ownerGeneration")
             tap("发送")
             if args.provider_case == "unreadable":
-                wait(lambda: "Synthetic provider cannot open" in state().get("status", ""))
-                check("unreadable provider reports one failed file without sending START", peer["file_starts"] == 0)
-                capture("provider-unreadable-rejected")
+                wait(lambda: "失败 1" in state().get("status", ""))
+                details = capture("provider-unreadable-rejected")
+                check("unreadable provider reports one failed file without sending START",
+                      peer["file_starts"] == 0 and "Synthetic provider cannot open" in details)
                 tap("知道了")
                 check("provider open failure releases the file task", not state().get("fileBusy", True))
                 report["complete"] = True
                 save()
                 return
+            saved_count = 0 if args.legacy_no_file_receipt else args.file_count
+            result_status = f"共 {args.file_count} 个文件 · 已确认保存 {saved_count} · 已发送待核实 {args.file_count - saved_count}"
             if args.legacy_no_file_receipt:
-                wait(lambda: "对方是旧版" in state().get("status", ""))
+                wait(lambda: state().get("status") == result_status)
                 queued = state()
                 check("legacy upload reports unconfirmed save while a bounded tail drain remains active",
                     not queued.get("fileBusy", True) and queued.get("fileLegacyDrain", False))
@@ -354,11 +395,13 @@ def main():
                 all(received.get(host.name) == content for host, _, content in fixtures))
             report["files"] = [{"name": host.name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
                 for host, _, content in fixtures]
-            wait(lambda: ("对方是旧版" if args.legacy_no_file_receipt else "文件已保存到测试接收目录") in state().get("status", ""))
-            capture("upload-results")
+            wait(lambda: state().get("status") == result_status)
+            details = capture("upload-results")
+            receipt = "对方是旧版" if args.legacy_no_file_receipt else "文件已保存到测试接收目录"
             tap("知道了")
             check("legacy result does not pretend to have a remote save receipt" if args.legacy_no_file_receipt else
-                "Android upload completion is confirmed by remote save receipt", True)
+                "Android upload completion is confirmed by remote save receipt",
+                details.count(receipt) == args.file_count and all(host.name in details for host, _, _ in fixtures))
             if args.file_silence_seconds:
                 check("upload survives delayed reading and missing inbound frames without reconnect",
                     peer.get("file_silence_seconds", 0) >= args.file_silence_seconds and state().get("ownerGeneration") == original_owner)
@@ -404,15 +447,18 @@ def main():
     finally:
         stop.set()
         adb("shell", "am", "force-stop", PACKAGE)
+        adb("shell", "rm", "-f", snapshot_path)
         adb("reverse", "--remove", "tcp:" + str(port))
         listener.close()
         worker.join(2)
         if args.files:
-            adb("shell", "am", "force-stop", "com.android.documentsui")
+            for picker_package in picker_packages:
+                adb("shell", "am", "force-stop", picker_package)
             for _, device, _ in fixtures:
                 if not args.provider_case:
                     adb("shell", "rm", "-f", device)
-            adb("shell", "rm", "-f", touch_apk)
+            if legacy_picker_touch:
+                adb("shell", "rm", "-f", touch_apk)
 
 
 if __name__ == "__main__":

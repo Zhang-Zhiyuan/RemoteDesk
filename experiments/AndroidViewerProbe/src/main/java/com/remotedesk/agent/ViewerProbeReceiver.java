@@ -1,8 +1,10 @@
 package com.remotedesk.agent;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
@@ -11,9 +13,16 @@ import android.view.View;
 public final class ViewerProbeReceiver extends BroadcastReceiver {
     private static java.util.concurrent.CountDownLatch writeGate;
     @Override public void onReceive(Context context,Intent intent) {
+        String action=intent.getStringExtra("action");
+        if ("disable_picker_service".equals(action) || "restore_picker_service".equals(action)) {
+            int setting = "disable_picker_service".equals(action)
+                ? PackageManager.COMPONENT_ENABLED_STATE_DISABLED : PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
+            context.getPackageManager().setComponentEnabledSetting(new ComponentName(context, ViewerFilePickerService.class),
+                setting, PackageManager.DONT_KILL_APP);
+            return;
+        }
         RemoteDeskViewerActivity viewer=ViewerProbeApplication.viewer;
         if(viewer==null)return;
-        String action=intent.getStringExtra("action");
         ViewerProbeApplication.lastAction=action;
         try {
             AndroidViewerChrome chrome=(AndroidViewerChrome)ViewerProbeApplication.field(viewer,"chrome");

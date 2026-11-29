@@ -569,7 +569,7 @@ public final class RemoteDeskViewerActivity extends Activity {
             if (!ready || !isCurrentConnectionOwner(owner) || !clipboardForeground || isFinishing() || isDestroyed()) {
                 releaseFilePicker();
                 owner.fileBusy.set(false);
-                if (!ready) showFileError(owner, "无法在选择文件时保持连接，请返回远控窗口后重试。");
+                if (!ready) showFileError(owner, "文件选择服务未能启动，请关闭提示后重试。");
                 return;
             }
             openTransferPicker(owner, accountPackage);
@@ -591,6 +591,7 @@ public final class RemoteDeskViewerActivity extends Activity {
             intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
             if (accountPackage) intent = android.content.Intent.createChooser(intent, "选择 API 切换器导出的加密 .asxaccount 登录包");
             startActivityForResult(intent, accountPackage ? PICK_ACCOUNT_PACKAGE : PICK_TRANSFER_FILE);
+            updateStatus(owner, "正在选择要发送的文件");
         } catch (RuntimeException ex) {
             releaseFilePicker();
             owner.fileBusy.set(false);
@@ -607,7 +608,9 @@ public final class RemoteDeskViewerActivity extends Activity {
         releaseFilePicker();
         if (owner == null) return;
         if (resultCode != RESULT_OK || data == null || !isCurrentConnectionOwner(owner)) {
-            owner.fileBusy.set(false); return;
+            owner.fileBusy.set(false);
+            if (isCurrentConnectionOwner(owner)) updateStatus(owner, "已取消选择文件");
+            return;
         }
         try {
             List<android.net.Uri> selected = new java.util.ArrayList<>();
@@ -669,17 +672,30 @@ public final class RemoteDeskViewerActivity extends Activity {
         StringBuilder files = new StringBuilder();
         for (AndroidFileUploadQueue.Entry<android.net.Uri> entry : batch.entries) {
             total += entry.bytes;
-            files.append("\n\n").append(entry.name).append(" · ").append(android.text.format.Formatter.formatFileSize(this, entry.bytes))
-                .append("\n保存到：").append(location.file(entry.name));
+            files.append("\n").append(entry.name).append(" · ").append(android.text.format.Formatter.formatFileSize(this, entry.bytes));
         }
+        String destination;
+        String note = "";
+        if (location.directory.isEmpty()) {
+            destination = location.note.isEmpty() ? "远端未提供接收目录。" : location.note;
+        } else {
+            destination = batch.entries.size() == 1 ? "保存到：" + location.file(batch.entries.get(0).name) : "接收目录：" + location.directory;
+            note = "\n\n" + (location.note.isEmpty() ? "重名文件将自动改名。" : location.note);
+        }
+        if ((owner.remoteCapabilities.get() & RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_RECEIPT) == 0)
+            note += "\n\n对方无法返回保存回执，请在发送后核对。";
+        android.content.DialogInterface.OnCancelListener cancel = ignored -> {
+            owner.fileBusy.set(false);
+            updateStatus(owner, "已取消发送文件");
+        };
         android.app.AlertDialog confirm = new android.app.AlertDialog.Builder(this).setTitle(accountPackage == null ? "确认发送 " + batch.entries.size() + " 个文件" : "确认发送账号登录包")
-            .setMessage("共 " + batch.entries.size() + " 个文件 · " + android.text.format.Formatter.formatFileSize(this, total) +
-                "\n设备：" + owner.remoteMachineName + "\n连接：" + (relayOptions == null ? "IP 直连" : "公网中继") + files +
-                "\n\n" + (location.note.isEmpty() ? "重名文件将自动改名。" : location.note) + "\n\n" +
-                (accountPackage == null ? "逐个发送并显示保存回执；旧版无回执需自行核实。仅保存文件，不会自动粘贴到远端应用。" : AccountLoginPackage.IMPORT_HINT))
-            .setNegativeButton("取消", (dialog, which) -> owner.fileBusy.set(false))
-            .setOnCancelListener(dialog -> owner.fileBusy.set(false))
+            .setMessage("设备：" + owner.remoteMachineName + "（" + (relayOptions == null ? "IP 直连" : "公网中继") + "）\n" +
+                destination + "\n\n总大小：" + android.text.format.Formatter.formatFileSize(this, total) + files + note +
+                (accountPackage == null ? "" : "\n\n" + AccountLoginPackage.IMPORT_HINT))
+            .setNegativeButton("取消", (dialog, which) -> cancel.onCancel(dialog))
+            .setOnCancelListener(cancel)
             .setPositiveButton("发送", (dialog, which) -> startFileUpload(owner, batch, accountPackage)).create();
+        updateStatus(owner, "等待确认发送文件");
         showFileDialog(owner, confirm);
     }
 

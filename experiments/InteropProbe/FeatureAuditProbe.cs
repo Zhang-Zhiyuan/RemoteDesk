@@ -99,6 +99,14 @@ internal static class FeatureAuditProbe
             Check("Capture target selection acknowledged and video continues", true);
             if (config.TryGetProperty("ownedInputFixture", out var inputFixture) && inputFixture.GetBoolean())
             {
+                if (config.TryGetProperty("idleSeconds", out var wait) && wait.GetInt32() > 0)
+                {
+                    var idle = Stopwatch.StartNew();
+                    var generation = client.InputConnectionGeneration;
+                    await Task.Delay(TimeSpan.FromSeconds(wait.GetInt32()), token);
+                    Check("Static desktop kept the same session while idle", client.IsConnected &&
+                        generation == client.InputConnectionGeneration, new { seconds = idle.Elapsed.TotalSeconds });
+                }
                 async Task Click(int x, int y)
                 {
                     await client.SendInputAsync(RemoteInputCommand.MouseMove(x, y));

@@ -41,7 +41,7 @@ def read_relay_config(reader):
 
 
 def click_feedback_ms(client):
-    timing = json.loads((client / "click-times.json").read_text())
+    timing = json.loads((client / "click-times.json").read_text(encoding="utf-8-sig"))
     samples = run(["ffmpeg", "-v", "error", "-i", str(client / "click.h264"), "-vf",
                    "crop=12:12:120:380,scale=1:1", "-vsync", "0", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
     pixels = list(zip(samples[::3], samples[1::3], samples[2::3]))
@@ -62,9 +62,13 @@ def main():
     parser.add_argument("--linux-path", help="Prepend these user-installed tools and Python to PATH on the test host")
     parser.add_argument("--host-sources", type=Path, default=ROOT / "scripts/linux", help="Linux application files to test")
     parser.add_argument("--measure-click", action="store_true", help="Measure click feedback in the decoded H.264 stream")
+    parser.add_argument("--idle-seconds", type=int, default=0, metavar="0..120",
+                        help="Keep the owned desktop static and wait before the first click")
     parser.add_argument("--relay-stdin", action="store_true",
                         help="Read verified serverAddress/port/accessToken/tlsCertificateSha256 JSON on stdin; never deploys or falls back to LAN")
     args = parser.parse_args()
+    if not 0 <= args.idle_seconds <= 120:
+        parser.error("--idle-seconds must be between 0 and 120")
     relay = read_relay_config(sys.stdin) if args.relay_stdin else None
     route = dict(relay=relay) if relay else {}
     output = Path(args.output).resolve()
@@ -99,7 +103,7 @@ def main():
                   f"python3 -u {remote}/experiments/interop_linux_node.py host --output {remote}/host")
         child = subprocess.Popen(ssh + [launch],
                                  stdin=subprocess.PIPE, stdout=log, stderr=log)
-        child.stdin.write(json.dumps(dict(password=password, featureFixtures=True, useOwnedDisplay=True,
+        child.stdin.write(json.dumps(dict(password=password, featureFixtures=True, useOwnedDisplay=True, staticDesktop=bool(args.idle_seconds),
                                           bindAddress="127.0.0.1" if relay else "0.0.0.0", **route)).encode() + b"\n")
         child.stdin.close()
         endpoint = None
@@ -113,7 +117,8 @@ def main():
             raise RuntimeError("Owned Linux Xvfb endpoint is unavailable")
         report["endpoint"] = endpoint
         config = dict(host=args.linux.split("@")[-1], port=endpoint["port"], password=password,
-                      output=str(output / "client"), ownedInputFixture=True, measureClick=args.measure_click, **route)
+                      output=str(output / "client"), ownedInputFixture=True, measureClick=args.measure_click,
+                      idleSeconds=args.idle_seconds, **route)
         result = subprocess.run([str(WINDOWS), "features"], input=json.dumps(config).encode(), capture_output=True,
                                 timeout=500 if relay else 260)
         print(result.stdout.decode(errors="replace"), flush=True)
@@ -147,7 +152,7 @@ print(json.dumps(dict(files=files, inputMatched=target['clicks'] >= 1 and target
         report["uploadHashesVerified"] = len(uploads) == 2 and len({row["name"] for row in uploads}) == 2
         report["emptyFileVerified"] = len(empty) == 1
         report["directoryContentsVerified"] = len(directories) == 1
-        report["client"] = json.loads((output / "client/features.json").read_text())
+        report["client"] = json.loads((output / "client/features.json").read_text(encoding="utf-8-sig"))
         report["complete"] = (result.returncode == 0 and report["client"]["complete"] and
             report["uploadHashesVerified"] and report["emptyFileVerified"] and report["directoryContentsVerified"]
             and verified["clipboardMatched"] and verified["inputMatched"])

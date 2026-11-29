@@ -37,10 +37,13 @@ class ClipboardWireTests(unittest.TestCase):
         self.assertEqual("😀" * 2048, wire.decode_control(payload)["statusMessage"])
 
     def test_host_read_keeps_utf8_and_crlf_without_locale_conversion(self):
-        with mock.patch.object(host.shutil, "which", return_value="/usr/bin/xclip"), \
-                mock.patch.object(host.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=TEXT.encode("utf-8"))) as run:
+        target = "text/plain; charset=UTF-8"
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}), \
+                mock.patch.object(host.shutil, "which", side_effect=lambda name: name if name == "xclip" else None), \
+                mock.patch.object(host, "_read_clipboard_command_bounded",
+                                  side_effect=[target.encode(), TEXT.encode()]) as read:
             self.assertEqual(TEXT, host.read_clipboard_text())
-            self.assertNotIn("text", run.call_args.kwargs)
+            self.assertEqual(["xclip", "-selection", "clipboard", "-o", "-t", target], read.call_args.args[0])
 
     def test_host_write_uses_utf8_bytes(self):
         with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}), \
@@ -189,23 +192,38 @@ class ClipboardUiShortcutTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("REMOTEDESK_RUN_TK_TESTS") == "1", "requires isolated Xvfb")
 class IsolatedSystemClipboardTests(unittest.TestCase):
-    def test_real_x11_clipboard_keeps_chinese_emoji_and_newlines(self):
-        # The test runner owns this X server; never replace a user's clipboard.
-        root = app.tk.Tk()
-        self.addCleanup(root.destroy)
-        root.clipboard_clear()
-        root.clipboard_append(TEXT)
-        root.update()
-        # Keep Tk servicing X selection requests while xclip reads it.
+    def read_selection(self, root, reader):
+        # Tk must keep servicing X selection requests while the helper reads.
         result = []
-        thread = threading.Thread(target=lambda: result.append(host.read_clipboard_text()))
+        thread = threading.Thread(target=lambda: result.append(reader()))
         thread.start()
         deadline = time.monotonic() + 5
         while thread.is_alive() and time.monotonic() < deadline:
             root.update()
             time.sleep(.01)
         thread.join(.1)
-        self.assertEqual([TEXT], result)
+        self.assertEqual(1, len(result))
+        return result[0]
+
+    def test_owner_serving_only_a_plain_text_mime_target(self):
+        root = app.tk.Tk()
+        self.addCleanup(root.destroy)
+        payload = "RemoteDesk strict MIME owner"
+        root.selection_handle(lambda offset, length: payload[int(offset):int(offset) + int(length)],
+                              selection="CLIPBOARD", type="text/plain;charset=utf-8", format="STRING")
+        root.selection_own(selection="CLIPBOARD")
+        root.update()
+        for reader in (host.read_clipboard_text, host.read_clipboard_snapshot_text):
+            with self.subTest(reader=reader.__name__):
+                self.assertEqual(payload, self.read_selection(root, reader))
+
+    def test_real_x11_clipboard_keeps_chinese_emoji_and_newlines(self):
+        root = app.tk.Tk()
+        self.addCleanup(root.destroy)
+        root.clipboard_clear()
+        root.clipboard_append(TEXT)
+        root.update()
+        self.assertEqual(TEXT, self.read_selection(root, host.read_clipboard_text))
         self.assertTrue(host.write_clipboard_text(TEXT + "回传"))
         root.update()
         self.assertEqual(TEXT + "回传", root.clipboard_get())

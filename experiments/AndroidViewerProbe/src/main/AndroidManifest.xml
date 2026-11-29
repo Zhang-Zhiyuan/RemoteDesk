@@ -19,6 +19,8 @@
         <receiver android:name="com.remotedesk.agent.SshProbeReceiver" android:exported="true" />
         <service android:name="com.remotedesk.agent.AndroidSshKeepAliveService" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <service android:name="com.remotedesk.agent.ViewerFilePickerService" android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <activity android:name="com.remotedesk.agent.MainActivity" android:exported="true"
             android:theme="@style/AppTheme" android:windowSoftInputMode="stateHidden|adjustResize" />
         <activity android:name="com.remotedesk.agent.RelayNetworkProbeActivity" android:exported="true" />

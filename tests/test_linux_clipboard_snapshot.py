@@ -185,6 +185,7 @@ class ClipboardSnapshotWorkerTests(unittest.TestCase):
                          (plain_selection["success"], plain_selection["text"], plain_selection["revision"]))
 
         publish(b"owned synthetic non-text fixture", "image/png")
+        self.assertEqual("", host.read_clipboard_text())
         self.request(session, "native-image", SAMPLE_REVISION)
         image_selection = self.receive(output)
         self.assertEqual((True, "", EMPTY_REVISION, True, False),
@@ -284,6 +285,37 @@ class ClipboardSnapshotWorkerTests(unittest.TestCase):
 
 
 class BoundedClipboardSnapshotReaderTests(unittest.TestCase):
+    def test_wayland_uses_the_offered_mime_spelling_and_tries_another_offered_type(self):
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "test"}), \
+                mock.patch.object(host.shutil, "which", side_effect=lambda name: name if name == "wl-paste" else None), \
+                mock.patch.object(host, "_read_clipboard_command_bounded",
+                                  side_effect=[b"text/plain; charset=UTF-8\ntext/plain", None, SAMPLE.encode()]) as read:
+            self.assertEqual(SAMPLE, host.read_clipboard_snapshot_text())
+            commands = [call.args[0] for call in read.call_args_list]
+            self.assertEqual([["wl-paste", "--list-types"],
+                              ["wl-paste", "--no-newline", "--type", "text/plain; charset=UTF-8"],
+                              ["wl-paste", "--no-newline", "--type", "text/plain"]], commands)
+
+    def test_failed_x11_conversion_does_not_look_like_an_empty_clipboard(self):
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}), \
+                mock.patch.object(host.shutil, "which", return_value="installed"), \
+                mock.patch.object(host, "_read_clipboard_command_bounded",
+                                  side_effect=[b"TARGETS\ntext/plain", None, b""]):
+            self.assertIsNone(host.read_clipboard_snapshot_text())
+
+    def test_x11_string_decodes_latin1(self):
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}), \
+                mock.patch.object(host.shutil, "which", side_effect=lambda name: name if name == "xclip" else None), \
+                mock.patch.object(host, "_read_clipboard_command_bounded", side_effect=[b"STRING", b"caf\xe9"]):
+            self.assertEqual("café", host.read_clipboard_snapshot_text())
+
+    def test_missing_helper_message_identifies_installable_package(self):
+        with mock.patch.object(host.shutil, "which", return_value=None):
+            for wayland, package in [("", "xclip"), ("test", "wl-clipboard")]:
+                with self.subTest(wayland=wayland), mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": wayland}):
+                    for writing in (False, True):
+                        self.assertIn(package, host._clipboard_access_error(writing=writing))
+
     def test_non_text_types_do_not_read_contents_and_missing_tools_are_unavailable(self):
         with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}), \
                 mock.patch.object(host.shutil, "which", side_effect=lambda name: name if name == "xclip" else None), \

@@ -26,7 +26,7 @@ def save(path, value):
     temporary.replace(path)
 
 
-def source(output):
+def source(output, *, static=False):
     import tkinter as tk
     root = tk.Tk()
     root.title("RemoteDesk input test")
@@ -74,7 +74,9 @@ def source(output):
         x = 100 + tick * 9 % 700
         canvas.coords(marker, x, 800, x + 100, 900)
         root.after(33, animate)
-    root.update(); root.focus_force(); snapshot(); animate()
+    root.update(); root.focus_force(); snapshot()
+    if not static:
+        animate()
     root.after(1800000, root.destroy)
     root.mainloop()
 
@@ -152,7 +154,10 @@ def host(config, output):
         else:
             children.append(start_xvfb(output))
         source_log = (output / "source.log").open("w"); logs.append(source_log)
-        children.append(subprocess.Popen([sys.executable, __file__, "source", "--output", str(output)],
+        source_args = [sys.executable, __file__, "source", "--output", str(output)]
+        if config.get("staticDesktop"):
+            source_args.append("--static-desktop")
+        children.append(subprocess.Popen(source_args,
                                           stdout=source_log, stderr=source_log))
         for _ in range(100):
             if (output / "target.json").exists(): break
@@ -353,9 +358,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("source", "host", "viewer"))
     parser.add_argument("--output", required=True)
+    parser.add_argument("--static-desktop", action="store_true")
     args = parser.parse_args()
     output = Path(args.output).resolve(); output.mkdir(parents=True, exist_ok=True)
-    if args.mode == "source": return source(output)
+    if args.mode == "source": return source(output, static=args.static_desktop)
     config = json.loads(sys.stdin.readline())
     return host(config, output) if args.mode == "host" else viewer(config, output)
 
