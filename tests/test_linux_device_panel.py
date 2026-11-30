@@ -194,11 +194,21 @@ class DevicePanelUiTests(unittest.TestCase):
                 self.root.update()
                 self.assertLessEqual(dialog.winfo_width(), 592)
                 self.assertLessEqual(dialog.winfo_height(), 432)
-                for widget in (w for w in self.widgets(dialog) if isinstance(w, (ttk.Entry, ttk.Button))):
-                    self.assertTrue(widget.winfo_ismapped())
-                    self.assertGreaterEqual(widget.winfo_rootx(), dialog.winfo_rootx())
-                    self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(), dialog.winfo_rootx() + dialog.winfo_width())
-                    self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(), dialog.winfo_rooty() + dialog.winfo_height())
+                controls = [w for w in self.widgets(dialog) if isinstance(w, (ttk.Entry, ttk.Button))]
+                line_height = int(dialog.tk.call("font", "metrics", "TkDefaultFont", "-linespace"))
+                for compact in (False, True):
+                    if compact:
+                        # This is the client area left by a decorated, high-DPI WSLg window.
+                        dialog.minsize(1, 1)
+                        dialog.geometry("424x255")
+                        self.root.update()
+                    for widget in controls:
+                        self.assertTrue(widget.winfo_ismapped())
+                        self.assertGreaterEqual(widget.winfo_height(), line_height)
+                        self.assertGreaterEqual(widget.winfo_x(), 0)
+                        self.assertGreaterEqual(widget.winfo_y(), 0)
+                        self.assertLessEqual(widget.winfo_x() + widget.winfo_width(), dialog.winfo_width())
+                        self.assertLessEqual(widget.winfo_y() + widget.winfo_height(), dialog.winfo_height())
                 self.button("取消", dialog).invoke()
             except Exception as error:
                 errors.append(error); dialog.destroy()

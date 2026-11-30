@@ -303,9 +303,11 @@ class DevicePanel(ttk.LabelFrame):
         values = [tk.StringVar() for _ in range(4)]
         fields = []
         for i, title in enumerate(("IP / 主机名", "端口（留空自动探测）", "设备密钥", "备注（可选）")):
-            ttk.Label(dialog, text=title, wraplength=180, justify=tk.LEFT).grid(row=i, column=0, padx=14, pady=7, sticky=tk.W)
+            # Let the grid reclaim row spacing when the window manager limits the height.
+            dialog.rowconfigure(i, weight=1, pad=14)
+            ttk.Label(dialog, text=title, wraplength=180, justify=tk.LEFT).grid(row=i, column=0, padx=14, sticky=tk.W)
             entry = ttk.Entry(dialog, textvariable=values[i], show="*" if i == 2 else "", width=12)
-            entry.grid(row=i, column=1, padx=14, pady=7, sticky=tk.EW); fields.append(entry)
+            entry.grid(row=i, column=1, padx=14, sticky=tk.EW); fields.append(entry)
         def save():
             try:
                 host, port, explicit = model.endpoint(values[0].get(), values[1].get()); password = values[2].get(); note = values[3].get()
@@ -314,8 +316,9 @@ class DevicePanel(ttk.LabelFrame):
                 dialog.destroy()
             except ValueError as ex:
                 messagebox.showwarning("无法保存设备", str(ex), parent=dialog)
-        ttk.Button(dialog, text="保存设备", command=save, style="Accent.TButton").grid(row=4, column=1, pady=14)
-        ttk.Button(dialog, text="取消", command=dialog.destroy, width=6).grid(row=4, column=0, pady=14)
+        dialog.rowconfigure(4, weight=2, pad=28)
+        ttk.Button(dialog, text="保存设备", command=save, style="Accent.TButton", width=0).grid(row=4, column=1)
+        ttk.Button(dialog, text="取消", command=dialog.destroy, width=6).grid(row=4, column=0)
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.update_idletasks()
         scale = normalize_tk_ui_scale(float(dialog.tk.call("tk", "scaling")))
