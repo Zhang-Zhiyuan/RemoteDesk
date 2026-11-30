@@ -217,7 +217,7 @@ internal static class ConnectionDiagnostics
 
         if (string.IsNullOrWhiteSpace(host))
         {
-            return "建议：填写对方内网 IP，或先点击“扫描/探测”。";
+            return "填写对方的内网 IP，或点击“查找设备”。";
         }
 
         if (target is null)

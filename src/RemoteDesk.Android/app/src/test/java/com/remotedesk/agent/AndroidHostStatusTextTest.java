@@ -35,7 +35,10 @@ public final class AndroidHostStatusTextTest {
 
     @Test public void initialH264StillExplainsProjection() {
         assertEquals("启动被控端", AndroidHostStatusText.startAction(false, false, false));
-        assertTrue(AndroidHostStatusText.idleHeadline(false, false, false, false).contains("等待屏幕录制授权"));
+        String headline = AndroidHostStatusText.idleHeadline(false, false, false, false);
+        assertTrue(headline.contains("本机尚未共享屏幕"));
+        assertTrue(headline.contains("点“启动被控端”后"));
+        assertFalse(AndroidHostStatusText.presenceStatus(false, false, false).contains("等待"));
     }
 
     @Test public void runningH264CannotBeRenamedByCompatiblePreference() {

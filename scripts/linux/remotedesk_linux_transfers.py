@@ -435,7 +435,10 @@ class TransferTaskPanel:
         self.details = tk.Text(frame, height=1, wrap="word", state="disabled")
         self.detail_task_id = None
         self.detail_text = ""
-        self.details.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=8)
+        self.details.grid(row=3, column=0, sticky="nsew", pady=8)
+        details_scroll = ttk.Scrollbar(frame, orient="vertical", command=self.details.yview)
+        details_scroll.grid(row=3, column=1, sticky="ns", pady=8)
+        self.details.configure(yscrollcommand=details_scroll.set)
         self.cancel_button = ttk.Button(frame, text="取消选中任务", command=self.cancel, state="disabled")
         self.cancel_button.grid(row=4, column=0, sticky="e")
         self.tree.bind("<<TreeviewSelect>>", self.select)

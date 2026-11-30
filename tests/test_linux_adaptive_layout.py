@@ -4,6 +4,9 @@ import queue
 import gc
 import tempfile
 import os
+import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -61,6 +64,37 @@ class LinuxAdaptiveLayoutTests(unittest.TestCase):
 
         self.assertEqual((1, 1, 10, 20), (geometry.width, geometry.height, geometry.x, geometry.y))
         self.assertEqual((1, 1), (geometry.minimum_width, geometry.minimum_height))
+
+    def test_panel_and_window_decorations_fit_together_at_high_dpi(self) -> None:
+        monitor = (0, 0, 480, 360)
+        area = app.monitor_workarea(monitor, (0, 30, 480, 304))
+        frame = (2, 2, 42, 4)
+        window = app.calculate_adaptive_window_geometry(area, (2360, 1520), (1280, 960),
+                                                        margin=48, frame_extents=frame)
+        self.assertEqual((20, 42, 436, 234), (window.x, window.y, window.width, window.height))
+        self.assertEqual((window.width, window.height), (window.minimum_width, window.minimum_height))
+        self.assertEqual(12, area[1] + area[3] - (window.y + window.height + frame[2] + frame[3]))
+
+    def test_desktop_work_area_intersects_the_selected_monitor(self) -> None:
+        left = (-1280, 0, 1280, 1024)
+        right = (0, 192, 1920, 1080)
+        area = (-1280, 40, 3200, 1192)
+        self.assertEqual((-1280, 40, 1280, 984), app.monitor_workarea(left, area))
+        self.assertEqual((0, 192, 1920, 1040), app.monitor_workarea(right, area))
+        self.assertEqual(left, app.monitor_workarea(left, right))
+
+    def test_wslg_translated_workareas_match_the_current_monitor_and_latest_update(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weston.log"
+            path.write_bytes(b"Translated workarea:(0,0)-(2160,3840) at rdp-16:(0,0)-(2160,3840)\n"
+                             b"Translated workarea:(0,0)-(2160,3768) at rdp-16:(0,0)-(2160,3840)\n"
+                             b"Translated workarea:(2160,1164)-(6000,3252) at rdp-0:(2160,1164)-(6000,3324)\n"
+                             b"Translated workarea:(-1,0)-(2160,3840) at rdp-16:(0,0)-(2160,3840)\n")
+            stat = path.stat()
+            self.assertEqual({
+                (0, 0, 2160, 3840): (0, 0, 2160, 3768),
+                (2160, 1164, 3840, 2160): (2160, 1164, 3840, 2088),
+            }, app._read_wslg_workareas(path, stat.st_mtime_ns, stat.st_size))
 
     def test_viewer_conversion_target_tracks_window_and_caps_extremes(self) -> None:
         self.assertIsNone(app.normalize_viewer_display_size(1, 1))
@@ -133,6 +167,17 @@ class RealTkAdaptiveLayoutTests(unittest.TestCase):
         # The next test starts worker threads. Collect this test's destroyed
         # interpreter/callback cycles on its owning thread before they start.
         gc.collect()
+
+    @unittest.skipUnless(os.environ.get("REMOTEDESK_ISOLATED_XVFB") == "1"
+                         and shutil.which("xprop") and shutil.which("xwininfo"), "requires an owned X11 display")
+    def test_frame_extents_are_read_from_the_actual_tk_wrapper(self):
+        self.root.update()
+        tree = subprocess.check_output(["xwininfo", "-id", str(self.root.winfo_id()), "-tree"], text=True,
+                                       env=dict(os.environ, LC_ALL="C"))
+        wrapper = re.search(r"Parent window id: (0x[0-9a-fA-F]+)", tree).group(1)
+        subprocess.run(["xprop", "-id", wrapper, "-f", "_NET_FRAME_EXTENTS", "32c",
+                        "-set", "_NET_FRAME_EXTENTS", "3, 6, 13, 4"], check=True)
+        self.assertEqual((3, 6, 13, 4), app.x11_window_constraints(self.root)[1])
 
     def test_tab_scrolls_to_overflowing_inputs_and_tracks_new_rows(self):
         notebook = app.ttk.Notebook(self.root)
@@ -248,6 +293,28 @@ class RealTkAdaptiveLayoutTests(unittest.TestCase):
                 button.invoke()
         self.assertEqual([2, 5, 3, 4] * 5, hits)
 
+    def test_narrow_main_tabs_show_whole_labels_and_restore_them_after_resize(self):
+        notebook = app.ttk.Notebook(self.root)
+        notebook.pack(fill="both", expand=True)
+        labels = ("本机被控", "IP 直连", "公网中继")
+        for label in labels:
+            notebook.add(app.ttk.Frame(notebook), text=label)
+        self.ui._fit_main_tabs(notebook)
+        font = app.tkfont.Font(root=self.root, font=app.ttk.Style(self.root).lookup("TNotebook.Tab", "font"))
+        for width in (900, sum(font.measure(label) for label in labels) + 24, 900):
+            self.root.geometry(f"{width}x300")
+            self.root.update()
+            expected = labels if width == 900 else ("被控", "直连", "中继")
+            self.assertEqual(expected, tuple(notebook.tab(tab, "text") for tab in notebook.tabs()))
+            tab_pixels = [0, 0, 0]
+            for x in range(notebook.winfo_width()):
+                try:
+                    tab_pixels[notebook.index(f"@{x},10")] += 1
+                except app.tk.TclError:
+                    pass
+            for pixels, label in zip(tab_pixels, expected):
+                self.assertGreaterEqual(pixels, font.measure(label))
+
     def test_viewer_reserves_clickable_controls_before_large_image(self):
         self.ui.viewer_window = None
         self.ui.window_icon = None
@@ -334,6 +401,55 @@ class RealTkAdaptiveLayoutTests(unittest.TestCase):
         self.ui._update_viewer_android_navigation()
         self.root.update()
         self.assertFalse(self.ui.viewer_android_bar.winfo_ismapped())
+
+    def test_paused_composers_keep_draft_and_resume_without_sending(self):
+        with tempfile.TemporaryDirectory() as profile, mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": profile}), \
+                mock.patch.object(app.DevicePanel, "scan"):
+            ui = app.RemoteDeskLinuxApp(self.root)
+            try:
+                self.assertTrue(ui.main_text_controls[1].instate(["disabled"]))
+                owner = app.ViewerConnection("127.0.0.1", 1, "fixture", ui.events, 1)
+                ui.viewer = owner
+                owner.remote_device_info = {"platform": "Linux"}
+                owner.remote_capabilities = app.CAPABILITY_INPUT_CONTROL | app.CAPABILITY_CLIPBOARD_TEXT
+                owner.send_text = mock.Mock(return_value=2)
+                ui._open_viewer_window("owned.invalid", 1)
+                ui.text_input.set("草稿")
+                ui._toggle_viewer_read_only()
+                ui._set_viewer_status("H.264 · 30 FPS")
+                for entry, action, _ in (ui.main_text_controls, ui.window_text_controls):
+                    self.assertTrue(entry.instate(["disabled"]))
+                    self.assertIn("仅观看", entry.get())
+                    self.assertEqual("恢复输入", action.cget("text"))
+                self.assertEqual("草稿", ui.text_input.get())
+                more = next(child for child in ui.viewer_target_controls_anchor.winfo_children()
+                            if isinstance(child, app.ttk.Menubutton) and child.cget("text") == "更多操作")
+                menu = more.nametowidget(more.cget("menu"))
+                self.root.tk.call(menu.cget("postcommand"))
+                states = {menu.entrycget(i, "label"): menu.entrycget(i, "state")
+                          for i in range(menu.index("end") + 1) if menu.type(i) == "command"}
+                self.assertEqual("disabled", states["发送本机剪贴板"])
+                self.assertEqual("disabled", states["粘贴到远端"])
+                self.assertEqual("normal", states["取回远端剪贴板"])
+                ui.send_viewer_text()
+                ui.window_text_controls[1].invoke()
+                owner.send_text.assert_not_called()
+                self.assertFalse(owner.read_only)
+                for entry, action, _ in (ui.main_text_controls, ui.window_text_controls):
+                    self.assertFalse(entry.instate(["disabled"]))
+                    self.assertEqual("草稿", entry.get())
+                    self.assertEqual("发送文本", action.cget("text"))
+                ui.main_text_controls[1].invoke()
+                owner.send_text.assert_called_once_with("草稿")
+                owner.remote_capabilities = 0
+                ui._set_viewer_file_action_state(False)
+                ui.send_viewer_text()
+                owner.send_text.assert_called_once()
+                self.assertTrue(ui.window_text_controls[1].instate(["disabled"]))
+                self.assertEqual("远端未开放输入", ui.window_text_controls[0].get())
+            finally:
+                ui.viewer = None
+                ui.close()
 
     def test_display_menu_scales_surface_and_keeps_pointer_aligned(self):
         ui = self.ui

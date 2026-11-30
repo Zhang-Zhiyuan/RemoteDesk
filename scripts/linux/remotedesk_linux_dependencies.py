@@ -208,7 +208,8 @@ def scrollable_dialog(parent, message: str, *, question: bool) -> bool:
     from tkinter import font as tkfont, ttk
     window = tk.Toplevel(parent, name="dependency_details")
     window.withdraw()
-    window.title("RemoteDesk · 运行环境")
+    title = "安装缺少的运行组件？" if question else "运行环境需要处理"
+    window.title("RemoteDesk · " + title)
     window.rowconfigure(0, weight=1)
     window.columnconfigure(0, weight=1)
     content = ttk.Frame(window, name="content", padding=14)
@@ -217,8 +218,7 @@ def scrollable_dialog(parent, message: str, *, question: bool) -> bool:
     content.columnconfigure(0, weight=1)
     width = min(760, max(1, parent.winfo_screenwidth() - 48))
     height = min(580, max(1, parent.winfo_screenheight() - 96))
-    heading = ttk.Label(content, text="安装缺少的运行组件？" if question else "运行环境需要处理",
-        wraplength=max(1, width - 40))
+    heading = ttk.Label(content, text=title, wraplength=max(1, width - 40))
     heading.grid(row=0, column=0, sticky="w", pady=(0, 10))
     details = ttk.Frame(content, name="details")
     details.grid(row=1, column=0, sticky="nsew")
@@ -266,7 +266,15 @@ def scrollable_dialog(parent, message: str, *, question: bool) -> bool:
                     button.pack(side="right", padx=(0, 8 if index else 0))
         button_height = (sum(button.winfo_reqheight() for button in buttons) + 6 * (len(buttons) - 1)
                          if stack else max(button.winfo_reqheight() for button in buttons))
-        needed = heading.winfo_reqheight() + button_height + 3 * tkfont.nametofont("TkDefaultFont").metrics("linespace") + 60
+        line_height = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        # On short screens the title bar already supplies the heading. Reserve a
+        # readable diagnostic line and complete consent buttons before repeating it.
+        repeat_heading = heading.winfo_reqheight() + button_height + line_height + 60 <= window.winfo_height()
+        if repeat_heading and not heading.grid_info():
+            heading.grid()
+        elif not repeat_heading and heading.grid_info():
+            heading.grid_remove()
+        needed = (heading.winfo_reqheight() if repeat_heading else 0) + button_height + 3 * line_height + 60
         # Stacking cannot help if even a single action is wider than the window.
         # Account for the actual font/DPI, rather than only a fixed pixel minimum.
         minimum_width = max(380, max(button.winfo_reqwidth() for button in buttons) + 28)
@@ -334,7 +342,6 @@ def dialog(message: str, *, question: bool, graphical: bool) -> bool:
 def run_installer(command: list[str], graphical: bool) -> tuple[int, str]:
     """Keep GUI responsive and apt output bounded; never kill a package transaction."""
     root = None
-    label = None
     progress = None
     if graphical:
         try:
@@ -342,13 +349,27 @@ def run_installer(command: list[str], graphical: bool) -> tuple[int, str]:
             from tkinter import ttk
             root = tk.Tk(className="RemoteDeskDependencies")
             root.title("RemoteDesk · 正在准备运行环境")
-            root.geometry("560x180")
-            label = tk.StringVar(value="请完成系统管理员授权；安装日志将显示在这里。")
-            ttk.Label(root, textvariable=label, wraplength=520).pack(padx=20, pady=20)
+            width = max(1, min(560, root.winfo_screenwidth() - 32))
+            height = max(1, min(200, root.winfo_screenheight() - 64))
+            root.geometry(f"{width}x{height}")
+            root.minsize(min(280, width), min(130, height))
+            root.columnconfigure(0, weight=1)
+            root.rowconfigure(0, weight=1)
+            status = tk.Text(root, wrap="word", width=1, height=1, padx=6, pady=6, font="TkDefaultFont")
+            status.grid(row=0, column=0, sticky="nsew", padx=(12, 0), pady=(12, 0))
+            scrollbar = ttk.Scrollbar(root, orient="vertical", command=status.yview)
+            scrollbar.grid(row=0, column=1, sticky="ns", padx=(0, 12), pady=(12, 0))
+            status.configure(yscrollcommand=scrollbar.set)
+            def show_status(message):
+                status.configure(state="normal")
+                status.delete("1.0", "end")
+                status.insert("1.0", message)
+                status.configure(state="disabled")
+            show_status("请完成系统管理员授权；安装日志将显示在这里。")
             progress = ttk.Progressbar(root, mode="indeterminate")
-            progress.pack(fill="x", padx=20, pady=10)
+            progress.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12, pady=12)
             progress.start(15)
-            root.protocol("WM_DELETE_WINDOW", lambda: label.set("包管理器仍在运行，请等待完成；授权窗口可以取消。"))
+            root.protocol("WM_DELETE_WINDOW", lambda: show_status("包管理器仍在运行，请等待完成；授权窗口可以取消。"))
             root.update()
         except Exception:
             if root is not None:
@@ -377,10 +398,14 @@ def run_installer(command: list[str], graphical: bool) -> tuple[int, str]:
         reader = threading.Thread(target=collect, name="RemoteDeskDependencyInstall", daemon=True)
         reader.start()
         if root is not None:
+            previous_line = None
             def poll():
+                nonlocal previous_line
                 with lock:
                     latest = tail[-1] if tail else "等待系统授权或包管理器响应……"
-                label.set(latest[-400:])
+                if latest != previous_line:
+                    previous_line = latest
+                    show_status(latest[-400:].rstrip("\r\n"))
                 if process.poll() is None:
                     root.after(100, poll)
                 else:

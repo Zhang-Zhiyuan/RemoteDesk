@@ -19,10 +19,12 @@ final class AndroidHostStatusText {
                 ? "兼容被控待启动\n点击启动兼容被控，无需录屏授权；设备发现仍在运行。"
                 : "已打开，可被局域网扫描\n点击启动兼容被控，无需录屏授权";
         }
-        if (serviceRunning && capturePaused) {
-            return "屏幕录制已停止\nH.264 录屏授权已结束，请重新授权恢复；设备发现仍在运行。";
+        if (capturePaused) {
+            return serviceRunning ? "H.264 录屏已停止，后台发现仍在运行\n点“重新授权，恢复被控”继续共享。"
+                : "H.264 录屏已停止\n点“重新授权，恢复被控”继续共享。";
         }
-        return serviceRunning ? "发现常驻中" : "已打开，可被局域网扫描\n等待屏幕录制授权";
+        return serviceRunning ? "后台发现已开启，屏幕尚未共享"
+            : "本机尚未共享屏幕\n点“启动被控端”后，系统会请求录屏授权。";
     }
 
     static String projectionStatus(boolean hostRunning, boolean activeCompatible,
@@ -46,7 +48,7 @@ final class AndroidHostStatusText {
         if (compatible) return accessibilityAvailable
             ? "发现常驻中，打开 RemoteDesk 启动兼容被控"
             : "发现常驻中，请在手机上开启无障碍权限";
-        return capturePaused ? "录屏已停止，打开 RemoteDesk 重新授权" : "发现常驻中，等待屏幕录制授权";
+        return capturePaused ? "录屏已停止，打开 RemoteDesk 重新授权" : "后台发现已开启，打开 RemoteDesk 可开始共享屏幕";
     }
 
     static String returnToSettingsHint() {

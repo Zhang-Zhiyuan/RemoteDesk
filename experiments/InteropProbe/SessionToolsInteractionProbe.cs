@@ -42,6 +42,12 @@ internal static class SessionToolsInteractionProbe
                 tasks = [original with { BytesTransferred = 1024 }, Snapshot()];
                 form.RefreshTasks(); SyntheticDpi.Pump();
                 var issues = new List<string>();
+                var list = form.TasksForTests;
+                int[] columnWidths = list.Columns.Cast<ColumnHeader>().Select(column => column.Width).ToArray();
+                Check(columnWidths.Sum() <= list.ClientSize.Width, "Default columns push transfer status outside the viewport.");
+                if (width == 440 && dpi == 96)
+                    Check(row.SubItems[2].Text == "50%" && row.SubItems[3].Text == "正在发送" &&
+                        details.Text.Contains("1 KB / 2 KB"), "Narrow tasks lost visible progress, direction or exact byte totals.");
                 Check(details.SelectedText == original.Destination, "Appending another task erased the selected receipt path.");
                 Check(ReferenceEquals(form.TasksForTests.FocusedItem, row), "Appending another task lost the keyboard-focused task.");
                 Check(details.Text.Contains("已请求取消", StringComparison.Ordinal), "Appending another task erased the current cancellation notice.");
@@ -61,7 +67,7 @@ internal static class SessionToolsInteractionProbe
                     viewport.ScrollControlIntoView(button); SyntheticDpi.Pump();
                     Check(button.Visible && viewport.RectangleToScreen(viewport.ClientRectangle).Contains(button.RectangleToScreen(button.ClientRectangle)), "Task action is unreachable: " + button.Text);
                 }
-                cases.Add(new { tag, transition, detailsFocusedBefore, detailsFocusedAfter = details.Focused,
+                cases.Add(new { tag, transition, listWidth = list.ClientSize.Width, columnWidths, detailsFocusedBefore, detailsFocusedAfter = details.Focused,
                     receiptSelectionAfterAppend, cancellationNoticeAfterAppend, issues });
                 failures.AddRange(issues.Select(issue => tag + ": " + issue));
                 Save(form, tag + "-after");
@@ -70,6 +76,24 @@ internal static class SessionToolsInteractionProbe
             int beforeClose = calls.Count;
             form.Close(); SyntheticDpi.Pump();
             Record("Closing panel continues transfers", calls.Count == beforeClose);
+        }
+
+        var unknown = Snapshot() with { Direction = RemoteFileTransferDirection.Download, TotalBytes = null };
+        using (var panel = new FileTransferTasksWindow(() => [unknown], (_, _) => Task.FromResult(false)))
+        {
+            panel.Show(); SyntheticDpi.Pump();
+            panel.ClientSize = new Size(1150, 540); SyntheticDpi.Pump();
+            var list = panel.TasksForTests;
+            list.Columns[1].Width = 400;
+            var selected = list.SelectedItems[0];
+            panel.ClientSize = new Size(440, 540); SyntheticDpi.Pump();
+            Record("Compact download shows direction and leaves unknown percentage unspecified",
+                selected.SubItems[2].Text == "—" && selected.SubItems[3].Text == "正在取回" &&
+                panel.DetailsForTests.Text.Contains("总量待确认"));
+            panel.ClientSize = new Size(1150, 540); SyntheticDpi.Pump();
+            Record("Widening restores the user's column width and selected task",
+                list.Columns[1].Width == 400 && list.Columns[0].Width > 0 &&
+                ReferenceEquals(list.SelectedItems[0], selected) && selected.SubItems[2].Text.Contains("总量待确认"));
         }
 
         // A pending cancel captures one task/generation, is not reissued, and

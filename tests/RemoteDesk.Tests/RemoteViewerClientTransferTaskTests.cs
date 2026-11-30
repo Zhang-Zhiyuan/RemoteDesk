@@ -179,6 +179,37 @@ public sealed class RemoteViewerClientTransferTaskTests
     }
 
     [Fact]
+    public async Task QuickResumeReleasesOnlyHeldInputsAndIgnoresLateMouseAndKeyUps()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        var held = RemoteInputCommand.MouseDown(RemoteMouseButton.Left, 20, 30);
+        var shift = RemoteInputCommand.KeyDown(0xA1, 0x36, RemoteKeyboardFlags.HasScanCode);
+        await peer.Client.SendInputAsync(held);
+        await peer.Client.SendInputAsync(shift);
+        await peer.Client.FlushInputAsync(peer.Token);
+        await peer.WaitUntilAsync(() => peer.Inputs.Contains(shift));
+
+        var gate = peer.ClientWriteGate;
+        await gate.WaitAsync(peer.Token);
+        try
+        {
+            await peer.Client.SendInputAsync(RemoteInputCommand.KeyUp(0x41));
+            peer.Client.SetLocalInputPaused(true);
+            await peer.Client.SendInputAsync(RemoteInputCommand.MouseUp(RemoteMouseButton.Left, 700, 800));
+            await peer.Client.SendInputAsync(RemoteInputCommand.KeyUp(0x42));
+            peer.Client.SetLocalInputPaused(false);
+        }
+        finally { gate.Release(); }
+
+        // The peer seeing new input on this connection orders all earlier packets.
+        await peer.AssertInputStillWorksAsync();
+        Assert.Equal(RemoteInputCommand.MouseUp(RemoteMouseButton.Left, 20, 30),
+            Assert.Single(peer.Inputs, input => input.Kind == RemoteInputKind.MouseUp));
+        Assert.Equal(shift with { Kind = RemoteInputKind.KeyUp },
+            Assert.Single(peer.Inputs, input => input.Kind == RemoteInputKind.KeyUp));
+    }
+
+    [Fact]
     public async Task CancelPullBeforeWriterAdmissionDoesNotSendOrRetainAnUnneededDrainBarrier()
     {
         await using var peer = await Peer.StartAsync(Modern);
@@ -227,8 +258,10 @@ public sealed class RemoteViewerClientTransferTaskTests
         await peer.WaitControlAsync(RemoteControlKind.FileTransferRequestClipboardFiles);
     }
 
-    [Fact]
-    public async Task PausingSharedClientReleasesBothViewerOwnersAtLatestGlobalPosition()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PausingSharedClientReleasesBothViewerOwnersAtLatestGlobalPosition(bool fromViewer)
     {
         await using var peer = await Peer.StartAsync(Modern);
         Exception? failure = null;
@@ -260,7 +293,11 @@ public sealed class RemoteViewerClientTransferTaskTests
                 Complete(peer.Client.SendInputAsync(RemoteInputCommand.MouseMove(80, 90)));
                 Complete(peer.Client.FlushInputAsync(peer.Token));
                 Complete(peer.WaitUntilAsync(() => peer.Inputs.Count == 3));
-                peer.Client.SetLocalInputPaused(true);
+                if (fromViewer)
+                    typeof(RemoteViewerWindow).GetMethod("ToggleLocalInputPause",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(first, null);
+                else
+                    peer.Client.SetLocalInputPaused(true);
                 Assert.True(first.LocalInputPausedForTests);
                 Assert.True(second.LocalInputPausedForTests);
                 Assert.Equal(0, Owner(first).PressedMouseButtonCount);
@@ -273,10 +310,11 @@ public sealed class RemoteViewerClientTransferTaskTests
         thread.Start();
         Assert.True(thread.Join(TimeSpan.FromSeconds(25)));
         Assert.Null(failure);
-        await peer.WaitUntilAsync(() => peer.Inputs.Count(input => input.Kind == RemoteInputKind.MouseUp) >= 2);
+        peer.Client.SetLocalInputPaused(false);
+        await peer.AssertInputStillWorksAsync();
         foreach (var button in new[] { RemoteMouseButton.Right, RemoteMouseButton.Middle })
             Assert.Equal(RemoteInputCommand.MouseUp(button, 80, 90),
-                peer.Inputs.First(input => input.Kind == RemoteInputKind.MouseUp && input.Button == button));
+                Assert.Single(peer.Inputs, input => input.Kind == RemoteInputKind.MouseUp && input.Button == button));
         Assert.True(peer.Client.IsConnected);
     }
 

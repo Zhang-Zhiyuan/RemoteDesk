@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/linux"))
 import remotedesk_linux_dependencies as deps
@@ -71,6 +72,46 @@ class LinuxDependencyDialogTests(unittest.TestCase):
             with self.subTest(points=points):
                 font.nametofont("TkDefaultFont").configure(size=points)
                 self.assertFalse(self.exercise(False, "dismiss"))
+
+    def test_installer_long_output_scrolls_without_hiding_progress(self):
+        import contextlib
+        import io
+        import tkinter as tk
+        from tkinter import ttk
+
+        message = "一段很长的安装输出 " * 35
+        observed = []
+        create_root = tk.Tk
+        def test_window(**kwargs):
+            window = create_root(**kwargs)
+            def inspect():
+                try:
+                    body = next(w for w in window.winfo_children() if isinstance(w, tk.Text))
+                    self.assertIn(message.strip(), body.get("1.0", "end-1c"))
+                    bar = next(w for w in window.winfo_children() if isinstance(w, ttk.Progressbar))
+                    self.assertTrue(bar.winfo_ismapped())
+                    self.assertLessEqual(window.winfo_width(), window.winfo_screenwidth())
+                    self.assertLessEqual(bar.winfo_rooty() + bar.winfo_height(),
+                                         window.winfo_rooty() + window.winfo_height())
+                    scrollbar = next(w for w in window.winfo_children() if isinstance(w, ttk.Scrollbar))
+                    window.tk.call(scrollbar.cget("command"), "moveto", 1)
+                    window.update_idletasks()
+                    self.assertGreater(body.yview()[0], 0)
+                    self.assertEqual(1, body.yview()[1])
+                    observed.append(True)
+                except Exception as error:
+                    observed.append(error)
+            window.after(400, inspect)
+            return window
+
+        process = mock.Mock(stdout=io.StringIO(message + "\n"))
+        process.poll.side_effect = lambda: 0 if observed else None
+        process.wait.return_value = 0
+        with mock.patch.object(tk, "Tk", side_effect=test_window), \
+                mock.patch.object(deps.subprocess, "Popen", return_value=process), contextlib.redirect_stdout(io.StringIO()):
+            code, tail = deps.run_installer(["example-installer"], graphical=True)
+        self.assertEqual((0, message + "\n"), (code, tail))
+        self.assertEqual([True], observed)
 
     def test_long_consent_defaults_to_cancel_and_dismiss_does_not_accept(self):
         self.assertFalse(self.exercise(True, "dismiss"))

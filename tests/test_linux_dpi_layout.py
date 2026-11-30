@@ -255,6 +255,58 @@ class RealServerDpiLayoutTests(unittest.TestCase):
         self.assertFalse(ui._show_file_transfer_confirmation_dialog(self.root, "隔离DPI确认", "确认发送文件和文件夹", items, "完整路径可在下方滚动查看。"))
         self.assertEqual([True], inspected)
 
+    def test_relay_address_dialog_keeps_selection_and_entire_endpoints_reachable(self):
+        ui = self.ui
+        ui.relay_device_id = "local"
+        addresses = [f"2001:db8:1234:5678:9abc:def0:1234:{index:x}" for index in range(48)]
+        ui._show_relay_addresses(None, dict(machineName="测试设备", deviceId="9f19cecb-6587-41f7-aeef-b7119f8f15bb",
+                                            directAddresses=addresses, directPort=40565))
+        self.settle()
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, app.tk.Toplevel))
+        self.assert_window_fits_screen(dialog)
+        children = list(self.descendants(dialog))
+        action = next(w for w in children if isinstance(w, app.ttk.Button))
+        self.assert_control_fits(action, dialog)
+        box = next(w for w in children if isinstance(w, app.tk.Listbox))
+        self.assertEqual(f"[{addresses[0]}]:40565", box.get(0))
+        self.assertEqual((0,), box.curselection())
+        self.assertGreaterEqual(box.winfo_height(), app.tkfont.Font(root=self.root, font=box.cget("font")).metrics("linespace"))
+        bars = [w for w in children if isinstance(w, app.ttk.Scrollbar)]
+        self.assertEqual({"horizontal", "vertical"}, {str(w.cget("orient")) for w in bars})
+        for bar in bars:
+            self.assert_control_fits(bar, dialog)
+            self.root.tk.call(bar.cget("command"), "moveto", 1)
+        self.settle()
+        self.assertEqual(1, box.yview()[1])
+        self.assertEqual(1, box.xview()[1])
+        self.evidence("relay-addresses", dialog)
+
+    def test_receipt_and_task_details_scroll_to_last_path(self):
+        ui = self.ui
+        ui.viewer_window = None
+        ui.viewer = None
+        details = "\n".join(f"/test/接收结果/资料-{index:03}.txt" for index in range(80))
+        ui._show_file_transfer_results(details)
+        self.settle()
+        result = next(w for w in self.root.winfo_children() if isinstance(w, app.tk.Toplevel))
+        ui._show_transfer_tasks()
+        panel = ui.transfer_task_panel
+        panel._set_details("owned", details)
+        self.settle()
+        for win in (result, panel.window):
+            self.assert_window_fits_screen(win)
+            widgets = list(self.descendants(win))
+            self.assert_control_fits(next(w for w in widgets if isinstance(w, app.ttk.Button)), win)
+            text = next(w for w in widgets if isinstance(w, app.tk.Text))
+            bar = next(w for w in widgets if isinstance(w, app.ttk.Scrollbar) and w.master is text.master
+                       and str(w.cget("orient")) == "vertical" and w.grid_info()["row"] == text.grid_info()["row"])
+            self.assert_control_fits(bar, win)
+            self.root.tk.call(bar.cget("command"), "moveto", 1)
+            self.settle()
+            self.assertEqual(1, text.yview()[1])
+            self.assertTrue(text.get("1.0", "end-1c").endswith("/资料-079.txt"))
+        self.evidence("transfer-task-details", panel.window)
+
     def test_live_font_changes_keep_table_rows_readable_and_layout_settled(self):
         ui = self.ui
         ui.viewer = app.ViewerConnection("192.0.2.1", 1, "owned", queue.Queue(), 1)

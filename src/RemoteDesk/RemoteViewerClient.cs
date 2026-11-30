@@ -632,6 +632,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 throw new InvalidOperationException("本机缺少 H.264 解码组件，正在准备组件，请稍后重试连接。");
             }
             TcpClient? tcpClient = null;
+            NetworkStream? stream = null;
             var cancellationTokenSource = new CancellationTokenSource();
             SecureSession? session = null;
             Task? receiveLoopTask = null;
@@ -691,7 +692,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                             message => Log?.Invoke(message))
                         .ConfigureAwait(false);
                 }
-                NetworkStream stream = tcpClient.GetStream();
+                stream = tcpClient.GetStream();
                 session = await Protocol.AuthenticateClientAsync(
                     stream,
                     password,
@@ -858,9 +859,14 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
                 if (timedOut)
                 {
-                    throw new TimeoutException(
-                        "连接或认证超时，请检查 IP、端口、防火墙和被控端状态。",
-                        ex);
+                    string message = (session, stream, relayRoute) switch
+                    {
+                        (not null, _, _) => "设备认证已通过，但远控会话准备超时。请重试并查看被控端状态。",
+                        (_, not null, _) => "远控通道已连通，但等待设备认证超时。请检查被控端的 RemoteDesk 是否正常响应。",
+                        (_, _, null) => $"IP 直连超时，无法连接 {NetworkUtils.FormatEndpoint(host, port)}。请核对地址和监听端口。如果设备已在中继上线，可从「公网中继」连接。",
+                        _ => "建立中继通道超时。请检查中继服务器是否可达，并确认目标设备仍在线。"
+                    };
+                    throw new TimeoutException(message, ex);
                 }
 
                 throw new OperationCanceledException(
@@ -1323,6 +1329,9 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     expectedConnectionGeneration &&
                 CanQueueInput(expectedConnection))
             {
+                // The shared client already owns pause cleanup. Let this window
+                // forget its press without transmitting a second release.
+                if (IsLocalInputPaused && IsLocalInputRelease(command)) return true;
                 queuedForTcp =
                     TryQueueInputLocked(command);
             }
@@ -1419,7 +1428,9 @@ internal sealed partial class RemoteViewerClient : IDisposable
     private bool TryQueueInputLocked(
         RemoteInputCommand command)
     {
-        if (IsLocalInputPaused && !IsLocalInputRelease(command)) return false;
+        // Pause itself queues releases for inputs we actually sent. A new mouse-up
+        // from the viewer would move the remote pointer even with no button down.
+        if (IsLocalInputPaused) return false;
         InvalidateNativeDetails();
         if (command.Kind == RemoteInputKind.MouseMove &&
             _pendingReliablePointerInputs == 0 &&

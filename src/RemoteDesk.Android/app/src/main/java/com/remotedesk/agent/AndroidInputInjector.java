@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.function.BooleanSupplier;
 
 final class AndroidInputInjector {
     private static final int INPUT_PAYLOAD_LENGTH = 14;
@@ -65,7 +66,7 @@ final class AndroidInputInjector {
     }
 
     static boolean apply(byte[] payload, int frameWidth, int frameHeight, int sourceWidth, int sourceHeight,
-            GestureState gestureState, java.util.function.BooleanSupplier authorized) {
+            GestureState gestureState, BooleanSupplier authorized) {
         if (gestureState == null || !authorized.getAsBoolean()) {
             return false;
         }
@@ -80,30 +81,29 @@ final class AndroidInputInjector {
         int frameY = readInt32LittleEndian(payload, 6);
         int data = readInt32LittleEndian(payload, 10);
 
-        // TCP can deliver a click and following typing together after network
-        // backpressure. Posting an accessibility gesture is not its completion:
-        // wait on the input worker so characters cannot precede the focus change.
-        if (requiresCompletedPointerRelease(kind) && !gestureState.awaitPendingRelease()) {
-            AndroidSessionLog.info("Prior pointer release did not complete; subsequent input was not injected.");
-            return false;
-        }
-        if (!authorized.getAsBoolean()) return false;
-
         if (kind == INPUT_TEXT) {
-            return dispatchTextInput(data, authorized);
+            return isSupportedTextCodePoint(data) && gestureState.pump.postAfterRelease(
+                authorized, () -> dispatchTextInput(data, authorized));
         }
 
         if (kind == INPUT_KEY_DOWN || kind == INPUT_KEY_UP) {
             // Key messages use the existing X/Y slots for scanCode/flags, not screen geometry.
             int shortcut = gestureState.clipboardKeys.key(data, frameX, frameY, kind == INPUT_KEY_DOWN);
-            if (shortcut != 0)
-                return RemoteDeskAccessibilityService.clipboardActionFromAnyThread(shortcut, authorized);
+            if (shortcut != 0) return gestureState.pump.postAfterRelease(authorized,
+                () -> RemoteDeskAccessibilityService.clipboardActionFromAnyThread(shortcut, authorized));
             if (AndroidClipboardShortcutState.isModifier(data) || kind == INPUT_KEY_UP) return true;
             // Unsupported chords must not become bare Android global actions
             // (e.g. Shift+Tab opening Quick Settings or Ctrl+Home going Home).
             if (!gestureState.clipboardKeys.permitsBareKey(data)) return false;
-            return dispatchKeyAction(data, authorized);
+            return gestureState.pump.postAfterRelease(authorized, () -> dispatchKeyAction(data, authorized));
         }
+
+        // Starting another accessibility gesture can cancel the previous tap.
+        if (requiresCompletedPointerRelease(kind) && !gestureState.awaitPendingRelease()) {
+            AndroidSessionLog.info("Previous pointer release was still pending or canceled; next gesture was skipped.");
+            return false;
+        }
+        if (!authorized.getAsBoolean()) return false;
 
         if (!requiresFrameGeometry(kind)) {
             return false;
@@ -167,7 +167,7 @@ final class AndroidInputInjector {
     }
 
     static boolean requiresCompletedPointerRelease(int kind) {
-        return kind == INPUT_TEXT || kind == INPUT_KEY_DOWN || kind == INPUT_MOUSE_DOWN;
+        return kind == INPUT_MOUSE_DOWN || kind == INPUT_MOUSE_WHEEL || kind == INPUT_PINCH_ZOOM;
     }
 
     private static boolean beginTouch(GestureState state, PointF point) {

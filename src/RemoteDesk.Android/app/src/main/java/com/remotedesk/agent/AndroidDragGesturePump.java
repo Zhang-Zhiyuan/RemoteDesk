@@ -1,6 +1,10 @@
 package com.remotedesk.agent;
 
+import java.util.ArrayDeque;
+import java.util.function.BooleanSupplier;
+
 final class AndroidDragGesturePump {
+    static final int MAX_PENDING_KEY_ACTIONS = 1024;
     interface Dispatcher {
         boolean dispatch(Segment segment, ResultCallback callback);
 
@@ -79,6 +83,7 @@ final class AndroidDragGesturePump {
 
     private final Object lock = new Object();
     private final Dispatcher dispatcher;
+    private final ArrayDeque<BooleanSupplier> pendingKeyActions = new ArrayDeque<>();
 
     private long generation;
     private long nextSequence;
@@ -164,6 +169,7 @@ final class AndroidDragGesturePump {
     void cancel() {
         Segment segment = null;
         synchronized (lock) {
+            pendingKeyActions.clear();
             if (!active) {
                 return;
             }
@@ -237,6 +243,18 @@ final class AndroidDragGesturePump {
                 inFlight,
                 hasPendingPoint,
                 releasePending);
+        }
+    }
+
+    // The actions only post to the accessibility handler. Post under the same
+    // lock as completion so a later character cannot overtake the first one.
+    boolean postAfterRelease(BooleanSupplier authorized, BooleanSupplier postAction) {
+        synchronized (lock) {
+            if (!authorized.getAsBoolean()) return false;
+            if (!releasePending) return postAction.getAsBoolean();
+            if (pendingKeyActions.size() >= MAX_PENDING_KEY_ACTIONS) return false;
+            pendingKeyActions.addLast(() -> authorized.getAsBoolean() && postAction.getAsBoolean());
+            return true;
         }
     }
 
@@ -339,7 +357,13 @@ final class AndroidDragGesturePump {
                 clearLocked();
                 generation = nextGeneration(generation);
             } else if (!completed.willContinue) {
-                clearLocked();
+                try {
+                    while (!pendingKeyActions.isEmpty()) {
+                        pendingKeyActions.removeFirst().getAsBoolean();
+                    }
+                } finally {
+                    clearLocked();
+                }
             } else if (releasePending) {
                 next = preparePendingSegmentLocked(false, false);
             } else if (hasPendingPoint) {
@@ -355,6 +379,7 @@ final class AndroidDragGesturePump {
     }
 
     private void clearLocked() {
+        pendingKeyActions.clear();
         active = false;
         acceptingInput = false;
         inFlight = false;

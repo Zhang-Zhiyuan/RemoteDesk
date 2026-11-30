@@ -54,9 +54,10 @@ final class AndroidRelayPanel extends LinearLayout {
             String hostText = getContext().getString(R.string.relay_host_status,
                 RemoteDeskForegroundService.getRelayStatus());
             if (!hostText.contentEquals(hostStatus.getText())) hostStatus.setText(hostText);
-            String action = AndroidFleetUpdate.enabled(getContext()) ? AndroidFleetUpdate.actionLabel(getContext()) : "";
+            String action = !BuildConfig.DEBUG && AndroidFleetUpdate.enabled(getContext())
+                ? AndroidFleetUpdate.actionLabel(getContext()) : "";
             if (!action.contentEquals(installUpdate.getText())) installUpdate.setText(action);
-            installUpdate.setVisibility(action.isEmpty() || BuildConfig.DEBUG ? GONE : VISIBLE);
+            installUpdate.setVisibility(action.isEmpty() ? GONE : VISIBLE);
             if (content.getVisibility() == VISIBLE && System.currentTimeMillis() - lastRefresh > 15000) refresh();
             ui.postDelayed(this, 1000);
         }

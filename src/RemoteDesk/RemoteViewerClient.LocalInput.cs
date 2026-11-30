@@ -15,7 +15,6 @@ internal sealed partial class RemoteViewerClient
 
     public void SetLocalInputPaused(bool paused)
     {
-        bool wake = false;
         lock (_inputLock)
         {
             if ((_localInputPaused != 0) == paused) return;
@@ -24,44 +23,36 @@ internal sealed partial class RemoteViewerClient
             if (paused)
             {
                 Volatile.Read(ref _idleH264Refresh)?.CancelInput();
-                var releases = new List<RemoteInputCommand>();
-                while (_inputQueue.TryDequeue(out RemoteInputCommand command))
-                {
-                    if (IsLocalInputRelease(command)) releases.Add(command);
-                    if (IsReliablePointerInput(command))
-                        _pendingReliablePointerInputs = Math.Max(0, _pendingReliablePointerInputs - 1);
-                }
-                releases.AddRange(_localHeldKeys.Values.Select(command => command with { Kind = RemoteInputKind.KeyUp }));
-                releases.AddRange(_localHeldButtons.Values.Select(command => command with
-                {
-                    Kind = RemoteInputKind.MouseUp,
-                    X = _localLastPointerInput?.X ?? command.X,
-                    Y = _localLastPointerInput?.Y ?? command.Y
-                }));
-                // Bounded normal input admission has already limited this collection. Preserve
-                // every queued up; the ordinary queue cap must not discard cleanup releases.
-                foreach (RemoteInputCommand command in releases.Distinct())
-                {
-                    _inputQueue.Enqueue(command, Math.Max(MaxQueuedInputs, releases.Count));
-                    if (IsReliablePointerInput(command)) _pendingReliablePointerInputs++;
-                }
                 _lowLatencyVideoTransport?.DiscardPendingMouseMove();
                 Interlocked.Increment(ref _mouseRouteGeneration);
-                wake = true; // Also complete flush waiters after discarding ordinary input.
             }
-        }
-        if (wake)
-        {
-            ReleaseInputLoop();
-            lock (_inputLock)
+            // An old batch may already be waiting on the writer. Rebuild releases on
+            // both transitions from downs admitted to that writer under this same lock.
+            while (_inputQueue.TryDequeue(out var previous))
             {
-                if (!_inputWriteInProgress && _inputQueue.Count == 0)
+                if (IsReliablePointerInput(previous))
+                    _pendingReliablePointerInputs = Math.Max(0, _pendingReliablePointerInputs - 1);
+            }
+            int capacity = Math.Max(MaxQueuedInputs, _localHeldKeys.Count + _localHeldButtons.Count);
+            foreach (var key in _localHeldKeys.Values)
+                _inputQueue.Enqueue(key with { Kind = RemoteInputKind.KeyUp }, capacity);
+            foreach (var button in _localHeldButtons.Values)
+            {
+                _inputQueue.Enqueue(button with
                 {
-                    foreach (var waiter in _inputFlushWaiters) waiter.TrySetResult(true);
-                    _inputFlushWaiters.Clear();
-                }
+                    Kind = RemoteInputKind.MouseUp,
+                    X = _localLastPointerInput?.X ?? button.X,
+                    Y = _localLastPointerInput?.Y ?? button.Y
+                }, capacity);
+                _pendingReliablePointerInputs++;
+            }
+            if (!_inputWriteInProgress && _inputQueue.Count == 0)
+            {
+                foreach (var waiter in _inputFlushWaiters) waiter.TrySetResult(true);
+                _inputFlushWaiters.Clear();
             }
         }
+        ReleaseInputLoop();
         LocalInputPausedChanged?.Invoke(paused);
     }
 
@@ -86,8 +77,8 @@ internal sealed partial class RemoteViewerClient
     {
         lock (_inputLock)
         {
-            if (generation != _inputConnectionGeneration ||
-                (!IsLocalInputRelease(command) && !IsLocalInputIntentCurrent(intentRevision)) ||
+            if (generation != _inputConnectionGeneration || intentRevision != _localInputIntentRevision ||
+                (IsLocalInputPaused && !IsLocalInputRelease(command)) ||
                 (command.Kind == RemoteInputKind.MouseMove && mouseRouteGeneration != Interlocked.Read(ref _mouseRouteGeneration)))
                 return false;
             switch (command.Kind)

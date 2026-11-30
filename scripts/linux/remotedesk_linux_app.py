@@ -877,17 +877,19 @@ def calculate_adaptive_window_geometry(
     minimum_size: tuple[int, int],
     anchor_bounds: tuple[int, int, int, int] | None = None,
     margin: int = WINDOW_MARGIN_PIXELS,
+    frame_extents: tuple[int, int, int, int] = (0, 0, 0, 0),
 ) -> AdaptiveWindowGeometry:
     screen_x, screen_y, screen_width, screen_height = screen_bounds
     screen_width = max(1, int(screen_width))
     screen_height = max(1, int(screen_height))
     requested_margin = max(0, int(margin))
-    margin_x = min(requested_margin, max(0, (screen_width - 1) // 2))
-    margin_y = min(requested_margin, max(0, (screen_height - 1) // 2))
+    margin_x = min(requested_margin, screen_width // 24)
+    margin_y = min(requested_margin, screen_height // 24)
     available_x = int(screen_x) + margin_x
     available_y = int(screen_y) + margin_y
-    available_width = max(1, screen_width - margin_x * 2)
-    available_height = max(1, screen_height - margin_y * 2)
+    left, right, top, bottom = (max(0, int(value)) for value in frame_extents)
+    available_width = max(1, screen_width - margin_x * 2 - left - right)
+    available_height = max(1, screen_height - margin_y * 2 - top - bottom)
 
     requested_minimum_width = max(1, int(minimum_size[0]))
     requested_minimum_height = max(1, int(minimum_size[1]))
@@ -903,8 +905,9 @@ def calculate_adaptive_window_geometry(
     )
 
     anchor_x, anchor_y, anchor_width, anchor_height = anchor_bounds or screen_bounds
-    centered_x = int(anchor_x) + (max(1, int(anchor_width)) - width) // 2
-    centered_y = int(anchor_y) + (max(1, int(anchor_height)) - height) // 2
+    # Tk sizes the client but positions the decorated top-left corner.
+    centered_x = int(anchor_x) + (max(1, int(anchor_width)) - width - left - right) // 2
+    centered_y = int(anchor_y) + (max(1, int(anchor_height)) - height - top - bottom) // 2
     maximum_x = max(available_x, available_x + available_width - width)
     maximum_y = max(available_y, available_y + available_height - height)
     x = max(available_x, min(centered_x, maximum_x))
@@ -990,6 +993,110 @@ def query_xrandr_monitor_bounds() -> list[tuple[int, int, int, int]]:
     return parse_xrandr_monitor_bounds(completed.stdout) if completed.returncode == 0 else []
 
 
+def x11_window_constraints(window: tk.Misc) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None]:
+    """Read the current desktop work area and this Tk window's EWMH frame extents."""
+    if _clipboard_x11 is None:
+        return None, None
+    x11 = _clipboard_x11
+    ulong = ctypes.c_ulong
+    data_pointer = ctypes.POINTER(ulong)
+    display = x11.XOpenDisplay(window.winfo_screen().encode())
+    if not display:
+        return None, None
+    try:
+        x11.XFree.argtypes = (ctypes.c_void_p,)
+        x11.XQueryTree.argtypes = (ctypes.c_void_p, ulong, data_pointer, data_pointer,
+                                   ctypes.POINTER(data_pointer), ctypes.POINTER(ctypes.c_uint))
+        x11.XDefaultRootWindow.argtypes = (ctypes.c_void_p,)
+        x11.XDefaultRootWindow.restype = ulong
+        root = ulong(x11.XDefaultRootWindow(display))
+        wrapper = ulong()
+        if window.winfo_ismapped():
+            children, count = data_pointer(), ctypes.c_uint()
+            x11.XQueryTree(display, window.winfo_id(), ctypes.byref(root), ctypes.byref(wrapper),
+                           ctypes.byref(children), ctypes.byref(count))
+            if children:
+                x11.XFree(children)
+
+        x11.XGetWindowProperty.argtypes = (ctypes.c_void_p, ulong, ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ulong, data_pointer, ctypes.POINTER(ctypes.c_int), data_pointer, data_pointer,
+            ctypes.POINTER(data_pointer))
+
+        def cardinals(xid: int, name: bytes) -> tuple[int, ...]:
+            atom = x11.XInternAtom(display, name, 1)
+            if not atom:
+                return ()
+            kind, bits, length, remaining, data = ulong(), ctypes.c_int(), ulong(), ulong(), data_pointer()
+            status = x11.XGetWindowProperty(display, xid, atom, 0, 1024, 0, 6, ctypes.byref(kind),
+                ctypes.byref(bits), ctypes.byref(length), ctypes.byref(remaining), ctypes.byref(data))
+            try:
+                return tuple(data[:length.value]) if status == 0 and kind.value == 6 and bits.value == 32 and data else ()
+            finally:
+                if data:
+                    x11.XFree(data)
+
+        desktops = cardinals(root.value, b"_NET_CURRENT_DESKTOP")
+        start = 4 * (desktops[0] if desktops else 0)
+        area = cardinals(root.value, b"_NET_WORKAREA")[start:start + 4]
+        workarea = None
+        if len(area) == 4 and area[2] and area[3]:
+            workarea = (ctypes.c_int32(area[0]).value, ctypes.c_int32(area[1]).value, area[2], area[3])
+        frame = cardinals(wrapper.value, b"_NET_FRAME_EXTENTS") if wrapper.value else ()
+        return workarea, (frame[0], frame[1], frame[2], frame[3]) if len(frame) == 4 else None
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def monitor_workarea(monitor: tuple[int, int, int, int], workarea: tuple[int, int, int, int] | None) -> tuple[int, int, int, int]:
+    if workarea is not None:
+        x, y = max(monitor[0], workarea[0]), max(monitor[1], workarea[1])
+        right = min(monitor[0] + monitor[2], workarea[0] + workarea[2])
+        bottom = min(monitor[1] + monitor[3], workarea[1] + workarea[3])
+        if right > x and bottom > y:
+            return x, y, right - x, bottom - y
+    return monitor
+
+
+@functools.lru_cache(maxsize=1)
+def _read_wslg_workareas(path: Path, modified_ns: int, size: int) -> dict:
+    # WSLg doesn't expose _NET_WORKAREA. Weston records Windows work areas in
+    # the same translated coordinates as its XRandR outputs. Ignore older layouts.
+    areas = {}
+    with path.open("rb") as stream:
+        stream.seek(max(0, size - 131072))
+        data = stream.read(131072)
+    point = rb"\((-?\d+),(-?\d+)\)"
+    pattern = rb"Translated workarea:" + point + b"-" + point + rb" at rdp-\d+:" + point + b"-" + point
+    for match in re.finditer(pattern, data):
+        x, y, right, bottom, mx, my, mr, mb = map(int, match.groups())
+        if mx <= x < right <= mr and my <= y < bottom <= mb:
+            areas[mx, my, mr - mx, mb - my] = (x, y, right - x, bottom - y)
+    return areas
+
+
+def wslg_monitor_workarea(screen: str, monitor: tuple[int, int, int, int]) -> tuple[int, int, int, int] | None:
+    if screen not in (":0", ":0.0"):
+        return None
+    try:
+        if not os.path.samefile("/tmp/.X11-unix/X0", "/mnt/wslg/.X11-unix/X0"):
+            return None
+    except OSError:
+        return None
+    try:
+        path = Path("/mnt/wslg/weston.log")
+        stat = path.stat()
+        reported = _read_wslg_workareas(path, stat.st_mtime_ns, stat.st_size).get(monitor)
+        if reported:
+            return reported
+    except OSError:
+        pass
+    # When Weston logging is unavailable, reserve a taskbar-sized inset on
+    # each side. The Windows taskbar can be on a different edge per display.
+    x, y, width, height = monitor
+    inset = min(96, max(48, min(width, height) // 20), min(width, height) // 8)
+    return x + inset, y + inset, width - inset * 2, height - inset * 2
+
+
 def normalize_tk_ui_scale(tk_scaling: float) -> float:
     if not math.isfinite(tk_scaling) or tk_scaling <= 0:
         return 1.0
@@ -1037,12 +1144,13 @@ def apply_adaptive_window_geometry(
     anchor_bounds: tuple[int, int, int, int] | None = None
     if parent is not None:
         try:
-            anchor_bounds = (
-                int(parent.winfo_rootx()),
-                int(parent.winfo_rooty()),
-                max(1, int(parent.winfo_width())),
-                max(1, int(parent.winfo_height())),
-            )
+            if parent.winfo_ismapped():
+                anchor_bounds = (
+                    int(parent.winfo_rootx()),
+                    int(parent.winfo_rooty()),
+                    max(1, int(parent.winfo_width())),
+                    max(1, int(parent.winfo_height())),
+                )
         except tk.TclError:
             anchor_bounds = None
 
@@ -1063,15 +1171,43 @@ def apply_adaptive_window_geometry(
     if active_monitor is not None:
         screen_x, screen_y, screen_width, screen_height = active_monitor
 
+    monitor = (screen_x, screen_y, screen_width, screen_height)
+    mapped = bool(window.winfo_ismapped())
+    reference = parent.winfo_toplevel() if not mapped and anchor_bounds is not None else window
+    workarea, frame = x11_window_constraints(reference)
+    if workarea is None:
+        workarea = wslg_monitor_workarea(window.winfo_screen(), monitor)
+    if not frame or not any(frame):
+        # Weston and older WMs can report just the client rectangle. Tk's
+        # positive placement is the outer origin; root coordinates are the client.
+        placement = re.fullmatch(r"\d+x\d+\+(-?\d+)\+(-?\d+)", reference.geometry())
+        if placement and reference.winfo_ismapped():
+            left = max(0, reference.winfo_rootx() - int(placement[1]))
+            top = max(0, reference.winfo_rooty() - int(placement[2]))
+            if left < screen_width // 2 and top < screen_height // 2:
+                frame = (left, left, top, left)
     geometry = calculate_adaptive_window_geometry(
-        (screen_x, screen_y, screen_width, screen_height),
+        monitor_workarea(monitor, workarea),
         scaled_preferred_size,
         scaled_minimum_size,
         anchor_bounds,
         margin=max(0, round(WINDOW_MARGIN_PIXELS * ui_scale)),
+        frame_extents=frame or (0, 0, 0, 0),
     )
     window.minsize(geometry.minimum_width, geometry.minimum_height)
     window.geometry(geometry.to_tk_geometry())
+    if not mapped:
+        previous = getattr(window, "_adaptive_map_binding", None)
+        if previous:
+            window.unbind("<Map>", previous)
+
+        def fit_when_decorated(event: tk.Event) -> None:
+            if event.widget is window:
+                window.unbind("<Map>", window._adaptive_map_binding)
+                window._adaptive_map_binding = None
+                apply_adaptive_window_geometry(window, preferred_size, minimum_size, parent)
+
+        window._adaptive_map_binding = window.bind("<Map>", fit_when_decorated, add="+")
     return geometry
 
 
@@ -5772,6 +5908,7 @@ class RemoteDeskLinuxApp:
         self._build_host_tab(notebook)
         self._build_viewer_tab(notebook)
         self._build_relay_tab(notebook)
+        self._fit_main_tabs(notebook)
         self._restore_host_preferences()
         self.host_ssh_traces = [(variable, variable.trace_add("write", lambda *_: self._ssh_host_setting_changed()))
                                 for variable in (self.host_password, self.host_ssh_port)]
@@ -6094,12 +6231,29 @@ class RemoteDeskLinuxApp:
         dialog = tk.Toplevel(self.root)
         dialog.title(f"{target['machineName']} · 最新地址")
         dialog.transient(self.root)
-        ttk.Label(dialog, text=f"设备 ID：{target['deviceId']}\n仅可达的地址能直连；跨网仍用中转。", padding=12).pack(fill=tk.X)
-        addresses = tk.Listbox(dialog, width=52, height=min(8, len(target["directAddresses"])))
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(2, weight=1)
+        identity = ttk.Frame(dialog)
+        identity.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(8, 0))
+        identity.columnconfigure(1, weight=1)
+        ttk.Label(identity, text="设备 ID").grid(row=0, column=0, padx=(0, 6))
+        device_id = ttk.Entry(identity, width=1)
+        device_id.insert(0, target["deviceId"])
+        device_id.configure(state="readonly")
+        device_id.grid(row=0, column=1, sticky="ew")
+        hint = ttk.Label(dialog, text="请选择本机可达的地址。")
+        hint.grid(row=1, column=0, columnspan=2, sticky="w", padx=12, pady=4)
+        addresses = tk.Listbox(dialog, width=1, height=1, exportselection=False)
         for address in target["directAddresses"]:
-            addresses.insert(tk.END, f"{address}:{target['directPort']}")
+            host = f"[{address}]" if ":" in address and not address.startswith("[") else address
+            addresses.insert(tk.END, f"{host}:{target['directPort']}")
         addresses.selection_set(0)
-        addresses.pack(fill=tk.BOTH, expand=True, padx=12)
+        addresses.grid(row=2, column=0, sticky="nsew", padx=(12, 0))
+        vertical = ttk.Scrollbar(dialog, orient="vertical", command=addresses.yview)
+        vertical.grid(row=2, column=1, sticky="ns", padx=(0, 12))
+        horizontal = ttk.Scrollbar(dialog, orient="horizontal", command=addresses.xview)
+        horizontal.grid(row=3, column=0, sticky="ew", padx=(12, 0))
+        addresses.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
 
         def use():
             choice = addresses.curselection()
@@ -6113,7 +6267,10 @@ class RemoteDeskLinuxApp:
             self.main_notebook.select(1)
             dialog.destroy()
         ttk.Button(dialog, text="填入 IP 直连", command=use,
-                   state=tk.DISABLED if target["deviceId"] == self.relay_device_id else tk.NORMAL).pack(pady=12)
+                   state=tk.DISABLED if target["deviceId"] == self.relay_device_id else tk.NORMAL).grid(
+                       row=4, column=0, columnspan=2, sticky="e", padx=12, pady=8)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        apply_adaptive_window_geometry(dialog, preferred_size=(540, 300), minimum_size=(300, 210), parent=self.root)
 
     def _save_relay(self):
         if self.closing or self.relay_setup_busy:
@@ -6892,6 +7049,7 @@ class RemoteDeskLinuxApp:
         )
         style.configure("TNotebook", background=APP_BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
         style.configure("TNotebook.Tab", padding=(20, 10), font=("DejaVu Sans", 10, "bold"))
+        style.configure("Compact.TNotebook.Tab", padding=(6, 5))
         style.map(
             "TNotebook.Tab",
             padding=[("selected", (20, 10))],
@@ -6944,6 +7102,7 @@ class RemoteDeskLinuxApp:
         )
         style.configure("ViewerStatus.TLabel", background=VIEWER_STATUS_BG, foreground="#cbd5e1", padding=(12, 7))
         style.configure("Viewer.TEntry", padding=(9, 7), fieldbackground="#172033", foreground=VIEWER_TEXT_COLOR, bordercolor="#334155")
+        style.map("Viewer.TEntry", foreground=[("disabled", "#cbd5e1")])
         style.configure("Viewer.TCombobox", padding=(9, 7), fieldbackground="#172033", foreground=VIEWER_TEXT_COLOR, bordercolor="#334155")
         style.configure("Viewer.TButton", padding=(12, 7), background="#172033", foreground=VIEWER_TEXT_COLOR, borderwidth=0)
         style.map("Viewer.TButton", background=[("active", "#1e293b"), ("pressed", "#334155")])
@@ -6971,29 +7130,68 @@ class RemoteDeskLinuxApp:
             font=("DejaVu Sans", 19, "bold"),
             anchor=tk.W,
         )
+        account_label = ACCOUNT_PACKAGE_TITLE + "…"
         account = ttk.Button(
-            header, name="account_package", text=ACCOUNT_PACKAGE_TITLE + "…",
+            header, name="account_package", text=account_label, width=0,
             command=lambda: self.show_account_login(parent=self.root),
         )
-        title.grid(row=0, column=1, sticky=tk.W)
+        exit_button = ttk.Button(header, name="exit_app", text="退出程序", width=0, command=self.close)
+        exit_button.grid(row=0, column=3, sticky=tk.E, padx=(8, 0))
+        title.grid(row=0, column=1, sticky=tk.EW)
         header.columnconfigure(1, weight=1)
+        button_font = tkfont.nametofont("TkDefaultFont", root=header)
 
-        compact_state = None
+        layout_state = None
 
         def update_header_layout(event: tk.Event[Any] | None = None) -> None:
-            nonlocal compact_state
-            available_width = int(getattr(event, "width", header.winfo_width()))
-            compact = available_width < brand.winfo_reqwidth() + title.winfo_reqwidth() + account.winfo_reqwidth() + 64
-            if compact == compact_state:
+            nonlocal layout_state
+            available = int(getattr(event, "width", header.winfo_width())) - 2 * int(header.cget("padx"))
+            account_width = account.winfo_reqwidth() + button_font.measure(account_label) - button_font.measure(account.cget("text"))
+            badge_width = brand.winfo_reqwidth() + 12
+            actions_width = account_width + 8 + exit_button.winfo_reqwidth()
+            full_header = available >= badge_width + title.winfo_reqwidth() + 16 + actions_width
+            short_label = available < actions_width
+            shrink_by = button_font.measure(account_label) - button_font.measure("账号登录…") if short_label else 0
+            show_badge = available >= badge_width + actions_width - shrink_by
+            if (full_header, short_label, show_badge) == layout_state:
                 return
-            compact_state = compact
-            if compact:
-                account.grid(row=1, column=0, columnspan=3, sticky=tk.W, padx=0, pady=(6, 0))
+            layout_state = (full_header, short_label, show_badge)
+            if show_badge:
+                brand.grid()
             else:
-                account.grid(row=0, column=2, columnspan=1, sticky=tk.E, padx=(16, 0), pady=0)
+                brand.grid_remove()
+            account.configure(text="账号登录…" if short_label else account_label)
+            if full_header:
+                title.grid()
+                account.grid(row=0, column=2, sticky=tk.E, padx=(16, 0))
+            else:
+                title.grid_remove()
+                account.grid(row=0, column=1, sticky=tk.W, padx=0)
 
         header.bind("<Configure>", update_header_layout, add="+")
         header.after_idle(update_header_layout)
+
+    @staticmethod
+    def _fit_main_tabs(notebook: ttk.Notebook) -> None:
+        tabs = notebook.tabs()
+        labels = tuple(notebook.tab(tab, "text") for tab in tabs)
+        font = tkfont.Font(root=notebook, font=ttk.Style(notebook).lookup("TNotebook.Tab", "font"))
+        mode = None
+
+        def fit(event: tk.Event[Any]) -> None:
+            nonlocal mode
+            # Keep the full labels as long as reducing tab padding is sufficient.
+            text_width = sum(font.measure(label) for label in labels)
+            compact = event.width < text_width + len(tabs) * 44
+            shorten = event.width < text_width + len(tabs) * 16
+            if (compact, shorten) == mode:
+                return
+            mode = (compact, shorten)
+            notebook.configure(style="Compact.TNotebook" if compact else "TNotebook")
+            for tab, label in zip(tabs, ("被控", "直连", "中继") if shorten else labels):
+                notebook.tab(tab, text=label)
+
+        notebook.bind("<Configure>", fit, add="+")
 
     @staticmethod
     def _wrapping_label(parent, **options):
@@ -7359,9 +7557,11 @@ class RemoteDeskLinuxApp:
         text_entry = ttk.Entry(text_frame, textvariable=self.text_input, width=12)
         text_entry.grid(row=0, column=0, sticky=tk.EW)
         text_entry.bind("<Return>", lambda _event: self.send_viewer_text())
-        send_text_button = ttk.Button(text_frame, text="发送文本", command=self.send_viewer_text)
+        send_text_button = ttk.Button(text_frame, text="发送文本", command=self._viewer_text_button_clicked)
         send_text_button.grid(row=0, column=1, padx=(6, 0))
         text_frame.columnconfigure(0, weight=1)
+        self.main_text_controls = (text_entry, send_text_button, tk.StringVar(text_frame))
+        self._update_viewer_text_controls()
         direct_ssh = ttk.Button(buttons, text="SSH 直连…", command=self._open_direct_ssh)
         viewer_actions = (
             self.connect_button,
@@ -7962,6 +8162,7 @@ class RemoteDeskLinuxApp:
                 self.viewer_target_choices = ()
                 self.viewer_window_send_file_button = None
                 self.viewer_window_send_folder_button = None
+                self.window_text_controls = None
                 self.frame_label = None
 
         window = tk.Toplevel(self.root, class_="RemoteDesk")
@@ -8041,13 +8242,19 @@ class RemoteDeskLinuxApp:
         controls = ttk.Frame(footer, style="ViewerToolbar.TFrame", padding=(10, 8, 10, 8))
         clipboard_bar = ttk.Frame(footer, style="ViewerToolbar.TFrame", padding=(10, 4))
         clipboard_buttons = []
-        for label, action in (("发送本机剪贴板", lambda: self.viewer_clipboard()),
-                              ("取回远端剪贴板", lambda: self.viewer_clipboard(read=True)),
-                              ("粘贴到远端", lambda: self.viewer_clipboard(paste=True)),
-                              ("取回远端文件", self.receive_viewer_files),
-                              ("传输任务", self._show_transfer_tasks),
-                              ("仅观看：开" if getattr(self, "viewer_read_only", False) else "仅观看：关", self._toggle_viewer_read_only)):
-            clipboard_buttons.append(ttk.Button(clipboard_bar, text=label, command=action, style="Viewer.TButton"))
+        clipboard_permissions = []
+        for label, action, capabilities, writes_input in (
+            ("发送本机剪贴板", lambda: self.viewer_clipboard(), (CAPABILITY_CLIPBOARD_TEXT,), True),
+            ("取回远端剪贴板", lambda: self.viewer_clipboard(read=True), (CAPABILITY_CLIPBOARD_TEXT,), False),
+            ("粘贴到远端", lambda: self.viewer_clipboard(paste=True), (CAPABILITY_CLIPBOARD_TEXT, CAPABILITY_INPUT_CONTROL), True),
+            ("取回远端文件", self.receive_viewer_files, (file_protocol.CAPABILITY_FILE_SEND,), False),
+            ("传输任务", self._show_transfer_tasks, (), False),
+            ("仅观看：开" if getattr(self, "viewer_read_only", False) else "仅观看：关", self._toggle_viewer_read_only, (), False),
+        ):
+            button = ttk.Button(clipboard_bar, text=label, command=action, style="Viewer.TButton")
+            clipboard_buttons.append(button)
+            if capabilities:
+                clipboard_permissions.append((button, capabilities, writes_input))
         self.viewer_read_only_button = clipboard_buttons[-1]
         self.viewer_privacy_button = ttk.Button(clipboard_bar, text="隐私屏…", command=self._toggle_privacy_screen, style="Viewer.TButton")
         self.viewer_privacy_button.bind("<Button-3>", self._privacy_screen_menu)
@@ -8134,7 +8341,7 @@ class RemoteDeskLinuxApp:
             ttk.Button(
                 controls,
                 text="发送文本",
-                command=self.send_viewer_text,
+                command=self._viewer_text_button_clicked,
                 style="Viewer.TButton",
             ),
             viewer_window_send_file_button,
@@ -8153,6 +8360,10 @@ class RemoteDeskLinuxApp:
         def refresh_actions_menu() -> None:
             release_menu_input()
             actions_menu.delete(0, tk.END)
+            paused = getattr(self, "viewer_read_only", False)
+            for button, capabilities, writes_input in clipboard_permissions:
+                enabled = all(self._viewer_has_capability(self.viewer, cap) for cap in capabilities) and not (paused and writes_input)
+                button.configure(state=tk.NORMAL if enabled else tk.DISABLED)
             for index, button in enumerate((*clipboard_buttons, *viewer_buttons[1:-1])):
                 if index == len(clipboard_buttons):
                     actions_menu.add_separator()
@@ -8224,6 +8435,8 @@ class RemoteDeskLinuxApp:
         self.viewer_target_choices = ()
         self.viewer_window_send_file_button = viewer_window_send_file_button
         self.viewer_window_send_folder_button = viewer_window_send_folder_button
+        self.window_text_controls = (entry, viewer_buttons[0], tk.StringVar(controls))
+        self._update_viewer_text_controls()
         self.frame_label = frame_label
         try:
             window.update_idletasks()
@@ -8284,6 +8497,7 @@ class RemoteDeskLinuxApp:
         self.viewer_target_programmatic_update = False
         self.viewer_window_send_file_button = None
         self.viewer_window_send_folder_button = None
+        self.window_text_controls = None
         self.viewer_android_bar = None
         self.viewer_android_buttons = ()
         self.viewer_android_anchor = None
@@ -8451,6 +8665,7 @@ class RemoteDeskLinuxApp:
 
     def _set_viewer_file_action_state(self, enabled: bool) -> None:
         self._update_viewer_android_navigation()
+        self._update_viewer_text_controls()
         enabled = bool(enabled) and not getattr(
             self,
             "viewer_file_preview_active",
@@ -8702,7 +8917,6 @@ class RemoteDeskLinuxApp:
         dialog = tk.Toplevel(parent, class_="RemoteDesk")
         dialog.title("文件传输结果")
         dialog.transient(parent)
-        dialog.geometry(f"{min(900, dialog.winfo_screenwidth() - 80)}x{min(480, dialog.winfo_screenheight() - 100)}")
         content = ttk.Frame(dialog, padding=12)
         content.pack(fill=tk.BOTH, expand=True)
         content.rowconfigure(0, weight=1)
@@ -8718,6 +8932,7 @@ class RemoteDeskLinuxApp:
         text.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
         ttk.Button(content, text="知道了", command=dialog.destroy).grid(row=2, column=0, sticky="e", pady=(10, 0))
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        apply_adaptive_window_geometry(dialog, preferred_size=(900, 480), minimum_size=(320, 220), parent=parent)
 
     def _show_file_transfer_confirmation_dialog(
         self,
@@ -9059,21 +9274,56 @@ class RemoteDeskLinuxApp:
         if button is not None:
             button.configure(text="仅观看：开" if self.viewer_read_only else "仅观看：关")
         self._update_viewer_android_navigation()
-        self._set_viewer_status("仅观看已开启：键鼠、粘贴及自动剪贴板写入已暂停；文件任务可继续。"
-                                if self.viewer_read_only else "已恢复远端输入。")
+        self._update_viewer_text_controls()
+        if self.viewer_read_only:
+            self._set_viewer_status("已暂停远端输入。文件传输可继续。")
+        elif self._viewer_has_capability(self.viewer, CAPABILITY_INPUT_CONTROL):
+            self._set_viewer_status("已恢复远端输入。")
+        else:
+            self._set_viewer_status("已关闭仅观看。等待远端允许输入。")
+
+    def _update_viewer_text_controls(self) -> None:
+        viewer = getattr(self, "viewer", None)
+        allowed = self._viewer_has_capability(viewer, CAPABILITY_INPUT_CONTROL)
+        paused = getattr(self, "viewer_read_only", False)
+        if paused:
+            hint = "仅观看 · 输入已暂停"
+        elif getattr(viewer, "remote_device_info", None):
+            hint = "远端未开放输入"
+        else:
+            hint = "连接后可发送文本"
+        editable = allowed and not paused
+        for controls in (getattr(self, "main_text_controls", None), getattr(self, "window_text_controls", None)):
+            if controls is None:
+                continue
+            entry, button, notice = controls
+            if not editable and notice.get() != hint:
+                notice.set(hint)
+            variable = self.text_input if editable else notice
+            if str(entry.cget("textvariable")) != str(variable):
+                entry.configure(textvariable=variable)
+            entry.state(["!disabled"] if editable else ["disabled"])
+            button.configure(text="恢复输入" if paused else "发送文本", state=tk.NORMAL if allowed else tk.DISABLED)
+
+    def _viewer_text_button_clicked(self) -> None:
+        if getattr(self, "viewer_read_only", False):
+            if self._viewer_has_capability(self.viewer, CAPABILITY_INPUT_CONTROL):
+                self._toggle_viewer_read_only()
+        else:
+            self.send_viewer_text()
 
     def send_viewer_text(self) -> None:
         viewer = self.viewer
-        if viewer is None or getattr(self, "viewer_read_only", False):
+        if getattr(self, "viewer_read_only", False) or not self._viewer_has_capability(viewer, CAPABILITY_INPUT_CONTROL):
             return
         text = self.text_input.get()
         if not text:
             return
         try:
             sent = viewer.send_text(text)
-            self._set_viewer_status(f"Sent {sent} text character(s).")
+            self._set_viewer_status(f"已排队发送 {sent} 个字符。" if sent else "文本未发送，请检查远端输入权限和连接状态。")
         except Exception as ex:
-            self._set_viewer_status(f"Text input failed: {ex}")
+            self._set_viewer_status(f"文本发送失败：{ex}")
 
     def _show_transfer_tasks(self) -> None:
         panel = getattr(self, "transfer_task_panel", None)

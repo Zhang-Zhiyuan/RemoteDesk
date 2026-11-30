@@ -243,7 +243,8 @@ def main():
             # Scroll the real widget to the final safety/receipt note.
             reached_end = False
             for attempt in range(30):
-                message = next(view for view in state["windows"][-1]["views"] if view.get("text", "").startswith("共 2 个文件"))
+                message = next(view for view in state["windows"][-1]["views"]
+                    if all(name in view.get("text", "") for name in ("合成测试-0.bin", "合成测试-1.bin")))
                 rect = message["visibleRect"]
                 if message["bounds"][3] <= rect[3] + 1:
                     reached_end = True

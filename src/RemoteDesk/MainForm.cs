@@ -1115,8 +1115,12 @@ public sealed partial class MainForm : Form
         };
         PopulateViewerVideoModes();
         StyleInput(_viewerVideoModeBox);
-        _discoverHostsButton = CreateSecondaryButton("扫描/探测");
-        _diagnoseConnectionButton = CreateSecondaryButton("诊断");
+        _discoverHostsButton = CreateSecondaryButton("查找设备");
+        _diagnoseConnectionButton = CreateSecondaryButton("诊断连接");
+        _diagnoseConnectionButton.MinimumSize = Size.Empty;
+        _diagnoseConnectionButton.Padding = new Padding(6, 1, 6, 1);
+        _diagnoseConnectionButton.Margin = new Padding(8, 0, 0, 0);
+        _diagnoseConnectionButton.Anchor = AnchorStyles.Right;
         _editSavedDeviceRemarkButton = CreateSecondaryButton("修改备注");
         _editSavedDeviceRemarkButton.Enabled = false;
         _deleteSavedDeviceButton = CreateSecondaryButton("删除记录");
@@ -1171,7 +1175,7 @@ public sealed partial class MainForm : Form
         _directSshButton = CreateSecondaryButton("SSH · 选择系统…");
         _directSshButton.Click += (_, _) => OpenDirectSsh();
         toolbar.Controls.Add(_directSshButton);
-        const string toolsDescription = "远程屏幕、画面模式、仅观看、剪贴板、文件传输、诊断和版本更新";
+        const string toolsDescription = "远程屏幕、画面模式、仅观看、剪贴板、文件传输和版本更新";
         var toolsToggle = CreateSecondaryButton("展开会话工具 ▾");
         toolsToggle.Name = "viewerToolsToggle";
         toolsToggle.AccessibleDescription = toolsDescription;
@@ -1184,7 +1188,7 @@ public sealed partial class MainForm : Form
             CreateNonWrappingToolbarField("画面模式", _viewerVideoModeBox),
             _viewerInputPauseButton, _sendClipboardButton, _readClipboardButton,
             _sendFileButton, _pasteFilesButton, _pullRemoteFilesButton, _openReceivedFilesButton,
-            _transferTasksButton, _diagnoseConnectionButton, _remoteUpdateButton
+            _transferTasksButton, _remoteUpdateButton
         ];
         foreach (Control tool in sessionTools) tool.Visible = false;
         toolbar.Controls.AddRange(sessionTools);
@@ -1310,7 +1314,7 @@ public sealed partial class MainForm : Form
         ConfigureScrollableStatusLabel(statusTextPanel, _viewerStatusLabel);
         long statusCreatedAt = Stopwatch.GetTimestamp();
 
-        var statusSection = CreateSection("会话状态");
+        var statusSection = CreateSection("会话状态", headerAction: _diagnoseConnectionButton);
         if (statusSection.Parent is TableLayoutPanel statusShell)
         {
             statusShell.AutoSize = false;
@@ -1532,15 +1536,18 @@ public sealed partial class MainForm : Form
 
     private async Task CopyViewerStatusAsync()
     {
+        string feedback;
         try
         {
             await ClipboardTextService.SetTextAsync(_viewerStatusLabel.Text);
-            SetViewerStatus("状态信息已复制到本机剪贴板。", SuccessTextColor);
+            feedback = "已复制状态";
         }
         catch (Exception ex) when (ex is TimeoutException or System.Runtime.InteropServices.ExternalException or InvalidOperationException)
         {
-            SetViewerStatus($"复制状态失败：{ex.Message}", DangerColor);
+            feedback = $"复制失败：{ex.Message}";
         }
+        if (!_isClosing && !IsDisposed && _viewerStatusLabel.Visible)
+            _toolTip.Show(feedback, _viewerStatusLabel, 2400);
     }
 
     private void OpenReceivedFilesDirectory()
@@ -1628,7 +1635,7 @@ public sealed partial class MainForm : Form
             _discoveredHostsList,
             "局域网发现、中继上报的地址和最近连接都在这里。双击连接，已保存的设备可用 F2 修改备注或用 Delete 删除记录。");
         SetToolTip(_discoverHostsButton, "扫描局域网、手填地址和最近连接设备。");
-        SetToolTip(_diagnoseConnectionButton, "检查目标 IP、端口、RemoteDesk 握手和视频模式。");
+        SetToolTip(_diagnoseConnectionButton, "检查目标地址、监听端口和 RemoteDesk 握手。快捷键 Ctrl+D。");
         SetToolTip(_editSavedDeviceRemarkButton, "修改所选已保存设备的备注；留空可清除备注。");
         SetToolTip(_deleteSavedDeviceButton, "删除所选设备的保存记录，不会卸载或关闭远端软件。");
         SetToolTip(_viewerHostBox, "填写被控端内网 IP 或主机名，例如 192.168.1.100。");
@@ -1800,10 +1807,6 @@ public sealed partial class MainForm : Form
                 _discoverHostsButton.MinimumSize = new Size(
                     ResponsiveWindowLayout.ScaleLogical(narrow ? 84 : 92, dpi),
                     ResponsiveWindowLayout.ScaleLogical(32, dpi));
-                _diagnoseConnectionButton.MinimumSize = new Size(
-                    ResponsiveWindowLayout.ScaleLogical(narrow ? 64 : 72, dpi),
-                    ResponsiveWindowLayout.ScaleLogical(32, dpi));
-
                 ConstrainWrappedToolbarSection(
                     toolbar,
                     toolbarSection,
@@ -8428,7 +8431,8 @@ public sealed partial class MainForm : Form
     private TableLayoutPanel CreateSection(
         string title,
         string? subtitle = null,
-        bool sizeToContent = false)
+        bool sizeToContent = false,
+        Control? headerAction = null)
     {
         var shell = new BufferedTableLayoutPanel
         {
@@ -8484,6 +8488,14 @@ public sealed partial class MainForm : Form
             Margin = new Padding(0)
         };
         header.Controls.Add(titleLabel, 0, 0);
+        if (headerAction is not null)
+        {
+            header.ColumnCount = 2;
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            titleLabel.Dock = DockStyle.Fill;
+            titleLabel.TextAlign = ContentAlignment.MiddleLeft;
+            header.Controls.Add(headerAction, 1, 0);
+        }
         if (!string.IsNullOrWhiteSpace(subtitle))
         {
             header.RowStyles.Add(new RowStyle(SizeType.AutoSize));

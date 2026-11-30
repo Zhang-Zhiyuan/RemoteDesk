@@ -19,8 +19,10 @@ internal sealed class FileTransferTasksWindow : Form
     private string? _actionNotice;
     private Guid? _actionNoticeTask;
     private Guid? _detailsTask;
-    private readonly double[] _logicalColumnWidths = [70, 240, 230, 150];
+    private static readonly int[] DefaultColumnWidths = [70, 240, 230, 150];
+    private readonly double[] _logicalColumnWidths = Array.ConvertAll(DefaultColumnWidths, width => (double)width);
     private bool _applyingColumnWidths;
+    private bool _compactColumns;
     private bool _reconcilingTasks;
 
     internal static void ShowFor(RemoteViewerClient client)
@@ -63,14 +65,16 @@ internal sealed class FileTransferTasksWindow : Form
         _tasks = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
             MultiSelect = false, HideSelection = false, ShowItemToolTips = true,
             MinimumSize = new Size(0, 140), AccessibleName = "文件传输任务列表" };
-        foreach (var column in new[] { ("方向", 70), ("文件 / 任务", 240), ("进度", 230), ("状态", 150) })
-            _tasks.Columns.Add(column.Item1, column.Item2);
+        foreach (string heading in new[] { "方向", "文件 / 任务", "进度", "状态" })
+            _tasks.Columns.Add(heading, DefaultColumnWidths[_tasks.Columns.Count]);
         _tasks.HandleCreated += (_, _) => ApplyColumnWidths();
         _tasks.DpiChangedAfterParent += (_, _) => ApplyColumnWidths();
         _tasks.FontChanged += (_, _) => ApplyColumnWidths();
+        _tasks.ClientSizeChanged += (_, _) => ApplyColumnWidths();
+        _tasks.VisibleChanged += (_, _) => ApplyColumnWidths();
         _tasks.ColumnWidthChanged += (_, e) =>
         {
-            if (!_applyingColumnWidths && e.ColumnIndex >= 0 && e.ColumnIndex < _logicalColumnWidths.Length)
+            if (!_applyingColumnWidths && !_compactColumns && e.ColumnIndex >= 0 && e.ColumnIndex < _logicalColumnWidths.Length)
                 _logicalColumnWidths[e.ColumnIndex] = _tasks.Columns[e.ColumnIndex].Width * 96d / _tasks.DeviceDpi;
         };
         _details = new TextBox { Dock = DockStyle.Top, Multiline = true, ReadOnly = true,
@@ -79,6 +83,7 @@ internal sealed class FileTransferTasksWindow : Form
         _progress = new ProgressBar { Dock = DockStyle.Top, Height = 18, Maximum = 100,
             AccessibleName = "所选任务传输进度" };
         _cancel = new WrappingActionButton { Text = "取消所选任务", AutoSize = true, Enabled = false,
+            AccessibleDescription = "已完成的文件会保留。",
             Padding = new Padding(8, 4, 8, 4) };
         var close = new WrappingActionButton { Text = "关闭面板（传输继续）", AutoSize = true,
             Padding = new Padding(8, 4, 8, 4) };
@@ -124,7 +129,7 @@ internal sealed class FileTransferTasksWindow : Form
 
     private void ApplyColumnWidths()
     {
-        if (_tasks.IsDisposed || _applyingColumnWidths) return;
+        if (_tasks.IsDisposed || !_tasks.IsHandleCreated || _tasks.Columns.Count != 4 || _applyingColumnWidths) return;
         _applyingColumnWidths = true;
         try
         {
@@ -132,12 +137,41 @@ internal sealed class FileTransferTasksWindow : Form
             // user resizing in logical units rather than repeatedly multiplying
             // rounded physical widths when moving between monitors.
             string[] samples = ["发送", "文件 / 任务", "1023.99 MB / 1023.99 MB · 32/32 项", "传输结束（见回执）"];
+            int Measure(string text) => TextRenderer.MeasureText(text, _tasks.Font).Width +
+                ResponsiveWindowLayout.ScaleLogical(12, _tasks.DeviceDpi);
+            int available = Math.Max(0, _tasks.ClientSize.Width - 2);
+            // Use the natural columns, not a manually expanded column, to decide when
+            // to compact. A user's wide layout is restored when the window grows again.
+            int[] widths = new int[4];
+            int naturalWidth = 0;
             for (int i = 0; i < _tasks.Columns.Count; i++)
             {
-                int contentWidth = TextRenderer.MeasureText(samples[i], _tasks.Font).Width +
-                    ResponsiveWindowLayout.ScaleLogical(12, _tasks.DeviceDpi);
-                int width = Math.Max(contentWidth, (int)Math.Round(_logicalColumnWidths[i] * _tasks.DeviceDpi / 96d));
-                if (_tasks.Columns[i].Width != width) _tasks.Columns[i].Width = width;
+                int minimum = Measure(samples[i]);
+                naturalWidth += Math.Max(minimum, ResponsiveWindowLayout.ScaleLogical(DefaultColumnWidths[i], _tasks.DeviceDpi));
+                widths[i] = Math.Max(minimum, (int)Math.Round(_logicalColumnWidths[i] * _tasks.DeviceDpi / 96d));
+            }
+            bool compact = _tasks.Visible && available > 0 && available < naturalWidth;
+            bool modeChanged = compact != _compactColumns;
+            _compactColumns = compact;
+            if (compact)
+            {
+                widths[0] = 0;
+                widths[2] = Measure("100%");
+                widths[3] = Math.Min(Measure("等待回执"), available / 2);
+                if (widths[2] + widths[3] + Measure("文件") > available) widths[2] = 0;
+                widths[1] = Math.Max(0, available - widths[2] - widths[3]);
+            }
+            for (int i = 0; i < widths.Length; i++)
+                if (_tasks.Columns[i].Width != widths[i]) _tasks.Columns[i].Width = widths[i];
+            if (modeChanged)
+            {
+                foreach (ListViewItem row in _tasks.Items)
+                {
+                    var task = (RemoteFileTransferTaskSnapshot)row.Tag!;
+                    row.SubItems[2].Text = ListProgress(task);
+                    row.SubItems[3].Text = ListState(task);
+                }
+                UpdateSelectedTask();
             }
         }
         finally { _applyingColumnWidths = false; }
@@ -159,8 +193,8 @@ internal sealed class FileTransferTasksWindow : Form
             while (row.SubItems.Count < 4) row.SubItems.Add("");
             SetCell(0, task.Direction == RemoteFileTransferDirection.Upload ? "发送" : "取回");
             SetCell(1, task.DisplayName);
-            SetCell(2, FormatProgress(task));
-            SetCell(3, FormatState(task.State));
+            SetCell(2, ListProgress(task));
+            SetCell(3, ListState(task));
             row.Tag = task;
             if (row.ToolTipText != task.Status) row.ToolTipText = task.Status;
             return row;
@@ -190,7 +224,7 @@ internal sealed class FileTransferTasksWindow : Form
             }
         }
         string summary = tasks.Count == 0 ? "暂无传输任务。发送或取回文件后，这里会显示进度和保存回执。"
-            : $"进行中 {tasks.Count(task => !task.IsTerminal)} 项 · 最近任务 {tasks.Count} 项。关闭面板不会中断传输；取消不会删除已经完成的文件。";
+            : $"进行中 {tasks.Count(task => !task.IsTerminal)} 项 · 共 {tasks.Count} 项";
         if (_summary.Text != summary) _summary.Text = summary;
         UpdateSelectedTask();
     }
@@ -201,6 +235,7 @@ internal sealed class FileTransferTasksWindow : Form
         _cancel.Enabled = task is { CanCancel: true, IsTerminal: false } && !_cancellationPending.Contains(task.TaskId);
         string details = task is null ? "选择一项任务可查看详情和取消。" :
             $"任务：{task.DisplayName}\r\n当前文件：{task.CurrentFileName}\r\n{task.Status}" +
+            (_compactColumns ? $"\r\n{(task.Direction == RemoteFileTransferDirection.Upload ? "发送" : "取回")}进度：{FormatProgress(task)}" : "") +
             (string.IsNullOrWhiteSpace(task.Destination) ? "" : $"\r\n保存位置：{task.Destination}") +
             (string.IsNullOrWhiteSpace(task.CancellationUnavailableReason) ? "" : $"\r\n取消说明：{task.CancellationUnavailableReason}");
         if (!string.IsNullOrWhiteSpace(_actionNotice) && task?.TaskId == _actionNoticeTask) details += "\r\n" + _actionNotice;
@@ -231,9 +266,7 @@ internal sealed class FileTransferTasksWindow : Form
         if (_progress.Style != style) _progress.Style = style;
         if (_progress.MarqueeAnimationSpeed != (indeterminate ? 30 : 0))
             _progress.MarqueeAnimationSpeed = indeterminate ? 30 : 0;
-        int percent = task is null ? 0 : task.TotalBytes is > 0
-            ? (int)Math.Clamp((decimal)task.BytesTransferred * 100 / task.TotalBytes.Value, 0, 100)
-            : task.State == RemoteFileTransferTaskState.Completed ? 100 : 0;
+        int percent = task is null ? 0 : ProgressPercent(task);
         if (_progress.Value != percent) _progress.Value = percent;
     }
 
@@ -259,6 +292,21 @@ internal sealed class FileTransferTasksWindow : Form
 
     internal static string FormatProgress(RemoteFileTransferTaskSnapshot task) =>
         $"{FormatBytes(task.BytesTransferred)} / {(task.TotalBytes.HasValue ? FormatBytes(task.TotalBytes.Value) : "总量待确认")} · {task.CompletedItems}/{task.TotalItems} 项";
+
+    private static int ProgressPercent(RemoteFileTransferTaskSnapshot task) => task.TotalBytes is > 0
+        ? (int)Math.Clamp((decimal)task.BytesTransferred * 100 / task.TotalBytes.Value, 0, 100)
+        : task.State == RemoteFileTransferTaskState.Completed ? 100 : 0;
+
+    private string ListProgress(RemoteFileTransferTaskSnapshot task) => !_compactColumns ? FormatProgress(task) :
+        task.TotalBytes.HasValue ? $"{ProgressPercent(task)}%" : "—";
+
+    private string ListState(RemoteFileTransferTaskSnapshot task) => (_compactColumns, task.State) switch
+    {
+        (true, RemoteFileTransferTaskState.Transferring) => task.Direction == RemoteFileTransferDirection.Upload ? "正在发送" : "正在取回",
+        (true, RemoteFileTransferTaskState.AwaitingReceipt) => "等待回执",
+        (true, RemoteFileTransferTaskState.Completed) => "传输结束",
+        _ => FormatState(task.State)
+    };
 
     private static string FormatBytes(long value) => value >= 1024L * 1024 * 1024 ? $"{value / (1024d * 1024 * 1024):0.##} GB"
         : value >= 1024 * 1024 ? $"{value / (1024d * 1024):0.##} MB"

@@ -62,6 +62,27 @@ internal static class MainFormClippingProbe
             SetText(main, "_localIpsBox", "192.0.2.123\r\n2001:db8:1234:5678:abcd:ef12:3456:7890\r\nfd12:3456::1");
             SetText(main, "_hostStatusLabel", "正在监听 192.0.2.123:56565；管理员模式");
             SetText(main, "_viewerStatusLabel", string.Join("\r\n", Enumerable.Range(1, 18).Select(i => $"诊断 {i}：已连接很长的测试设备名称，网络链路正常；文件已保存到 C:\\SyntheticReceived\\测试目录\\远程传输结果.txt。")));
+            if (points == 9.25f)
+            {
+                var status = Field<Label>(main, "_viewerStatusLabel");
+                string report = status.Text;
+                for (int copy = 0; copy < 2; copy++)
+                {
+                    Clipboard.Clear();
+                    var copied = (Task)typeof(MainForm).GetMethod("CopyViewerStatusAsync",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(main, null)!;
+                    var deadline = System.Diagnostics.Stopwatch.StartNew();
+                    while (!copied.IsCompleted && deadline.Elapsed < TimeSpan.FromSeconds(5))
+                    {
+                        Pump();
+                        Thread.Sleep(10);
+                    }
+                    if (!copied.IsCompleted) throw new TimeoutException("Copying the synthetic diagnostic report timed out");
+                    copied.GetAwaiter().GetResult();
+                    if (Clipboard.GetText() != report || status.Text != report)
+                        issues.Add("Copying the connection report must preserve the full text for a second copy.");
+                }
+            }
             SetText(main, "_viewerToggleButton", "断开当前连接");
             SetText(main, "_relayConnectButton", "断开当前连接");
             SetText(main, "_relayServerSummaryLabel", "relay-with-a-very-long-synthetic-hostname.example.invalid:56567 · 已保存登录 · 本机 ID 12345678");
@@ -102,6 +123,11 @@ internal static class MainFormClippingProbe
                     if (index == 1)
                     {
                         toolsToggle = (Button)page.Controls.Find("viewerToolsToggle", true).Single();
+                        var diagnose = Field<Button>(main, "_diagnoseConnectionButton");
+                        if (!diagnose.Visible || !diagnose.Enabled || !diagnose.TabStop ||
+                            !diagnose.Parent!.RectangleToScreen(diagnose.Parent.ClientRectangle)
+                                .Contains(diagnose.RectangleToScreen(diagnose.ClientRectangle)))
+                            issues.Add($"{prefix}: connection diagnosis is hidden or clipped while session tools are collapsed");
                         var tasks = Field<Button>(main, "_transferTasksButton");
                         var toolbar = toolsToggle.Parent!;
                         var ssh = Field<Button>(main, "_directSshButton");

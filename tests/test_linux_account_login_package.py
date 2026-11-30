@@ -44,23 +44,35 @@ class AccountLoginPackageTests(unittest.TestCase):
             launch.assert_called_once()
 
     @unittest.skipUnless(os.environ.get("REMOTEDESK_RUN_TK_TESTS") == "1", "requires owned Xvfb")
-    def test_account_action_remains_visible_in_wide_and_narrow_headers(self):
+    def test_header_actions_stay_reachable_at_narrow_width_and_high_dpi(self):
         root = app.tk.Tk()
         self.addCleanup(root.destroy)
         ui = object.__new__(app.RemoteDeskLinuxApp)
         ui.root = root
+        ui.close = mock.Mock()
         ui._build_header(root)
         header, = root.winfo_children()
-        button = header.children["account_package"]
-        for width, wrapped in ((1000, False), (320, True), (1000, False)):
-            with self.subTest(width=width):
-                root.geometry(f"{width}x240")
-                root.update()
-                self.assertTrue(button.winfo_ismapped())
-                self.assertEqual(wrapped, int(button.grid_info()["row"]) > 0)
-                self.assertGreaterEqual(button.winfo_x(), 0)
-                self.assertLessEqual(button.winfo_x() + button.winfo_width(), header.winfo_width())
-                self.assertLessEqual(button.winfo_y() + button.winfo_height(), header.winfo_height())
+        account = header.children["account_package"]
+        exit_button = header.children["exit_app"]
+        for scaling in (96 / 72, 192 / 72):
+            root.tk.call("tk", "scaling", scaling)
+            for width in (1000, 320, 1000):
+                with self.subTest(width=width, scaling=scaling):
+                    root.geometry(f"{width}x240")
+                    root.update()
+                    self.assertEqual(0, int(account.grid_info()["row"]))
+                    self.assertEqual(0, int(exit_button.grid_info()["row"]))
+                    self.assertLessEqual(account.winfo_x() + account.winfo_width(), exit_button.winfo_x())
+                    if width == 1000:
+                        self.assertEqual(app.ACCOUNT_PACKAGE_TITLE + "…", account.cget("text"))
+                    for button in (account, exit_button):
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertGreaterEqual(button.winfo_x(), 0)
+                        self.assertLessEqual(button.winfo_x() + button.winfo_width(), header.winfo_width())
+                        self.assertLessEqual(button.winfo_y() + button.winfo_height(), header.winfo_height())
+                        self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+        exit_button.invoke()
+        ui.close.assert_called_once_with()
 
     def test_header_explains_export_before_connecting_and_limits_the_picker_to_a_ready_session(self):
         ui = object.__new__(app.RemoteDeskLinuxApp)

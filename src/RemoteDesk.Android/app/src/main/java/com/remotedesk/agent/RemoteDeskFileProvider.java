@@ -16,7 +16,7 @@ import java.io.IOException;
 import java.util.List;
 
 public final class RemoteDeskFileProvider extends ContentProvider {
-    static final String AUTHORITY = "com.remotedesk.agent.files";
+    static final String AUTHORITY = BuildConfig.APPLICATION_ID + ".files";
 
     private static final String RECEIVED_PATH = "received";
     private static final String DIAGNOSTICS_PATH = "diagnostics";

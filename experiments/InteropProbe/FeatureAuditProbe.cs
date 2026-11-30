@@ -143,8 +143,54 @@ internal static class FeatureAuditProbe
                 Check("Owned target click, right Shift and Unicode queued; caller must verify remote state",
                     sent.SentCodePoints == 15 && !sent.Truncated);
             }
+            const string clipboardText = "RemoteDesk clipboard 中文😀";
             Check("Send known Chinese/emoji clipboard text to owned Xvfb only",
-                await client.SendClipboardTextToRemoteAsync("RemoteDesk clipboard 中文😀"));
+                await client.SendClipboardTextToRemoteAsync(clipboardText));
+            if (inputFixture.ValueKind == JsonValueKind.True &&
+                config.TryGetProperty("verifyPausedPeer", out var liveCheck) && liveCheck.GetBoolean())
+            {
+                await client.FlushInputAsync(token);
+                long generation = client.InputConnectionGeneration;
+                client.SetLocalInputPaused(true);
+                int pausedFrames = Volatile.Read(ref h264);
+                var blocked = client.SendTextInput("PAUSED");
+                await client.SendInputAsync(RemoteInputCommand.MouseDown(RemoteMouseButton.Left, 350, 400));
+                await client.SendInputAsync(RemoteInputCommand.MouseUp(RemoteMouseButton.Left, 350, 400));
+                await client.SendInputAsync(RemoteInputCommand.MouseWheel(-120, 350, 250));
+                await client.RequestVideoKeyFrameAsync();
+                await Until(() => Volatile.Read(ref h264) > pausedFrames);
+                Check("View-only keeps H.264 running on the same connection and rejects new text",
+                    client.IsLocalInputPaused && generation == client.InputConnectionGeneration && blocked.SentCodePoints == 0);
+
+                string retryFile = Path.Combine(output, "retry-after-cancel.bin");
+                var cancelled = await CancelPartialUploadAsync(client, retryFile, token);
+                Check("Task panel cancellation occurs after data was sent and before file completion",
+                    cancelled.State == RemoteFileTransferTaskState.Cancelled && cancelled.TotalBytes is { } length &&
+                    cancelled.BytesTransferred > 0 && cancelled.BytesTransferred < length,
+                    new { cancelled.BytesTransferred, cancelled.TotalBytes });
+
+                // The host handles file cancellation before this subsequent reliable control request.
+                // A snapshot reply lets the runner inspect the live destination before retry or teardown.
+                var changed = await client.GetClipboardSnapshotAsync("", generation, token);
+                Check("Read remote clipboard snapshot back through the session",
+                    changed is { Success: true, ClipboardHasText: true, ClipboardChanged: true } && changed.Text == clipboardText);
+                var unchanged = await client.GetClipboardSnapshotAsync(changed!.ClipboardRevision!, generation, token);
+                Check("Unchanged remote clipboard revision omits the text",
+                    unchanged is { Success: true, ClipboardHasText: true, ClipboardChanged: false, Text: "" } &&
+                    unchanged.ClipboardRevision == changed.ClipboardRevision);
+                await File.WriteAllTextAsync(Path.Combine(output, "inspect-paused-peer"), "", token);
+                await Until(() => File.Exists(Path.Combine(output, "peer-inspected")));
+
+                client.SetLocalInputPaused(false);
+                var resumed = client.SendTextInput("!");
+                await client.SendInputAsync(RemoteInputCommand.MouseDown(RemoteMouseButton.Left, 350, 400));
+                await client.SendInputAsync(RemoteInputCommand.MouseUp(RemoteMouseButton.Left, 350, 400));
+                await client.SendInputAsync(RemoteInputCommand.MouseWheel(-120, 350, 250));
+                await File.WriteAllTextAsync(retryFile, "Retry after cancellation 中文😀\n", new UTF8Encoding(false), token);
+                await client.SendFileToRemoteAsync(retryFile).WaitAsync(token);
+                Check("Resume and retry under the same name without reconnecting", resumed.SentCodePoints == 1 &&
+                    client.IsConnected && client.InputConnectionGeneration == generation);
+            }
             var bytes = Enumerable.Range(0, 128 * 1024 + 31).Select(i => (byte)(i % 239)).ToArray();
             var upload = Path.Combine(output, "upload-中文.bin");
             await File.WriteAllBytesAsync(upload, bytes, token);
@@ -202,5 +248,33 @@ internal static class FeatureAuditProbe
             });
         }
         return failure == null ? 0 : 1;
+    }
+
+    private static async Task<RemoteFileTransferTaskSnapshot> CancelPartialUploadAsync(
+        RemoteViewerClient client, string path, CancellationToken token)
+    {
+        await File.WriteAllBytesAsync(path, new byte[1024 * 1024], token);
+        RemoteFileTransferTaskSnapshot? selected = null;
+        var cancellation = new TaskCompletionSource<Task<bool>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnProgress(bool success, string _)
+        {
+            if (!success || Volatile.Read(ref selected) is not null) return;
+            var active = client.FileTransferTasks.FirstOrDefault(task =>
+                task.State == RemoteFileTransferTaskState.Transferring && task.CanCancel &&
+                task.CurrentFileName == Path.GetFileName(path) && task.BytesTransferred > 0);
+            if (active is not null && Interlocked.CompareExchange(ref selected, active, null) is null)
+                cancellation.SetResult(client.CancelFileTransferAsync(active.TaskId, active.ConnectionGeneration));
+        }
+        client.FileTransferStatusReceived += OnProgress;
+        try
+        {
+            await client.SendFileToRemoteAsync(path).WaitAsync(token);
+            throw new InvalidOperationException("Upload completed before cancellation");
+        }
+        catch (RemoteFileTransferCancelledException) { }
+        finally { client.FileTransferStatusReceived -= OnProgress; }
+        if (selected is null || !await cancellation.Task.Unwrap().WaitAsync(token))
+            throw new InvalidOperationException("Active transfer did not accept cancellation");
+        return client.FileTransferTasks.Single(task => task.TaskId == selected.TaskId);
     }
 }

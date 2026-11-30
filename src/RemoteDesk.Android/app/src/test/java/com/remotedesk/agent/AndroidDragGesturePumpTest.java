@@ -9,9 +9,75 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
 public final class AndroidDragGesturePumpTest {
+    @Test public void slowFocusTapPreservesTheFirstCharacterAndTheWholeBurstInOrder() throws Exception {
+        FakeDispatcher dispatcher = new FakeDispatcher();
+        AndroidDragGesturePump pump = new AndroidDragGesturePump(dispatcher);
+        pump.beginSession(10, 20);
+        pump.move(12, 21);
+        pump.end(12, 21);
+
+        String expected = "WindowsToAndroid中文42";
+        StringBuilder posted = new StringBuilder();
+        CountDownLatch firstPosted = new CountDownLatch(1);
+        for (int codePoint : expected.codePoints().toArray()) {
+            assertTrue(pump.postAfterRelease(() -> true, () -> {
+                posted.appendCodePoint(codePoint);
+                firstPosted.countDown();
+                return true;
+            }));
+        }
+        dispatcher.completeNext(); // The preceding move cannot release the burst.
+        assertFalse(firstPosted.await(600, TimeUnit.MILLISECONDS));
+        dispatcher.completeNext(); // Android finally reports the tap has finished.
+        assertEquals(expected, posted.toString());
+        assertTrue(pump.postAfterRelease(() -> true, () -> { posted.append('!'); return true; }));
+        assertEquals(expected + "!", posted.toString());
+    }
+
+    @Test public void queuedKeysAreDiscardedOnRevocationCancellationAndSessionReset() {
+        FakeDispatcher dispatcher = new FakeDispatcher();
+        AndroidDragGesturePump pump = new AndroidDragGesturePump(dispatcher);
+        AtomicBoolean authorized = new AtomicBoolean(true);
+        AtomicInteger posted = new AtomicInteger();
+        for (int attempt = 0; attempt < 3; attempt++) {
+            assertTrue(pump.beginSession(4, 5));
+            assertTrue(pump.end(4, 5));
+            assertTrue(pump.postAfterRelease(authorized::get, () -> posted.incrementAndGet() > 0));
+            if (attempt == 0) {
+                authorized.set(false);
+                dispatcher.completeNext();
+                authorized.set(true);
+            } else if (attempt == 1) {
+                dispatcher.cancelNext();
+            } else {
+                pump.cancel();
+                dispatcher.completeNext();
+            }
+            assertEquals(0, posted.get());
+        }
+        assertTrue(pump.postAfterRelease(authorized::get, () -> posted.incrementAndGet() > 0));
+        assertEquals(1, posted.get());
+    }
+
+    @Test public void aMissingPlatformCallbackCannotAccumulateUnboundedKeyboardInput() {
+        FakeDispatcher dispatcher = new FakeDispatcher();
+        AndroidDragGesturePump pump = new AndroidDragGesturePump(dispatcher);
+        pump.beginSession(1, 2);
+        pump.end(1, 2);
+        AtomicInteger posted = new AtomicInteger();
+        for (int i = 0; i < AndroidDragGesturePump.MAX_PENDING_KEY_ACTIONS; i++) {
+            assertTrue(pump.postAfterRelease(() -> true, () -> posted.incrementAndGet() > 0));
+        }
+        assertFalse(pump.postAfterRelease(() -> true, () -> posted.incrementAndGet() > 0));
+        pump.forceCancel();
+        assertEquals(0, posted.get());
+    }
+
     @Test public void pendingReleaseWaitsForPhysicalCompletionWithoutCanceling() throws Exception {
         FakeDispatcher dispatcher = new FakeDispatcher();
         AndroidDragGesturePump pump = new AndroidDragGesturePump(dispatcher);

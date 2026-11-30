@@ -14,15 +14,7 @@ internal sealed partial class RemoteViewerWindow
     {
         if (_isClosing || IsDisposed) return;
         bool pause = !_client.IsLocalInputPaused;
-        if (pause)
-        {
-            ReleaseAllRemoteInputs();
-            CancelPendingClipboardPull();
-            ResetAutomaticClipboard();
-            CancelRemoteDragOut(status: null, cancelTransfer: false);
-        }
         _client.SetLocalInputPaused(pause);
-        ApplyEffectiveInputState();
         SetStatus(pause
             ? "仅观看：已暂停键鼠、粘贴和剪贴板写入；画面与已确认的文件传输继续。"
             : _remoteInputCapability ? "已恢复远程控制。" : "已关闭本地输入暂停；远端当前未允许输入。",

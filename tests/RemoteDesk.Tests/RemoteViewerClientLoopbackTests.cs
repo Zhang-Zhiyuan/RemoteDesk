@@ -210,7 +210,8 @@ public sealed class RemoteViewerClientLoopbackTests
                 () => connectTask.WaitAsync(
                     TimeSpan.FromSeconds(2)));
 
-        Assert.Contains("连接或认证超时", failure.Message);
+        Assert.Contains("通道已连通", failure.Message);
+        Assert.Contains("等待设备认证超时", failure.Message);
         Assert.False(client.IsConnected);
         await client.DisconnectAsync()
             .WaitAsync(TimeSpan.FromSeconds(2));

@@ -55,9 +55,34 @@ def click_feedback_ms(client):
     return elapsed_ms
 
 
+def run_client(config, inspect_paused, output, timeout):
+    client_dir = Path(config["output"])
+    deadline = time.monotonic() + timeout
+    paused = None
+    with (output / "probe.log").open("wb") as log, subprocess.Popen(
+            [str(WINDOWS), "features"], stdin=subprocess.PIPE, stdout=log, stderr=log) as probe:
+        try:
+            probe.stdin.write(json.dumps(config).encode() + b"\n")
+            probe.stdin.close()
+            while probe.poll() is None:
+                if paused is None and (client_dir / "inspect-paused-peer").is_file():
+                    paused = inspect_paused()
+                    (client_dir / "peer-inspected").touch()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Windows feature probe exceeded its deadline")
+                time.sleep(.1)
+        finally:
+            if probe.poll() is None:
+                probe.kill()
+                probe.wait(timeout=10)
+    print((output / "probe.log").read_text(encoding="utf-8", errors="replace"), flush=True)
+    return probe.returncode, paused
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--linux", required=True)
+    parser.add_argument("--direct-host", help="Desktop address when --linux uses a separate SSH management alias")
     parser.add_argument("--output", required=True)
     parser.add_argument("--linux-path", help="Prepend these user-installed tools and Python to PATH on the test host")
     parser.add_argument("--host-sources", type=Path, default=ROOT / "scripts/linux", help="Linux application files to test")
@@ -69,6 +94,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.idle_seconds <= 120:
         parser.error("--idle-seconds must be between 0 and 120")
+    if args.relay_stdin and args.direct_host:
+        parser.error("--direct-host applies only to a direct desktop session")
     relay = read_relay_config(sys.stdin) if args.relay_stdin else None
     route = dict(relay=relay) if relay else {}
     output = Path(args.output).resolve()
@@ -116,12 +143,33 @@ def main():
         if not endpoint or not re.fullmatch(r":\d+", endpoint["display"]):
             raise RuntimeError("Owned Linux Xvfb endpoint is unavailable")
         report["endpoint"] = endpoint
-        config = dict(host=args.linux.split("@")[-1], port=endpoint["port"], password=password,
-                      output=str(output / "client"), ownedInputFixture=True, measureClick=args.measure_click,
+        config = dict(host=args.direct_host or args.linux.split("@")[-1], port=endpoint["port"], password=password,
+                      output=str(output / "client"), ownedInputFixture=True, verifyPausedPeer=True, measureClick=args.measure_click,
                       idleSeconds=args.idle_seconds, **route)
-        result = subprocess.run([str(WINDOWS), "features"], input=json.dumps(config).encode(), capture_output=True,
-                                timeout=500 if relay else 260)
-        print(result.stdout.decode(errors="replace"), flush=True)
+        if not relay:
+            report["directHost"] = config["host"]
+        def inspect_paused():
+            # The viewer is holding the same live connection, before its retry or resume.
+            script = f"""
+import json, os, subprocess
+from pathlib import Path
+root = Path({(remote + '/host')!r})
+receive = root / 'receive'
+target = json.loads((root / 'target.json').read_text(encoding='utf-8'))
+location = subprocess.check_output(['xdotool', 'getmouselocation', '--shell'], text=True, timeout=5,
+    env={{**os.environ, 'DISPLAY': {endpoint['display']!r}, 'XAUTHORITY': {endpoint['xauthority']!r}}})
+position = dict(line.split('=', 1) for line in location.splitlines())
+print(json.dumps(dict(clicks=target['clicks'], text=target['text'], wheelSteps=target['wheelSteps'],
+                      pointer=[int(position['X']), int(position['Y'])], editorPress=target['editorPress'],
+                      receiveDirectoryExists=receive.is_dir(), receivedEntries=sorted(p.name for p in receive.glob('*')))))
+"""
+            return json.loads(sh(tool_path + "python3 -", data=script.encode()))
+        code, paused = run_client(config, inspect_paused, output, 500 if relay else 260)
+        report["whilePaused"] = paused
+        report["pausedInputVerified"] = bool(paused and paused["clicks"] == 1 and paused["wheelSteps"] == 0
+                                             and paused["text"] == "A RemoteDesk 中文😀" and paused["pointer"] == paused["editorPress"])
+        report["cancelCleanupVerifiedBeforeRetry"] = bool(paused and paused["receiveDirectoryExists"]
+                                                          and not paused["receivedEntries"])
         # Read only files from this newly allocated test host. Never touch the
         # user's real graphical-session clipboard or enumerate their directories.
         inspect = f"""
@@ -139,7 +187,8 @@ for path in sorted((root / 'receive').rglob('*')):
 clipboard = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], env={{**os.environ, 'DISPLAY': {endpoint['display']!r},
     'XAUTHORITY': {endpoint['xauthority']!r}}}, capture_output=True, timeout=5)
 target = json.loads((root / 'target.json').read_text())
-print(json.dumps(dict(files=files, inputMatched=target['clicks'] >= 1 and target['text'] == 'A RemoteDesk 中文😀',
+print(json.dumps(dict(files=files, clicks=target['clicks'], wheelSteps=target['wheelSteps'],
+    inputMatched=target['clicks'] == 2 and target['wheelSteps'] == 1 and target['text'] == 'A RemoteDesk 中文😀!',
     clipboardMatched=clipboard.returncode == 0 and clipboard.stdout.decode('utf-8') == 'RemoteDesk clipboard 中文😀')))
 """
         verified = json.loads(sh(tool_path + "python3 -", data=inspect.encode("utf-8")))
@@ -149,15 +198,22 @@ print(json.dumps(dict(files=files, inputMatched=target['clicks'] >= 1 and target
         empty = [row for row in verified["files"] if row["name"] == "empty.txt" and row["length"] == 0]
         nested = hashlib.sha256("nested 中文😀".encode()).hexdigest()
         directories = [row for row in verified["files"] if list(row.get("entries", {}).values()) == [nested]]
+        retry_hash = hashlib.sha256("Retry after cancellation 中文😀\n".encode()).hexdigest()
+        report["sameNameRetryVerified"] = any(row["name"] == "retry-after-cancel.bin" and row["sha256"] == retry_hash
+                                              for row in verified["files"])
         report["uploadHashesVerified"] = len(uploads) == 2 and len({row["name"] for row in uploads}) == 2
         report["emptyFileVerified"] = len(empty) == 1
         report["directoryContentsVerified"] = len(directories) == 1
         report["client"] = json.loads((output / "client/features.json").read_text(encoding="utf-8-sig"))
-        report["complete"] = (result.returncode == 0 and report["client"]["complete"] and
+        report["complete"] = (code == 0 and report["client"]["complete"] and report["pausedInputVerified"]
+            and report["cancelCleanupVerifiedBeforeRetry"] and report["sameNameRetryVerified"] and
             report["uploadHashesVerified"] and report["emptyFileVerified"] and report["directoryContentsVerified"]
             and verified["clipboardMatched"] and verified["inputMatched"])
         if not report["complete"]:
-            report["failure"] = report["client"].get("failure") or "Feature or remote-state verification failed"
+            failures = [key for key in ("pausedInputVerified", "cancelCleanupVerifiedBeforeRetry", "sameNameRetryVerified",
+                                        "uploadHashesVerified", "emptyFileVerified", "directoryContentsVerified") if not report[key]]
+            failures.extend(key for key in ("inputMatched", "clipboardMatched") if not verified[key])
+            report["failure"] = report["client"].get("failure") or f"Failed peer checks: {', '.join(failures)}"
         if args.measure_click and (output / "client/click-times.json").is_file():
             report["clickToChangedFrameMs"] = click_feedback_ms(output / "client")
     except Exception as error:

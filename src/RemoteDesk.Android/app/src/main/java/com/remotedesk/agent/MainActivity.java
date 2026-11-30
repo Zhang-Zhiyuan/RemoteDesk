@@ -77,6 +77,10 @@ public final class MainActivity extends Activity {
     private EditText viewerPasswordEdit;
     private Button startHostButton;
     private Button returnToDesktopButton;
+    private TextView returnToDesktopHint;
+    private Button stopButton;
+    private Button presenceButton;
+    private TextView presenceHint;
     private final AndroidHostLaunchPolicy hostLaunchPolicy = new AndroidHostLaunchPolicy();
     private final Runnable hostStartupCheck = this::checkHostStartup;
     private final AndroidHostStatusTracker hostStatusTracker = new AndroidHostStatusTracker();
@@ -162,9 +166,9 @@ public final class MainActivity extends Activity {
         returnToDesktopButton = new Button(this);
         returnToDesktopButton.setText("返回桌面，保持被控");
         returnToDesktopButton.setOnClickListener(view -> returnToDesktop());
-        AndroidUiTheme.styleButton(this, returnToDesktopButton, AndroidUiTheme.ButtonRole.SECONDARY);
+        AndroidUiTheme.styleButton(this, returnToDesktopButton, AndroidUiTheme.ButtonRole.PRIMARY);
 
-        Button presenceButton = new Button(this);
+        presenceButton = new Button(this);
         presenceButton.setText("后台保持设备发现");
         presenceButton.setOnClickListener(view -> startPresenceService());
         AndroidUiTheme.styleButton(
@@ -172,7 +176,7 @@ public final class MainActivity extends Activity {
             presenceButton,
             AndroidUiTheme.ButtonRole.SECONDARY);
 
-        Button stopButton = new Button(this);
+        stopButton = new Button(this);
         stopButton.setText("停止被控与后台发现");
         AndroidUiTheme.styleButton(
             this,
@@ -318,8 +322,10 @@ public final class MainActivity extends Activity {
         // just to start sharing or return to the desktop.
         addColumnView(hostColumn, startHostButton);
         addColumnView(hostColumn, returnToDesktopButton);
-        addColumnView(hostColumn, AndroidUiTheme.createSectionSubtitle(this,
-            "配置页含设备密钥，可能被系统录屏保护遮黑。返回桌面即可查看其它内容；被控会继续运行。"));
+        returnToDesktopHint = AndroidUiTheme.createSectionSubtitle(this,
+            "如果远端看到黑屏，请返回手机桌面。共享会继续运行。");
+        addColumnView(hostColumn, returnToDesktopHint);
+        addColumnView(hostColumn, stopButton);
         addColumnDivider(hostColumn);
         addColumnView(hostColumn, AndroidUiTheme.createSectionTitle(this, "被控选项"));
         addColumnView(hostColumn, AndroidUiTheme.createSectionSubtitle(this,
@@ -347,9 +353,9 @@ public final class MainActivity extends Activity {
         addColumnView(hostColumn, AndroidUiTheme.createSectionSubtitle(this,
             "无人连接时释放亮屏和性能锁，降低耗电及系统清理风险。兼容模式不依赖录屏授权；H.264 在锁屏后可能需要重新授权。"));
         addColumnView(hostColumn, presenceButton);
-        addColumnView(hostColumn, AndroidUiTheme.createSectionSubtitle(this,
-            "后台发现仅让其它设备找到这台手机；远程查看或操作还需启动被控端。"));
-        addColumnView(hostColumn, stopButton);
+        presenceHint = AndroidUiTheme.createSectionSubtitle(this,
+            "离开应用后，局域网设备仍可找到这台手机。");
+        addColumnView(hostColumn, presenceHint);
 
         statusColumn = createVerticalColumn();
         Button accountPackage = new Button(this);
@@ -431,10 +437,12 @@ public final class MainActivity extends Activity {
         screen.addView(scrollView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         LinearLayout navigation = new LinearLayout(this);
         navigation.setPadding(dp(8), dp(4), dp(8), dp(4));
+        navigation.setBackgroundColor(AndroidUiTheme.SURFACE);
         String[] pages = { "设备", "被控", "设置" };
         for (int i = 0; i < pages.length; i++) {
             final int page = i;
             Button button = new Button(this); button.setText(pages[i]);
+            AndroidUiTheme.styleNavigationTab(this, button);
             button.setContentDescription(i == 1 ? "本机被控" : pages[i]);
             button.setOnClickListener(view -> selectPage(page, true));
             navigationButtons[i] = button;
@@ -482,6 +490,8 @@ public final class MainActivity extends Activity {
         fieldGroup.setOrientation(LinearLayout.VERTICAL);
 
         TextView labelView = AndroidUiTheme.createFieldLabel(this, label);
+        if (field.getId() == View.NO_ID) field.setId(View.generateViewId());
+        labelView.setLabelFor(field.getId());
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -578,8 +588,6 @@ public final class MainActivity extends Activity {
         hostColumn.setVisibility(selectedPage == 1 ? View.VISIBLE : View.GONE);
         statusColumn.setVisibility(selectedPage == 2 ? View.VISIBLE : View.GONE);
         for (int i = 0; i < navigationButtons.length; i++) {
-            AndroidUiTheme.styleButton(this, navigationButtons[i], i == selectedPage
-                ? AndroidUiTheme.ButtonRole.PRIMARY : AndroidUiTheme.ButtonRole.SECONDARY);
             navigationButtons[i].setSelected(i == selectedPage);
         }
         if (resetScroll) scrollView.post(() -> scrollView.scrollTo(0, 0));
@@ -866,7 +874,8 @@ public final class MainActivity extends Activity {
         if (hostLaunchPolicy.isPending()) return;
         String password = passwordEdit.getText().toString().trim();
         if (password.isEmpty()) {
-            updateStatusPanel("请先设置设备密钥");
+            passwordEdit.requestFocus();
+            passwordEdit.setError("请先设置本机的设备密钥");
             return;
         }
 
@@ -981,8 +990,14 @@ public final class MainActivity extends Activity {
             RemoteDeskProtocol.HOST_PORT);
         String password = viewerPasswordEdit.getText().toString().trim();
 
-        if (endpoint == null || password.isEmpty()) {
-            updateStatusPanel("请填写远端地址和设备密钥");
+        if (endpoint == null) {
+            viewerAddressEdit.requestFocus();
+            viewerAddressEdit.setError(enteredAddress.trim().isEmpty() ? "请输入远端地址" : "请检查地址和端口");
+            return;
+        }
+        if (password.isEmpty()) {
+            viewerPasswordEdit.requestFocus();
+            viewerPasswordEdit.setError("请输入这台远端设备的密钥");
             return;
         }
 
@@ -1542,6 +1557,7 @@ public final class MainActivity extends Activity {
         readinessView.setText(localStatusText());
         boolean hostRunning = RemoteDeskForegroundService.isHostRunning();
         if (startHostButton != null) {
+            startHostButton.setVisibility(hostRunning ? View.GONE : View.VISIBLE);
             startHostButton.setEnabled(!hostRunning && !hostLaunchPolicy.isPending());
             boolean compatible = hostRunning
                 ? AndroidScreenCaptureSession.getInstance().isAccessibilityCapture()
@@ -1549,7 +1565,14 @@ public final class MainActivity extends Activity {
             startHostButton.setText(AndroidHostStatusText.startAction(compatible,
                 RemoteDeskAccessibilityService.canCaptureScreen(), RemoteDeskForegroundService.isCapturePaused()));
         }
-        if (returnToDesktopButton != null) returnToDesktopButton.setEnabled(hostRunning);
+        if (presenceHint == null) return; // The device panels can report status during layout construction.
+        boolean serviceRunning = RemoteDeskForegroundService.isServiceRunning();
+        returnToDesktopButton.setVisibility(hostRunning ? View.VISIBLE : View.GONE);
+        returnToDesktopHint.setVisibility(hostRunning ? View.VISIBLE : View.GONE);
+        stopButton.setVisibility(hostRunning || serviceRunning ? View.VISIBLE : View.GONE);
+        stopButton.setText(hostRunning ? "停止被控与后台发现" : "停止后台发现");
+        presenceButton.setVisibility(hostRunning || serviceRunning ? View.GONE : View.VISIBLE);
+        presenceHint.setVisibility(presenceButton.getVisibility());
     }
 
     private String currentHeadline() {

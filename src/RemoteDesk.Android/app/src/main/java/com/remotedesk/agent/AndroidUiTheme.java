@@ -167,6 +167,29 @@ final class AndroidUiTheme {
         button.setPadding(dp(context, 16), dp(context, 12), dp(context, 16), dp(context, 12));
     }
 
+    static void styleNavigationTab(Context context, Button tab) {
+        int[] selected = { android.R.attr.state_selected };
+        StateListDrawable background = new StateListDrawable();
+        background.addState(new int[] { android.R.attr.state_pressed },
+            shape(context, PRIMARY_SOFT_PRESSED, 12, BORDER, 0));
+        background.addState(new int[] { android.R.attr.state_focused },
+            shape(context, PRIMARY_SOFT, 12, PRIMARY, 2));
+        background.addState(selected, shape(context, PRIMARY_SOFT_PRESSED, 12, BORDER, 0));
+        background.addState(new int[0], shape(context, SURFACE, 12, BORDER, 0));
+        tab.setBackgroundTintList(null);
+        tab.setStateListAnimator(null);
+        tab.setBackground(background);
+        tab.setElevation(0);
+        tab.setAllCaps(false);
+        tab.setTextSize(14);
+        tab.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tab.setMinHeight(dp(context, 48));
+        tab.setMinimumHeight(dp(context, 48));
+        tab.setPadding(dp(context, 4), dp(context, 4), dp(context, 4), dp(context, 4));
+        tab.setTextColor(new ColorStateList(new int[][] { selected, new int[0] },
+            new int[] { PRIMARY_PRESSED, MUTED }));
+    }
+
     static void styleViewerDisconnectButton(Context context, Button button) {
         int[][] states = new int[][] {
             new int[] { android.R.attr.state_pressed },

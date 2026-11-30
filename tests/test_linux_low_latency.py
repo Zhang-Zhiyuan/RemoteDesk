@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from collections import deque
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -2801,6 +2802,13 @@ Available hardware decoders:
         application._start_viewer_attempt.assert_not_called()
         self.assertIsNone(application.viewer_reconnect_after_id)
 
+    @staticmethod
+    def poll_reconnect_events(application):
+        # Verify this batch's state transitions independent of OS scheduling.
+        batch = partial(app.iter_ui_event_batch, clock=lambda: 0.0)
+        with mock.patch.object(app, "iter_ui_event_batch", batch):
+            application._poll_events()
+
     def test_viewer_closed_after_device_info_schedules_first_retry_without_closing_ui(
         self,
     ) -> None:
@@ -2831,7 +2839,7 @@ Available hardware decoders:
         application._set_viewer_status = mock.Mock()
         application._close_viewer_window = mock.Mock()
 
-        application._poll_events()
+        self.poll_reconnect_events(application)
 
         self.assertIsNone(application.viewer)
         self.assertEqual(42, application.viewer_generation)
@@ -2878,7 +2886,7 @@ Available hardware decoders:
         application._set_viewer_status = mock.Mock()
         application._close_viewer_window = mock.Mock()
 
-        application._poll_events()
+        self.poll_reconnect_events(application)
 
         self.assertTrue(application.viewer_reconnect_policy.cancelled)
         self.assertIsNone(application.viewer_reconnect_target)
@@ -2923,7 +2931,7 @@ Available hardware decoders:
         application._set_viewer_status = mock.Mock()
         application._close_viewer_window = mock.Mock()
 
-        application._poll_events()
+        self.poll_reconnect_events(application)
 
         self.assertTrue(application.viewer_reconnect_policy.cancelled)
         self.assertIsNone(application.viewer_reconnect_target)

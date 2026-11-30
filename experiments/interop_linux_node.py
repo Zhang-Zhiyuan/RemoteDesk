@@ -39,9 +39,11 @@ def source(output, *, static=False):
                        font=("monospace", 24), fill="#152030")
     marker = canvas.create_rectangle(100, 800, 200, 900, fill="#1677ff", outline="")
     clicks, tick, wheel_steps = 0, 0, 0
+    editor_press = None
     text = tk.StringVar()
     def snapshot(*_):
         save(output / "target.json", {"clicks": clicks, "text": text.get(), "wheelSteps": wheel_steps,
+            "editorPress": editor_press,
             "screenWidth": 1920, "screenHeight": 1080,
             "wheelTarget": [350 / 1919, 250 / 1079], "wheelMarker": True,
             "button": [350 / 1919, 400 / 1079], "editor": [350 / 1919, 620 / 1079]})
@@ -66,7 +68,12 @@ def source(output, *, static=False):
     editor = tk.Entry(root, textvariable=text, font=("monospace", 28))
     editor.place(x=100, y=580, width=750, height=80)
     # Let the window manager focus this fullscreen client on an actual click.
-    editor.bind("<ButtonPress-1>", lambda _event: editor.focus_set(), add="+")
+    def focus_editor(event):
+        nonlocal editor_press
+        editor_press = [event.x_root, event.y_root]
+        editor.focus_set()
+        snapshot()
+    editor.bind("<ButtonPress-1>", focus_editor, add="+")
     text.trace_add("write", snapshot)
     def animate():
         nonlocal tick
