@@ -1,5 +1,6 @@
 """SSH routing uses independent service identity and never desktop ownership."""
 import asyncio
+import socket
 import unittest
 import uuid
 import test_relay_server as fixtures
@@ -85,8 +86,26 @@ class RelaySshTests(unittest.IsolatedAsyncioTestCase):
             await self.request(device)
             self.assertEqual("open-ssh", (await read_json(control))["type"])
         reader, _ = await self.request(device)
-        self.assertFalse((await read_json(reader))["ok"])
+        rejected = await read_json(reader)
+        self.assertFalse(rejected["ok"])
+        self.assertIn("4", rejected["error"])
+        self.assertEqual(4, (await self.directory())[0]["sshSessionLimit"])
         await self.pair(device, control, "desktop")
+
+    async def test_only_positive_integer_capacity_is_negotiated_and_capped(self):
+        device = str(uuid.uuid4())
+        for requested, expected in ((True, 4), ("16", 4), (-1, 4), (0, 4), (2, 2), (32, 16)):
+            with self.subTest(requested=requested):
+                await self.register_host(device, services=["ssh"], sshSessionLimit=requested)
+                self.assertEqual(expected, (await self.directory())[0]["sshSessionLimit"])
+
+    async def test_ssh_keepalive_uses_socket_probes_for_idle_clients(self):
+        _, writer = await self.connect()
+        relay.configure_ssh_keepalive(writer)
+        sock = writer.get_extra_info("socket")
+        self.assertEqual(1, sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            self.assertEqual(45, sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE))
 
     async def test_wrong_data_service_cannot_pair_then_correct_service_can(self):
         device = str(uuid.uuid4())

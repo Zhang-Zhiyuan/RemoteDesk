@@ -241,6 +241,8 @@ internal static class RelayTunnelClient
                     OriginalMachineName = GetString(device, "originalMachineName") ?? GetString(device, "machineName") ?? "",
                     CanRename = GetBoolean(root, "deviceNaming"),
                     SupportsSsh = GetBoolean(root, "sshTunneling") && HasService(device, "ssh", false),
+                    SshSessionLimit = GetInteger(device, "sshSessionLimit") is > 0 and <= 16 and var limit ? limit : 4,
+                    SshSessions = Math.Max(0, GetInteger(device, "sshSessions")),
                     WslDestinations = ReadWslDestinations(device, parsedDeviceId),
                     SupportsDesktop = HasService(device, "desktop", true),
                     NamingUnavailableReason = string.IsNullOrEmpty(GetString(root, "deviceNamingError"))

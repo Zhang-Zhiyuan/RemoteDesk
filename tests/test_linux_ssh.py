@@ -413,12 +413,14 @@ class SshRelayIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await ssh.connect_ssh(self.options, "wrong-key")
         self.assertEqual(0, self.local_connections)
 
-    async def test_four_ssh_sessions_do_not_take_over_busy_desktop(self):
+    async def test_negotiated_ssh_capacity_does_not_take_over_busy_desktop(self):
         await self.start_ssh_host()
         desktop = await asyncio.to_thread(relay.connect_viewer, self.options)
         connections = []
         try:
-            for _ in range(4):
+            device, = await relay.list_devices_async(self.options)
+            self.assertEqual(16, device["sshSessionLimit"])
+            for _ in range(device["sshSessionLimit"]):
                 connections.append(await ssh.connect_ssh(self.options, KEY))
             with self.assertRaises((ConnectionError, OSError)):
                 await ssh.connect_ssh(self.options, KEY)

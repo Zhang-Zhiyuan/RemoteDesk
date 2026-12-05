@@ -131,6 +131,14 @@ internal static class SshAliasConfig
         byte[] bytes = new byte[(int)file.Length]; file.ReadExactly(bytes); return bytes;
     }
 
+    internal static void ReplaceKnownHosts(string path, byte[]? original, byte[] updated)
+    {
+        if (updated.Length > MaximumConfigBytes) throw new IOException("SSH 主机记录超过 1 MiB。");
+        using var directory = SshFileSafety.PinDirectories(Path.GetDirectoryName(path)!);
+        using var lease = new MutationLease(path);
+        WriteAtomic(path, original, updated, backup: false);
+    }
+
     private static void ValidatePaths(params string[] paths)
     {
         if (paths.Any(path => !Path.IsPathFullyQualified(path)) || paths.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).Count() != paths.Length)

@@ -1,4 +1,4 @@
-"""Four real native SSH sessions plus a live desktop on one owned relay device."""
+"""Fill the advertised SSH capacity alongside a live desktop on the owned relay device."""
 import argparse
 import asyncio
 import json
@@ -60,14 +60,16 @@ async def run(metadata_path, output):
             return child
         try:
             viewer.start(); await wait(lambda: len(frames) >= 2)
-            for index in range(4):
+            devices = await relay.list_devices_async(options)
+            limit = next(item["sshSessionLimit"] for item in devices if item["deviceId"] == options.device_id)
+            for index in range(limit):
                 child = await launch()
                 check("native_ssh_session_" + str(index + 1), await asyncio.wait_for(child.stdout.readline(), 8) == b"READY\n")
             before = len(frames)
-            fifth = await launch()
-            stdout, _stderr = await asyncio.wait_for(fifth.communicate(), 8)
-            check("fifth_ssh_rejected_without_native_stdout", fifth.returncode != 0 and stdout == b"")
-            for index, child in enumerate(processes[:4]):
+            extra = await launch()
+            stdout, _stderr = await asyncio.wait_for(extra.communicate(), 8)
+            check("excess_ssh_rejected_without_native_stdout", extra.returncode != 0 and stdout == b"")
+            for index, child in enumerate(processes[:limit]):
                 marker = ("owned-slot-" + str(index) + "\n").encode()
                 child.stdin.write(marker); await child.stdin.drain()
                 check("existing_slot_" + str(index + 1) + "_survives_rejection", await asyncio.wait_for(child.stdout.readline(), 5) == marker)

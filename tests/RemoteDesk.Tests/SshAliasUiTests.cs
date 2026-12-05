@@ -67,6 +67,20 @@ public sealed class SshAliasUiTests
         using var empty = MainForm.CreateSshAliasManagerDialog([], SystemFonts.MessageBoxFont!, out _);
         Assert.False(Assert.IsType<Button>(empty.AcceptButton).Enabled);
     });
+    [Theory]
+    [InlineData(true, "$env:ProgramData")]
+    [InlineData(false, "/etc/ssh/")]
+    public void KeyRotationRequestsAnIndependentFingerprintForTheSelectedSystem(bool windows, string keyDirectory) => OnSta(() =>
+    {
+        using var dialog = MainForm.CreateSshFingerprintDialog("Target", true, windows, SystemFonts.MessageBoxFont!, out var input);
+        Assert.Empty(input.Text);
+        var panel = Assert.IsType<TableLayoutPanel>(input.Parent);
+        Assert.Contains(panel.Controls.OfType<TextBox>(), box => box.ReadOnly && box.Text.Contains(keyDirectory));
+        Assert.False(Assert.IsType<Button>(dialog.AcceptButton).Enabled);
+        input.Text = "SHA256:" + new string('A', 43);
+        Assert.True(Assert.IsType<Button>(dialog.AcceptButton).Enabled);
+    });
+
     [Fact]
     public void ConfigurationDialogExplainsFileChangesWithoutCollectingSshPassword() => OnSta(() =>
     {

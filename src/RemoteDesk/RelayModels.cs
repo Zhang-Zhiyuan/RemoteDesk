@@ -21,6 +21,8 @@ internal sealed record RelayOnlineDevice(
     public string OriginalMachineName { get; init; } = "";
     public bool CanRename { get; init; }
     public bool SupportsSsh { get; init; }
+    public int SshSessionLimit { get; init; } = 4;
+    public int SshSessions { get; init; }
     public IReadOnlyList<SshDestination> WslDestinations { get; init; } = [];
     public bool SupportsDesktop { get; init; } = true;
     public string? AppVersion { get; init; }

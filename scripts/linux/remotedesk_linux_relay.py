@@ -41,6 +41,7 @@ LOOPBACK_READER_LIMIT_BYTES = 16 * 1024
 BRIDGE_WRITE_TIMEOUT_SECONDS = 30
 STREAM_CLOSE_TIMEOUT_SECONDS = 2
 MAX_DIRECT_ADDRESSES = 8
+SSH_SESSION_LIMIT = 16
 
 
 def _cancel_path_attempt(task):
@@ -887,12 +888,14 @@ async def _list_devices_pages(options):
                 continue
             seen.add(device_id)
             targets = ssh_destinations(item, device_id)
+            limit = item.get("sshSessionLimit")
             result.append(dict(deviceId=device_id, machineName=str(item.get("machineName", "未命名设备"))[:120],
                                platform=str(item.get("platform", "未知"))[:40], busy=item.get("busy") is True,
                                sharedName=str(item.get("sharedName", ""))[:80],
                                originalMachineName=str(item.get("originalMachineName", item.get("machineName", "")))[:120],
                                canRename=response.get("deviceNaming") is True,
                                sshTunneling=response.get("sshTunneling") is True,
+                               sshSessionLimit=limit if type(limit) is int and 1 <= limit <= SSH_SESSION_LIMIT else 4,
                                services=[name for name in ("desktop", "ssh") if name in
                                          (item.get("services") if isinstance(item.get("services"), list)
                                           else ([] if "services" in item else ["desktop"]))],
@@ -1114,6 +1117,7 @@ class RelayHostConnector:
             update_platform, version = installed() if self.update_offer else ("", "")
             registered = await hello(reader, writer, self.options, "host-control", deviceId=self.options.device_id,
                         machineName=self.machine_name, platform="Linux", updatePlatform=update_platform, appVersion=version,
+                        sshSessionLimit=SSH_SESSION_LIMIT,
                         **self._address_report())
             self.online.set()
             if self.update_offer and isinstance(registered.get("update"), dict):
@@ -1149,7 +1153,7 @@ class RelayHostConnector:
                 ssh = kind == "open-ssh"
                 if (kind not in ("open", "open-ssh") or
                         (ssh and (registered.get("sshTunneling") is not True or "ssh" not in self._services()
-                                  or len(self.ssh_tasks) >= 4)) or
+                                  or len(self.ssh_tasks) >= SSH_SESSION_LIMIT)) or
                         (not ssh and ("desktop" not in self._services() or len(self.desktop_tasks) >= 16))):
                     continue
                 try:

@@ -90,7 +90,7 @@ public sealed class SshRelayIntegrationTests
     }
 
     [Fact]
-    public async Task FourSshSessionsRejectFifthWithoutDisturbingDesktopAndReleaseCapacity()
+    public async Task NegotiatedSshCapacityIsReclaimedWithoutDisturbingDesktop()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         await using var relay = await OwnedRelay.StartAsync("127.0.0.1", timeout.Token);
@@ -100,7 +100,8 @@ public sealed class SshRelayIntegrationTests
         var options = new RelaySshHostOptions(true, ((IPEndPoint)sshListener.LocalEndpoint).Port, "key");
         using var host = new RelayHostConnector(sshOptionsProvider: () => options);
         await host.StartAsync(relay.Options, ((IPEndPoint)desktopListener.LocalEndpoint).Port, timeout.Token);
-        await WaitForDeviceAsync(relay.Options, row => row.SupportsSsh && row.SupportsDesktop, timeout.Token);
+        var device = await WaitForDeviceAsync(relay.Options, row => row.SupportsSsh && row.SupportsDesktop, timeout.Token);
+        Assert.Equal(16, device.SshSessionLimit);
         using var desktop = new TcpClient();
         await RelayTunnelClient.ConnectViewerIntoAsync(desktop, relay.Options, timeout.Token);
         using var desktopTarget = await desktopListener.AcceptTcpClientAsync(timeout.Token);
@@ -108,16 +109,16 @@ public sealed class SshRelayIntegrationTests
         var targets = new List<TcpClient>();
         try
         {
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < device.SshSessionLimit; i++)
             {
                 sessions.Add(await SshRelayClient.OpenAsync(relay.Options, "key", timeout.Token));
                 targets.Add(await sshListener.AcceptTcpClientAsync(timeout.Token));
             }
             var failure = await Assert.ThrowsAsync<RelayProtocolException>(() =>
                 SshRelayClient.OpenAsync(relay.Options, "key", timeout.Token));
-            Assert.Contains("4", failure.Message);
+            Assert.Contains("16", failure.Message);
             Assert.False(sshListener.Pending());
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < sessions.Count; i++)
                 await RoundTripAsync(sessions[i].Stream, targets[i].GetStream(), timeout.Token);
             await RoundTripAsync(desktop.GetStream(), desktopTarget.GetStream(), timeout.Token);
 
@@ -128,7 +129,7 @@ public sealed class SshRelayIntegrationTests
             {
                 timeout.Token.ThrowIfCancellationRequested();
                 try { replacement = await SshRelayClient.OpenAsync(relay.Options, "key", timeout.Token); }
-                catch (RelayProtocolException error) when (error.Message.Contains("4", StringComparison.Ordinal))
+                catch (RelayProtocolException error) when (error.Message.Contains("16", StringComparison.Ordinal))
                 { await Task.Delay(25, timeout.Token); }
             }
             sessions.Add(replacement);

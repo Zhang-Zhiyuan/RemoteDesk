@@ -27,7 +27,8 @@ internal sealed class RelayHostConnector : IDisposable
     private readonly WslSshTargets _wslTargets = new();
     private readonly ConcurrentDictionary<Guid, Task> _dataBridges = new();
     private readonly ConcurrentDictionary<Guid, SshBridgeState> _sshBridges = new();
-    private readonly SemaphoreSlim _sshSlots = new(4, 4);
+    private const int SshSessionLimit = 16;
+    private readonly SemaphoreSlim _sshSlots = new(SshSessionLimit, SshSessionLimit);
     private sealed class SshBridgeState(RelaySshHostOptions options, CancellationTokenSource cancellation)
     {
         internal RelaySshHostOptions Options { get; } = options;
@@ -235,6 +236,7 @@ internal sealed class RelayHostConnector : IDisposable
                     platform = "Windows",
                     updatePlatform = "win-x64",
                     appVersion = FleetUpdate.InstalledVersion.ToString(3),
+                    sshSessionLimit = SshSessionLimit,
                     buildStamp = RemoteDeskBuildInfo.BuildStamp,
                     directAddresses = registeredAddresses,
                     directPort = localHostPort,

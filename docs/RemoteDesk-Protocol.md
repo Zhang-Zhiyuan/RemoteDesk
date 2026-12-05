@@ -767,8 +767,10 @@ UUID. The relay sends `type: "open-ssh"` and a fresh `sessionId` to that exact h
 registration. The host replies via `role: "host-data", service: "ssh"`. Pairing
 requires the same service, device and live registration generation. Both paired
 responses include `service: "ssh"`; a missing/mismatched service is a hard error,
-never a fallback to desktop. There are at most four pending/paired SSH sessions per
-host, independently of desktop ownership. Older servers reject the new role.
+never a fallback to desktop. A host can advertise a positive integer
+`sshSessionLimit` at registration. The relay caps it at 16 and defaults to four
+for older hosts. The directory reports this effective limit next to `sshSessions`.
+Pending and paired SSH sessions share this quota. Desktop ownership is independent.
 
 Before dialing sshd, the host performs a dedicated device gate over the paired
 stream. This does not invoke desktop authentication/session takeover. The host

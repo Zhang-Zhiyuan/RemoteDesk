@@ -30,7 +30,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.59"
+RELAY_RELEASE_VERSION = "1.0.75"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -48,7 +48,8 @@ STREAM_CLOSE_TIMEOUT_SECONDS = 2
 MAX_DIRECT_ADDRESSES = 8
 MAX_DEVICE_NAMES = 4096
 MAX_DEVICE_NAMES_BYTES = 1024 * 1024
-MAX_SSH_SESSIONS_PER_HOST = 4
+LEGACY_SSH_SESSION_LIMIT = 4
+MAX_SSH_SESSIONS_PER_HOST = 16
 UPDATE_PLATFORMS = frozenset(("win-x64", "linux-deb-amd64", "linux-amd64", "linux-python", "android"))
 MAX_UPDATE_SIZE = 256 * 1024 * 1024
 
@@ -258,6 +259,7 @@ class HostConnection:
     address_reported_at: Optional[float] = None
     services: frozenset = field(default_factory=lambda: frozenset(("desktop",)))
     active_ssh_sessions: int = 0
+    ssh_session_limit: int = LEGACY_SSH_SESSION_LIMIT
     update_platform: str = ""
     app_version: str = ""
     wsl_targets: dict = field(default_factory=dict)
@@ -451,6 +453,9 @@ class RelayServer:
         )
         host.update_addresses(hello)
         host.update_services(hello)
+        limit = hello.get("sshSessionLimit")
+        if type(limit) is int and limit > 0:
+            host.ssh_session_limit = min(limit, MAX_SSH_SESSIONS_PER_HOST)
         if isinstance(hello.get("updatePlatform"), str) and hello["updatePlatform"] in UPDATE_PLATFORMS and update_version(hello.get("appVersion")):
             host.update_platform, host.app_version = hello["updatePlatform"], hello["appVersion"]
 
@@ -521,6 +526,7 @@ class RelayServer:
                     **({"sshTargets": [{"id": key, "name": value} for key, value in host.wsl_targets.items()]}
                        if request.get("sshTargets") is True and page_size <= 16 and host.wsl_targets else {}),
                     "sshSessions": host.active_ssh_sessions,
+                    "sshSessionLimit": host.ssh_session_limit,
                     "lastSeenSeconds": max(
                         0, int(now - host.last_seen)
                     ),
@@ -607,8 +613,8 @@ class RelayServer:
             # Pending includes paired sessions until their bridge finishes. Do not
             # double-count active sessions or let SSH consume desktop ownership.
             if service == "ssh" and sum(item.host_connection is host and item.service == "ssh"
-                    for item in self.pending.values()) >= MAX_SSH_SESSIONS_PER_HOST:
-                raise ValueError("目标 SSH 终端已达到 4 个，请关闭一个后重试。")
+                    for item in self.pending.values()) >= host.ssh_session_limit:
+                raise ValueError(f"目标的 {host.ssh_session_limit} 条 SSH 通道已占满。一个 VS Code 窗口可使用多条通道，请关闭闲置的远程窗口后重试。")
             if len(self.pending) >= MAX_PENDING_SESSIONS:
                 raise ValueError("中继当前连接过多，请稍后重试。")
             session_id = str(uuid.uuid4())
@@ -636,6 +642,8 @@ class RelayServer:
             )
             reply = {"ok": True, "type": "paired"}
             if service == "ssh":
+                configure_ssh_keepalive(writer)
+                configure_ssh_keepalive(host_writer)
                 reply["service"] = "ssh"
             await write_json(host_writer, reply)
             await write_json(writer, reply)
@@ -820,6 +828,21 @@ async def bridge_streams(
         # Exactly one terminal reason per bridge, never one per chunk/task.
         with contextlib.suppress(Exception):
             print(f"relay bridge ended: {termination}"[:256], file=sys.stderr, flush=True)
+
+
+def configure_ssh_keepalive(writer):
+    # A laptop losing its network may never send FIN. Probe the TCP peers so
+    # detached VS Code sockets release their slots while idle healthy shells stay open.
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (("TCP_KEEPIDLE", 45), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 3), ("TCP_USER_TIMEOUT", 90000)):
+        option = getattr(socket, name, None)
+        if option is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
 
 
 def validate_congestion_control(value: str) -> str:
