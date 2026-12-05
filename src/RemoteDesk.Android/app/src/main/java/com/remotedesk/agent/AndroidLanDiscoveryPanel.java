@@ -47,27 +47,13 @@ final class AndroidLanDiscoveryPanel extends LinearLayout implements AutoCloseab
         super(activity); this.activity = activity; this.enteredAddress = enteredAddress; this.select = select;
         setOrientation(VERTICAL);
         status = AndroidUiTheme.createSectionSubtitle(activity, "正在查找局域网设备…");
-        LinearLayout actions = new LinearLayout(activity);
         refresh = button("查找附近设备"); refresh.setOnClickListener(view -> scan(null, null));
         detectPort = button("探测端口"); detectPort.setContentDescription("探测所填 IP 的端口"); detectPort.setOnClickListener(view -> {
             MainActivity.RemoteEndpoint endpoint = MainActivity.parseRemoteEndpoint(enteredAddress.get(), RemoteDeskProtocol.HOST_PORT);
             if (endpoint == null) { status.setText(R.string.discovery_enter_host); return; }
             resolve(endpoint.host, result -> showChoices(result, select));
         });
-        actions.addView(refresh, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
-        actions.addView(detectPort, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
-        actions.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            int widthDp = Math.round((right - left) / getResources().getDisplayMetrics().density);
-            boolean stacked = AndroidAdaptiveLayout.stackDiscoveryActions(widthDp, getResources().getConfiguration().fontScale);
-            int orientation = stacked ? VERTICAL : HORIZONTAL;
-            if (actions.getOrientation() == orientation) return;
-            actions.setOrientation(orientation);
-            for (Button action : new Button[] { refresh, detectPort }) {
-                action.setLayoutParams(new LinearLayout.LayoutParams(
-                    stacked ? LayoutParams.MATCH_PARENT : 0, LayoutParams.WRAP_CONTENT, stacked ? 0 : 1));
-            }
-        });
-        addView(actions);
+        addView(AndroidUiTheme.actionRow(activity, refresh, detectPort));
         status.setPadding(0, dp(6), 0, dp(6)); addView(status);
         devices = new LinearLayout(activity); devices.setOrientation(VERTICAL); addView(devices);
     }

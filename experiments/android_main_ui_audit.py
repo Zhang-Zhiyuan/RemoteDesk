@@ -88,16 +88,23 @@ def main():
     initial = tree()
     selected = next((n.get("content-desc") for n in initial if n.get("selected") == "true"
         and n.get("content-desc") in ("设备", "本机被控", "设置")), "设备")
+    original_route = None
     try:
         for page, name in (("设备", "devices"), ("本机被控", "host"), ("设置", "settings")):
             tap(tree(), page, True)
             nodes = tree()
             if not any(n.get("selected") == "true" for n in find(nodes, page, True)):
                 raise AssertionError("Navigation did not select " + page)
+            if page == "设备":
+                original_route = next(n.get("text") for n in nodes if n.get("selected") == "true"
+                    and n.get("text") in ("IP 直连", "公网中继"))
             capture(name, nodes)
         tap(scroll_to_button("Codex / Claude 登录"), "Codex / Claude 登录")
         tap(tree(), "知道了")
         tap(tree(), "设备", True)
+        tap(tree(), "IP 直连")
+        if find(tree(), "服务器设置"):
+            raise AssertionError("Relay settings appeared on the direct page")
         tap(scroll_to_button("新增设备"), "新增设备")
         nodes = tree()
         if not find(nodes, "保存设备"):
@@ -106,7 +113,17 @@ def main():
             raise AssertionError("New-device dialog did not open; no result certified")
         capture("new-device-dialog", nodes)
         tap(nodes, "取消")
-        nodes = scroll_to_button("展开高级设置")
+        tap(tree(), "设备", True)
+        tap(tree(), "公网中继")
+        nodes = tree()
+        if find(nodes, "控制远端") or not any(n.get("selected") == "true" for n in find(nodes, "公网中继")):
+            raise AssertionError("Switching to the relay did not separate the direct form")
+        capture("relay", nodes)
+        if find(nodes, "服务器设置"):
+            if not find(nodes, "检查并更新"):
+                raise AssertionError("Saved relay has no manual update button")
+        else:
+            nodes = scroll_to_button("展开高级设置")
         if find(nodes, "展开高级设置"):
             capture("relay-login", nodes)
             tap(nodes, "展开高级设置")
@@ -120,6 +137,9 @@ def main():
         report["complete"] = True
     finally:
         try:
+            if original_route:
+                tap(tree(), "设备", True)
+                tap(tree(), original_route)
             tap(tree(), selected, True)
         finally:
             (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -70,7 +70,8 @@ def main(mode, config):
     def rename_dialog(expected):
         # Scroll back to the beginning after a previous directory refresh.
         run('shell', 'input', 'swipe', '165', '250', '165', '550', '180')
-        click(lambda a: a.get('content-desc') == '共享名称 · ' + expected)
+        click(lambda a: a.get('content-desc') == '更多操作 · ' + expected)
+        click(lambda a: a.get('text') == '共享名称')
         time.sleep(.4)
         check('dialog explains server-wide sharing', any('同一服务器' in n.attrib.get('text', '') for n in nodes()))
     def enter(text):

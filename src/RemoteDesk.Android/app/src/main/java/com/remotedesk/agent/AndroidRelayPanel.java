@@ -28,6 +28,7 @@ final class AndroidRelayPanel extends LinearLayout {
     private final Connector connectTarget;
     private final Consumer<String> useDirectAddress;
     private final LinearLayout content, devices, configuration;
+    private final LinearLayout directoryActions, localOptions;
     private final TextView status, hostStatus, serverSummary, updateStatus;
     private final AndroidRelayPanelStatus panelStatus = new AndroidRelayPanelStatus();
     private final EditText server, sshPort, adminUser, adminPassword;
@@ -40,6 +41,8 @@ final class AndroidRelayPanel extends LinearLayout {
     private String deviceId;
     private volatile boolean closed, active;
     private AndroidRelayPendingSocket pendingOperation; // Selected only on the UI thread.
+    private AndroidRelayPendingSocket directoryRequest;
+    private android.widget.PopupMenu deviceMenu;
     private boolean busy;
     private boolean nameDialogOpen;
     private AlertDialog nameDialog;
@@ -74,30 +77,31 @@ final class AndroidRelayPanel extends LinearLayout {
         this.connectTarget = connectTarget;
         this.useDirectAddress = useDirectAddress;
         setOrientation(VERTICAL);
-        Button expand = button("公网中继 · 在线设备", false);
-        addView(expand, layout());
         content = new LinearLayout(context);
         content.setOrientation(VERTICAL);
-        content.setVisibility(VISIBLE);
         addView(content, layout());
         serverSummary = AndroidUiTheme.createSectionSubtitle(context, "尚未登录服务器");
-        content.addView(serverSummary, layout());
         manageButton = button("服务器设置", false);
-        content.addView(manageButton, layout());
+        AndroidUiTheme.styleInlineAction(context, manageButton, true);
+        LinearLayout serverHeader = new LinearLayout(context);
+        serverHeader.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        serverHeader.addView(serverSummary, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        serverHeader.addView(manageButton);
+        content.addView(serverHeader, layout());
         configuration = new LinearLayout(context);
         configuration.setOrientation(VERTICAL);
         content.addView(configuration, layout());
-        configuration.addView(AndroidUiTheme.createSectionSubtitle(context,
-            "首次用服务器 root 密码登录，之后自动连接。连接设备时另填该设备自己的密钥。"), layout());
         manageButton.setOnClickListener(view -> {
-            configuration.setVisibility(configuration.getVisibility() == VISIBLE ? GONE : VISIBLE);
-            manageButton.setText(configuration.getVisibility() == VISIBLE ? "收起服务器设置" : "服务器设置");
+            if (configuration.getVisibility() == VISIBLE) {
+                configuration.setVisibility(GONE);
+                manageButton.setText("服务器设置");
+            } else openSettings();
         });
         server = field("服务器地址 / IP", false);
-        adminPassword = field("服务器 root / 管理员密码", true);
+        adminPassword = field("服务器管理员密码", true);
         adminPassword.setHint("服务器管理员密码");
         configuration.addView(AndroidUiTheme.createSectionSubtitle(context,
-            "管理员密码仅用于本次登录，不保存；已登录时可留空。"), layout());
+            "默认账号为 root，可在高级设置中更改。管理员密码仅用于本次登录。"), layout());
         adminPassword.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         LinearLayout advanced = new LinearLayout(context);
         advanced.setOrientation(VERTICAL);
@@ -119,18 +123,19 @@ final class AndroidRelayPanel extends LinearLayout {
         publish.setText(R.string.relay_publish_addresses);
         publish.setTextColor(AndroidUiTheme.TEXT);
         publish.setChecked(true);
-        content.addView(publish, layout());
+        configuration.addView(publish, layout());
         status = new TextView(context);
         status.setTextColor(AndroidUiTheme.MUTED);
         hostStatus = new TextView(context);
         hostStatus.setTextColor(AndroidUiTheme.MUTED);
-        content.addView(status, layout());
-        content.addView(hostStatus, layout());
+        localOptions = new LinearLayout(context);
+        localOptions.setOrientation(VERTICAL);
+        localOptions.addView(hostStatus, layout());
         CheckBox autoUpdate = new CheckBox(context);
         autoUpdate.setText("本机空闲时自动安装中继上的新版");
         autoUpdate.setChecked(AndroidFleetUpdate.enabled(context));
         autoUpdate.setOnCheckedChangeListener((box, enabled) -> AndroidFleetUpdate.setEnabled(context, enabled));
-        if (!BuildConfig.DEBUG) content.addView(autoUpdate, layout());
+        if (!BuildConfig.DEBUG) localOptions.addView(autoUpdate, layout());
         installUpdate = button("检查并更新", false);
         updateStatus = AndroidUiTheme.createSectionSubtitle(context, "");
         installUpdate.setOnClickListener(view -> {
@@ -138,8 +143,6 @@ final class AndroidRelayPanel extends LinearLayout {
             refreshUpdateUi();
             AndroidFleetUpdate.showForegroundAction(context, saved);
         });
-        content.addView(installUpdate, layout());
-        content.addView(updateStatus, layout());
         saveButton = button("登录服务器", true);
         saveButton.setOnClickListener(view -> save());
         configuration.addView(saveButton, layout());
@@ -149,7 +152,10 @@ final class AndroidRelayPanel extends LinearLayout {
         configuration.addView(cancelSetupButton, layout());
         Button refresh = button("刷新在线设备", false);
         refresh.setOnClickListener(view -> refresh());
-        content.addView(refresh, layout());
+        directoryActions = AndroidUiTheme.actionRow(context, refresh, installUpdate);
+        content.addView(directoryActions, layout());
+        content.addView(updateStatus, layout());
+        content.addView(status, layout());
         Button report = button("立即上报本机 IP", false);
         report.setOnClickListener(view -> {
             if (!RemoteDeskForegroundService.isServiceRunning()) {
@@ -160,19 +166,16 @@ final class AndroidRelayPanel extends LinearLayout {
                 .putExtra(RemoteDeskForegroundService.EXTRA_REPORT_ADDRESS, true));
             setStatus("已请求上报；稍后刷新在线设备可核对地址。");
         });
-        content.addView(report, layout());
+        localOptions.addView(report, layout());
         devices = new LinearLayout(context);
         devices.setOrientation(VERTICAL);
         content.addView(devices, layout());
+        configuration.addView(localOptions, layout());
         clearButton = button("退出服务器", false);
         clearButton.setOnClickListener(view -> new AlertDialog.Builder(context)
             .setTitle("退出服务器？").setMessage("本机将从此服务器下线，设备记录和设备密钥保留。再次接入需要服务器管理员密码。\n\n如果服务器重装或身份变化，请先核实，再退出并重新登录。")
             .setNegativeButton("取消", null).setPositiveButton("退出服务器", (dialog, which) -> clear()).show());
         configuration.addView(clearButton, layout());
-        expand.setOnClickListener(view -> {
-            content.setVisibility(content.getVisibility() == VISIBLE ? GONE : VISIBLE);
-            if (content.getVisibility() == VISIBLE) refresh();
-        });
         try {
             deviceId = AndroidRelaySettings.localDeviceId(context);
             saved = AndroidRelaySettings.load(context);
@@ -184,7 +187,7 @@ final class AndroidRelayPanel extends LinearLayout {
                 setStatus(R.string.relay_saved_private);
             } else {
                 sshPort.setText(R.string.relay_default_ssh_port); adminUser.setText(R.string.relay_default_admin);
-                setStatus("请填写服务器地址和 root 密码；无需填写中继密钥或证书。");
+                setStatus("");
             }
         } catch (Exception ex) { setStatus("中转配置无法读取，请重新登录服务器。"); }
         updateServerUi();
@@ -193,13 +196,26 @@ final class AndroidRelayPanel extends LinearLayout {
 
     private void updateServerUi() {
         boolean configured = saved != null;
-        serverSummary.setText(configured ? "服务器：" + saved.serverAddress + " · 已保存登录" : "尚未登录服务器");
+        serverSummary.setText(configured ? "服务器：" + saved.serverAddress + " · 已保存登录" : "登录你的中继服务器");
         configuration.setVisibility(configured ? GONE : VISIBLE);
         manageButton.setVisibility(configured ? VISIBLE : GONE);
         manageButton.setText("服务器设置");
-        clearButton.setEnabled(configured);
-        publish.setEnabled(configured && !setupBusy);
+        adminPassword.setHint(configured ? "沿用当前登录可留空" : "服务器管理员密码");
+        saveButton.setText(configured ? "验证并保存" : "登录服务器");
+        clearButton.setVisibility(configured ? VISIBLE : GONE);
+        directoryActions.setVisibility(configured ? VISIBLE : GONE);
+        updateStatus.setVisibility(configured ? VISIBLE : GONE);
+        localOptions.setVisibility(configured ? VISIBLE : GONE);
+        publish.setEnabled(!setupBusy);
         refreshUpdateUi();
+    }
+
+    boolean configured() { return saved != null; }
+
+    void openSettings() {
+        configuration.setVisibility(VISIBLE);
+        if (configured()) manageButton.setText("收起服务器设置");
+        server.post(() -> server.requestRectangleOnScreen(new android.graphics.Rect(0, 0, server.getWidth(), server.getHeight()), true));
     }
 
     private void refreshUpdateUi() {
@@ -243,10 +259,11 @@ final class AndroidRelayPanel extends LinearLayout {
     }
 
     private EditText field(LinearLayout parent, String label, boolean secret) {
-        TextView caption = new TextView(getContext());
-        caption.setText(label); caption.setTextColor(AndroidUiTheme.TEXT);
+        TextView caption = AndroidUiTheme.createFieldLabel(getContext(), label);
         parent.addView(caption, layout());
         EditText input = new EditText(getContext());
+        input.setId(View.generateViewId());
+        caption.setLabelFor(input.getId());
         input.setHint(label); input.setSingleLine(true); input.setSaveEnabled(false);
         input.setInputType(InputType.TYPE_CLASS_TEXT | (secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD));
         AndroidUiTheme.styleInput(getContext(), input);
@@ -272,6 +289,11 @@ final class AndroidRelayPanel extends LinearLayout {
         panelStatus.beginSetup();
         try {
             if (deviceId == null) deviceId = AndroidRelaySettings.localDeviceId(getContext());
+            if (server.getText().toString().trim().isEmpty()) {
+                server.requestFocus();
+                server.setError("请输入中继服务器地址");
+                return;
+            }
             String portText = sshPort.getText().toString().trim();
             int loginPort = portText.isEmpty() ? 22 : Integer.parseInt(portText);
             String host = AndroidRelay.checkedServer(server.getText().toString(), loginPort);
@@ -279,7 +301,8 @@ final class AndroidRelayPanel extends LinearLayout {
             boolean reuse = adminPassword.length() == 0 && saved != null &&
                 saved.serverAddress.equalsIgnoreCase(host) && saved.sshPort == loginPort && saved.adminUsername.equals(username);
             if (adminPassword.length() == 0 && !reuse) {
-                showSetupFailure("首次登录或更换服务器时，请输入服务器 root / 管理员密码；不是设备密钥。");
+                adminPassword.requestFocus();
+                adminPassword.setError("请输入服务器管理员密码");
                 return;
             }
             final int generation = ++epoch;
@@ -326,8 +349,9 @@ final class AndroidRelayPanel extends LinearLayout {
     private void setSetupBusy(boolean value) {
         setupBusy = value;
         for (EditText field : new EditText[] {server, sshPort, adminUser, adminPassword}) field.setEnabled(!value);
-        publish.setEnabled(!value && saved != null);
+        publish.setEnabled(!value);
         saveButton.setEnabled(!value);
+        manageButton.setEnabled(!value);
         cancelSetupButton.setVisibility(value ? VISIBLE : GONE);
     }
 
@@ -340,6 +364,8 @@ final class AndroidRelayPanel extends LinearLayout {
     }
 
     private void closePendingOperation() {
+        busy = false;
+        directoryRequest = null;
         if (pendingOperation != null) {
             pendingOperation.close();
             pendingOperation = null;
@@ -430,14 +456,20 @@ final class AndroidRelayPanel extends LinearLayout {
     }
 
     private void setStatus(int resourceId) { setStatus(getContext().getString(resourceId)); }
-    private void setStatus(String message) { status.setText(panelStatus.display(message)); }
+    private void setStatus(String message) {
+        String feedback = panelStatus.display(message);
+        status.setText(feedback);
+        status.setVisibility(feedback.isEmpty() ? GONE : VISIBLE);
+    }
 
     private void refresh() {
-        if (!active || closed || busy || setupBusy || nameDialogOpen || saved == null) return;
-        busy = true; lastRefresh = System.currentTimeMillis();
+        if (!active || closed || busy || setupBusy || nameDialogOpen || deviceMenu != null || saved == null) return;
+        lastRefresh = System.currentTimeMillis();
         final int generation = epoch;
         final AndroidRelay.Options options = saved;
         final AndroidRelayPendingSocket pending = beginPendingOperation();
+        directoryRequest = pending;
+        busy = true;
         // Keep the current rows while the request is in flight. Clearing them
         // here shrinks the enclosing ScrollView, clamps its offset and moves the
         // device under the user's finger every time the timer refreshes.
@@ -452,15 +484,19 @@ final class AndroidRelayPanel extends LinearLayout {
             final List<AndroidRelay.Device> online = result;
             final String safeIdentityError = identityError;
             ui.post(() -> {
+                if (pendingOperation != pending) return;
                 busy = false;
-                if (closed || !active) return;
+                directoryRequest = null;
+                if (closed || !active || nameDialogOpen || deviceMenu != null) return;
                 if (epoch != generation) { refresh(); return; }
                 if (online == null) {
                     if (safeIdentityError != null) setStatus(safeIdentityError);
-                    else setStatus(R.string.relay_directory_failed);
+                    else setStatus(devices.getChildCount() == 0 ? getContext().getString(R.string.relay_directory_failed)
+                        : "刷新失败，以下为上次读取的设备。");
                     return;
                 }
-                setStatus(getContext().getString(R.string.relay_online_count, online.size()));
+                setStatus(online.isEmpty() ? "暂无在线设备。请在另一台设备上登录同一中继并开启上线。"
+                    : getContext().getString(R.string.relay_online_count, online.size()));
                 if (displayedOptions == options && displayedEpoch == generation &&
                     devices.getChildCount() > 0 && AndroidRelayDeviceList.same(displayedDevices, online)) return;
                 // Replace a changed snapshot in one UI task; unchanged snapshots
@@ -469,53 +505,72 @@ final class AndroidRelayPanel extends LinearLayout {
                 displayedDevices = new java.util.ArrayList<>(online);
                 displayedOptions = options;
                 displayedEpoch = generation;
-                for (AndroidRelay.Device device : online) {
-                    boolean local = device.deviceId.equals(deviceId);
-                    Button item = button(device.name + " · " + device.platform + "\n" +
-                        (local ? "本机（不可自连）" : !device.desktopAvailable ? "未启用远程桌面服务" : device.busy ? "使用中（可接管）" : "在线 · 点击中转连接") +
-                        "\n" + device.addressDisplay(), false);
-                    AndroidUiTheme.styleDeviceButton(getContext(), item);
-                    item.setEnabled(!local && device.desktopAvailable);
-                    item.setOnClickListener(view -> {
-                        if (!closed && active && !setupBusy && epoch == generation && saved == options && device.desktopAvailable)
-                            connectTarget.connect(options.target(device.deviceId), device.name, false);
-                    });
-                    item.setOnLongClickListener(view -> {
-                        if (!closed && active && !setupBusy && epoch == generation && saved == options && device.desktopAvailable)
-                            connectTarget.connect(options.target(device.deviceId), device.name, true);
-                        return true;
-                    });
-                    devices.addView(item, layout());
-                    Button ssh = button(device.sshAvailable ? "SSH 终端" : "SSH 不可用", false);
-                    ssh.setEnabled(!local && device.sshAvailable);
-                    ssh.setContentDescription("SSH 终端 · " + device.name +
-                        (device.sshAvailable ? "；独立通道，不接管桌面" : "；需要主机和中继启用 SSH"));
-                    ssh.setOnClickListener(view -> {
-                        if (!closed && active && !setupBusy && epoch == generation && saved == options && device.sshAvailable)
-                            openSshSystem(options, device, generation);
-                    });
-                    devices.addView(ssh, layout());
-                    Button rename = button("共享名称", false);
-                    rename.setContentDescription("共享名称 · " + device.name);
-                    rename.setOnClickListener(view -> {
-                        if (epoch == generation) showNameDialog(options, device);
-                    });
-                    devices.addView(rename, layout());
-                    if (!local && useDirectAddress != null && !device.directAddresses.isEmpty() && device.directPort > 0) {
-                        Button address = button("查看 / 使用 IP", false);
-                        address.setOnClickListener(view -> showAddresses(options, device.deviceId));
-                        devices.addView(address, layout());
-                    }
-                }
+                for (AndroidRelay.Device device : online) addDeviceRow(options, device, generation);
             });
         });
     }
 
+    private void addDeviceRow(AndroidRelay.Options options, AndroidRelay.Device device, int generation) {
+        boolean local = device.deviceId.equals(deviceId);
+        String action = local ? "本机" : device.desktopAvailable ? (device.busy ? "桌面使用中 · 可接管" : "连接桌面")
+            : device.sshAvailable ? "打开 SSH 终端" : "远程桌面与 SSH 均未开启";
+        LinearLayout row = new LinearLayout(getContext());
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setBackground(AndroidUiTheme.shape(getContext(), AndroidUiTheme.SURFACE_MUTED, 12, AndroidUiTheme.BORDER, 1));
+        Button item = button(device.name + "\n" + device.platform + " · " + action, false);
+        AndroidUiTheme.styleInlineAction(getContext(), item, false);
+        AndroidUiTheme.styleDeviceButton(getContext(), item);
+        item.setEnabled(!local && (device.desktopAvailable || device.sshAvailable));
+        java.util.function.BooleanSupplier current = () -> active && !closed && !setupBusy && epoch == generation
+            && saved == options && row.isAttachedToWindow();
+        item.setOnClickListener(v -> {
+            if (!current.getAsBoolean()) return;
+            if (device.desktopAvailable) connectTarget.connect(options.target(device.deviceId), device.name, false);
+            else openSshSystem(options, device, generation);
+        });
+        if (!local && device.desktopAvailable) item.setOnLongClickListener(v -> {
+            if (current.getAsBoolean()) connectTarget.connect(options.target(device.deviceId), device.name, true);
+            return true;
+        });
+        row.addView(item, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        if (!local && device.sshAvailable && device.desktopAvailable) {
+            Button ssh = button("SSH", false);
+            AndroidUiTheme.styleInlineAction(getContext(), ssh, true);
+            ssh.setContentDescription("SSH 终端 · " + device.name);
+            ssh.setMinimumWidth(AndroidDisplay.dp(getContext(), 48));
+            ssh.setMinWidth(AndroidDisplay.dp(getContext(), 48));
+            ssh.setOnClickListener(v -> { if (current.getAsBoolean()) openSshSystem(options, device, generation); });
+            row.addView(ssh);
+        }
+        Button more = AndroidUiTheme.deviceMenuButton(getContext(), "更多操作 · " + device.name);
+        more.setOnClickListener(v -> {
+            android.widget.PopupMenu menu = new android.widget.PopupMenu(getContext(), more);
+            deviceMenu = menu;
+            menu.setOnDismissListener(closedMenu -> { if (deviceMenu == closedMenu) deviceMenu = null; });
+            if (!local && device.desktopAvailable) menu.getMenu().add("更换设备密钥并连接").setOnMenuItemClickListener(m -> {
+                if (current.getAsBoolean()) connectTarget.connect(options.target(device.deviceId), device.name, true);
+                return true;
+            });
+            menu.getMenu().add("共享名称").setOnMenuItemClickListener(m -> {
+                if (current.getAsBoolean()) showNameDialog(options, device);
+                return true;
+            });
+            if (!local && useDirectAddress != null && !device.directAddresses.isEmpty() && device.directPort > 0)
+                menu.getMenu().add("查看 / 使用 IP").setOnMenuItemClickListener(m -> {
+                    if (current.getAsBoolean()) showAddresses(options, device.deviceId);
+                    return true;
+                });
+            menu.show();
+        });
+        row.addView(more, new LayoutParams(AndroidDisplay.dp(getContext(), 48), LayoutParams.WRAP_CONTENT));
+        devices.addView(row, layout());
+    }
+
     private void showAddresses(AndroidRelay.Options options, String id) {
-        if (closed || !active || busy || setupBusy || saved != options) return;
-        busy = true;
+        if (closed || !active || setupBusy || saved != options || !deviceRequestAvailable()) return;
         final int generation = epoch;
         final AndroidRelayPendingSocket pending = beginPendingOperation();
+        busy = true;
         setStatus("正在核对设备最新地址……");
         worker.execute(() -> {
             AndroidRelay.Device result = null;
@@ -525,6 +580,7 @@ final class AndroidRelayPanel extends LinearLayout {
             } catch (Exception ignored) { }
             final AndroidRelay.Device target = result;
             ui.post(() -> {
+                if (pendingOperation != pending) return;
                 busy = false;
                 if (closed || !active || epoch != generation || saved != options) return;
                 if (target == null || target.directAddresses.isEmpty() || target.directPort == 0) {
@@ -559,8 +615,14 @@ final class AndroidRelayPanel extends LinearLayout {
             }).setNegativeButton("取消", null).show();
     }
 
+    private boolean deviceRequestAvailable() {
+        if (!busy || pendingOperation == directoryRequest) return true;
+        android.widget.Toast.makeText(getContext(), "正在处理上一项操作，请稍后重试。", android.widget.Toast.LENGTH_SHORT).show();
+        return false;
+    }
+
     private void showNameDialog(AndroidRelay.Options options, AndroidRelay.Device device) {
-        if (closed || !active || busy || setupBusy || nameDialogOpen || saved != options) return;
+        if (closed || !active || setupBusy || nameDialogOpen || saved != options || !deviceRequestAvailable()) return;
         if (!device.canRename) {
             new AlertDialog.Builder(getContext()).setTitle("共享名称").setMessage(device.namingUnavailableReason)
                 .setPositiveButton("知道了", null).show();
@@ -598,8 +660,8 @@ final class AndroidRelayPanel extends LinearLayout {
             try { name = AndroidRelayDeviceName.normalize(input.getText().toString()); }
             catch (IllegalArgumentException error) { input.setError(error.getMessage()); return; }
             dialog.dismiss();
-            busy = true;
             final AndroidRelayPendingSocket pending = beginPendingOperation();
+            busy = true;
             setStatus("正在保存共享名称……");
             worker.execute(() -> {
                 String error = null;
@@ -612,6 +674,7 @@ final class AndroidRelayPanel extends LinearLayout {
                 }
                 final String failure = error;
                 ui.post(() -> {
+                    if (pendingOperation != pending) return;
                     busy = false;
                     if (closed || !active || epoch != generation || saved != options) return;
                     if (failure != null) {
@@ -634,6 +697,7 @@ final class AndroidRelayPanel extends LinearLayout {
             lastRefresh = 0; ui.post(ticker);
         }
         else {
+            if (deviceMenu != null) deviceMenu.dismiss();
             if (nameDialog != null) nameDialog.dismiss();
             closePendingOperation();
             if (setupBusy) { setSetupBusy(false); setStatus("配置已暂停，原配置未更改；可重新保存连接。"); }

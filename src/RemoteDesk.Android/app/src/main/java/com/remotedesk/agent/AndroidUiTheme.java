@@ -64,6 +64,7 @@ final class AndroidUiTheme {
         view.setTextColor(TEXT);
         view.setTextSize(19.0f);
         view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        if (android.os.Build.VERSION.SDK_INT >= 28) view.setAccessibilityHeading(true);
         return view;
     }
 
@@ -165,6 +166,29 @@ final class AndroidUiTheme {
         button.setEllipsize(null);
         button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         button.setPadding(dp(context, 16), dp(context, 12), dp(context, 16), dp(context, 12));
+        CharSequence label = button.getText();
+        int detail = android.text.TextUtils.indexOf(label, '\n') + 1;
+        if (detail > 0 && detail < label.length()) {
+            android.text.SpannableString copy = new android.text.SpannableString(label);
+            copy.setSpan(new android.text.style.ForegroundColorSpan(MUTED), detail, copy.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            copy.setSpan(new android.text.style.RelativeSizeSpan(0.9f), detail, copy.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            button.setText(copy);
+        }
+    }
+
+    static void styleInlineAction(Context context, Button button, boolean accent) {
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[] {android.R.attr.state_pressed}, shape(context, PRIMARY_SOFT_PRESSED, 10, BORDER, 0));
+        bg.addState(new int[] {android.R.attr.state_focused}, shape(context, PRIMARY_SOFT, 10, PRIMARY, 1));
+        bg.addState(new int[0], shape(context, Color.TRANSPARENT, 10, BORDER, 0));
+        button.setBackgroundTintList(null);
+        button.setStateListAnimator(null);
+        button.setBackground(bg);
+        button.setTextColor(new ColorStateList(new int[][] { {-android.R.attr.state_enabled}, {} },
+            new int[] { MUTED, accent ? PRIMARY_PRESSED : TEXT }));
+        button.setElevation(0);
     }
 
     static void styleNavigationTab(Context context, Button tab) {
@@ -185,9 +209,42 @@ final class AndroidUiTheme {
         tab.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         tab.setMinHeight(dp(context, 48));
         tab.setMinimumHeight(dp(context, 48));
+        tab.setMinWidth(0);
+        tab.setMinimumWidth(0);
         tab.setPadding(dp(context, 4), dp(context, 4), dp(context, 4), dp(context, 4));
         tab.setTextColor(new ColorStateList(new int[][] { selected, new int[0] },
             new int[] { PRIMARY_PRESSED, MUTED }));
+    }
+
+    static LinearLayout actionRow(Context context, Button first, Button second) {
+        LinearLayout row = new LinearLayout(context);
+        for (Button action : new Button[] { first, second }) {
+            action.setMinWidth(0);
+            action.setMinimumWidth(0);
+            row.addView(action, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        }
+        row.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int widthDp = Math.round((right - left) / context.getResources().getDisplayMetrics().density);
+            boolean stack = AndroidAdaptiveLayout.stackDiscoveryActions(widthDp, context.getResources().getConfiguration().fontScale);
+            int orientation = stack ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL;
+            if (row.getOrientation() == orientation) return;
+            row.setOrientation(orientation);
+            for (int i = 0; i < row.getChildCount(); i++) row.getChildAt(i).setLayoutParams(new LinearLayout.LayoutParams(
+                stack ? LinearLayout.LayoutParams.MATCH_PARENT : 0, LinearLayout.LayoutParams.WRAP_CONTENT, stack ? 0 : 1));
+        });
+        return row;
+    }
+
+    static Button deviceMenuButton(Context context, String description) {
+        Button more = new Button(context);
+        styleButton(context, more, ButtonRole.SECONDARY);
+        styleInlineAction(context, more, false);
+        more.setText("⋮");
+        more.setContentDescription(description);
+        more.setPadding(0, 0, 0, 0);
+        more.setMinWidth(dp(context, 48));
+        more.setMinimumWidth(dp(context, 48));
+        return more;
     }
 
     static void styleViewerDisconnectButton(Context context, Button button) {

@@ -57,6 +57,9 @@ import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_MEDIA_PROJECTION = 1001;
+    private static final int REQUEST_HOST_NOTIFICATIONS = 1002;
+    private static final int REQUEST_DISCOVERY_NOTIFICATIONS = 1003;
+    private static final String PREF_RELAY_PAGE = "devices.show_relay";
     private static final Object DISCOVERY_PREVIEW_LOCK = new Object();
     private static final String STATE_VIEWER_ADDRESS = "main.viewer_address";
     private static final String STATE_SCROLL_X = "main.scroll_x";
@@ -96,6 +99,10 @@ public final class MainActivity extends Activity {
     private AndroidRelayPanel relayPanel;
     private AndroidConnectionHistoryPanel historyPanel;
     private AndroidLanDiscoveryPanel lanPanel;
+    private LinearLayout deviceColumns, routeColumn, directForm, recentColumn;
+    private Button directTab, relayTab;
+    private boolean relaySelected;
+    private AndroidConnectionHistory.Node filledDirectNode;
     private int viewerLaunchEpoch;
     private boolean historyRestored;
     private LinearLayout statusColumn;
@@ -146,6 +153,22 @@ public final class MainActivity extends Activity {
         // Restoring a device history entry fills both address and its own key.
         viewerPasswordEdit.setText("");
         AndroidUiTheme.styleInput(this, viewerPasswordEdit);
+        viewerAddressEdit.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            public void afterTextChanged(android.text.Editable s) { }
+            public void onTextChanged(CharSequence address, int start, int before, int count) {
+                if (filledDirectNode != null && !filledDirectNode.address().contentEquals(address)) {
+                    if (filledDirectNode.password.contentEquals(viewerPasswordEdit.getText())) viewerPasswordEdit.setText("");
+                    filledDirectNode = null;
+                }
+            }
+        });
+        viewerAddressEdit.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
+        viewerPasswordEdit.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        viewerPasswordEdit.setOnEditorActionListener((field, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_GO) return false;
+            openViewer(); return true;
+        });
 
         Button viewerButton = new Button(this);
         viewerButton.setText("控制远端");
@@ -249,12 +272,35 @@ public final class MainActivity extends Activity {
             AndroidUiTheme.ButtonRole.SECONDARY);
 
         connectionColumn = createVerticalColumn();
-        addColumnView(
-            connectionColumn,
-            AndroidUiTheme.createSectionTitle(this, "连接另一台设备"));
-        addLabeledField(connectionColumn, "远端地址", viewerAddressEdit);
-        addLabeledField(connectionColumn, "设备密钥", viewerPasswordEdit);
-        addColumnView(connectionColumn, viewerButton);
+        directTab = new Button(this);
+        directTab.setText("IP 直连");
+        relayTab = new Button(this);
+        relayTab.setText("公网中继");
+        AndroidUiTheme.styleNavigationTab(this, directTab);
+        AndroidUiTheme.styleNavigationTab(this, relayTab);
+        directTab.setOnClickListener(v -> selectRoute(false, true));
+        relayTab.setOnClickListener(v -> selectRoute(true, true));
+        LinearLayout routes = new LinearLayout(this);
+        routes.setBackground(AndroidUiTheme.shape(this, AndroidUiTheme.SURFACE_MUTED, 12, AndroidUiTheme.BORDER, 1));
+        routes.setPadding(dp(3), dp(3), dp(3), dp(3));
+        routes.addView(directTab, new LinearLayout.LayoutParams(0, -2, 1));
+        routes.addView(relayTab, new LinearLayout.LayoutParams(0, -2, 1));
+        addColumnView(connectionColumn, routes);
+        deviceColumns = new LinearLayout(this);
+        deviceColumns.setOrientation(LinearLayout.VERTICAL);
+        addColumnView(connectionColumn, deviceColumns);
+        routeColumn = new LinearLayout(this);
+        routeColumn.setOrientation(LinearLayout.VERTICAL);
+        recentColumn = new LinearLayout(this);
+        recentColumn.setOrientation(LinearLayout.VERTICAL);
+        deviceColumns.addView(routeColumn, new LinearLayout.LayoutParams(-1, -2));
+        deviceColumns.addView(recentColumn, new LinearLayout.LayoutParams(-1, -2));
+        deviceColumns.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateDeviceColumns(r - l));
+        directForm = new LinearLayout(this);
+        directForm.setOrientation(LinearLayout.VERTICAL);
+        routeColumn.addView(directForm);
+        addLabeledField(directForm, "远端地址", viewerAddressEdit);
+        addLabeledField(directForm, "设备密钥", viewerPasswordEdit);
         Button directSsh = new Button(this);
         directSsh.setText(R.string.direct_ssh_action);
         AndroidUiTheme.styleButton(this, directSsh, AndroidUiTheme.ButtonRole.SECONDARY);
@@ -262,19 +308,14 @@ public final class MainActivity extends Activity {
             RemoteEndpoint device = parseRemoteEndpoint(viewerAddressEdit.getText().toString(), 56565);
             AndroidDirectSshDialog.show(this, device == null ? "" : device.host);
         });
-        addColumnView(connectionColumn, directSsh);
-        addColumnDivider(connectionColumn);
+        addColumnView(directForm, AndroidUiTheme.actionRow(this, viewerButton, directSsh));
         historyPanel = new AndroidConnectionHistoryPanel(this, this::openHistoryViewer,
             this::fillHistoryNode, this::updateStatusPanel);
-        Button addDevice = new Button(this);
-        addDevice.setText(R.string.add_device_action);
-        AndroidUiTheme.styleButton(this, addDevice, AndroidUiTheme.ButtonRole.SECONDARY);
-        addDevice.setOnClickListener(view -> historyPanel.add());
-        addColumnView(connectionColumn, addDevice);
-        addColumnView(connectionColumn, historyPanel);
+        addColumnView(recentColumn, historyPanel);
         lanPanel = new AndroidLanDiscoveryPanel(this, () -> viewerAddressEdit.getText().toString(), this::openDiscoveredViewer);
-        addColumnView(connectionColumn, lanPanel);
+        addColumnView(recentColumn, lanPanel);
         relayPanel = new AndroidRelayPanel(this, this::openRelayViewer, address -> {
+            selectRoute(false, true);
             viewerAddressEdit.setText(address);
             viewerPasswordEdit.setText(""); // A new address must not inherit the previous direct target's key.
             viewerAddressEdit.requestFocus();
@@ -282,7 +323,8 @@ public final class MainActivity extends Activity {
                 new android.graphics.Rect(0, 0, viewerAddressEdit.getWidth(), viewerAddressEdit.getHeight()), true));
             Toast.makeText(this, "已填入最新地址和端口，确认设备密钥后点击连接；跨网可使用中转。", Toast.LENGTH_LONG).show();
         });
-        addColumnView(connectionColumn, relayPanel);
+        routeColumn.addView(relayPanel);
+        selectRoute(getPreferences(MODE_PRIVATE).getBoolean(PREF_RELAY_PAGE, relayPanel.configured()), false);
 
         hostColumn = createVerticalColumn();
         addColumnView(
@@ -364,23 +406,20 @@ public final class MainActivity extends Activity {
         accountPackage.setOnClickListener(view -> new AlertDialog.Builder(this)
             .setTitle(R.string.account_package_title).setMessage(R.string.account_package_guide)
             .setPositiveButton("知道了", null).show());
-        addColumnView(statusColumn, accountPackage);
-        addColumnView(
-            statusColumn,
-            AndroidUiTheme.createSectionTitle(this, "就绪检查"));
-        addColumnView(statusColumn, readinessView);
-        addColumnDivider(statusColumn);
-        addColumnView(
-            statusColumn,
-            AndroidUiTheme.createSectionTitle(this, "工具与权限"));
+        addColumnView(statusColumn, AndroidUiTheme.createSectionTitle(this, "文件与连接"));
         addColumnView(statusColumn, receivedFilesButton);
+        addColumnView(statusColumn, copyConnectionInfoButton);
+        addColumnView(statusColumn, accountPackage);
+        addColumnDivider(statusColumn);
+        addColumnView(statusColumn, AndroidUiTheme.createSectionTitle(this, "系统权限"));
         addColumnView(statusColumn, accessibilityButton);
         addColumnView(statusColumn, notificationButton);
         addColumnView(statusColumn, batteryOptimizationButton);
-        addColumnView(statusColumn, diagnosticLogButton);
-        addColumnView(statusColumn, clearDiagnosticLogButton);
-        addColumnView(statusColumn, copyConnectionInfoButton);
+        addColumnDivider(statusColumn);
+        addColumnView(statusColumn, AndroidUiTheme.createSectionTitle(this, "本机状态与诊断"));
+        addColumnView(statusColumn, readinessView);
         addColumnView(statusColumn, refreshButton);
+        addColumnView(statusColumn, AndroidUiTheme.actionRow(this, diagnosticLogButton, clearDiagnosticLogButton));
 
         columnsLayout = new LinearLayout(this);
         columnsLayout.setOrientation(LinearLayout.VERTICAL);
@@ -455,15 +494,6 @@ public final class MainActivity extends Activity {
         selectPage(savedInstanceState == null ? 0 : savedInstanceState.getInt(STATE_PAGE, 0), false);
 
         restoreMainUiState(savedInstanceState);
-
-        if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-                !getSharedPreferences(RemoteDeskForegroundService.PREFS_NAME, MODE_PRIVATE)
-                    .getBoolean("notification.requested", false)) {
-            getSharedPreferences(RemoteDeskForegroundService.PREFS_NAME, MODE_PRIVATE)
-                .edit().putBoolean("notification.requested", true).apply();
-            requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, 1002);
-        }
 
         startDiscoveryPreview();
         updateStatusPanel(currentHeadline());
@@ -591,9 +621,49 @@ public final class MainActivity extends Activity {
             navigationButtons[i].setSelected(i == selectedPage);
         }
         if (resetScroll) scrollView.post(() -> scrollView.scrollTo(0, 0));
-        if (lanPanel != null) lanPanel.active(activityResumed && selectedPage == 0);
-        if (relayPanel != null) relayPanel.active(activityResumed && selectedPage == 0);
+        updateRouteActivity();
         if (resetScroll) updateStatusPanel(currentHeadline());
+    }
+
+    private void selectRoute(boolean relay, boolean remember) {
+        if (remember && relaySelected == relay) return;
+        if (remember) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_RELAY_PAGE, relay).apply();
+            viewerLaunchEpoch++;
+            View focus = getCurrentFocus();
+            if (focus instanceof EditText) {
+                getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(focus.getWindowToken(), 0);
+                focus.clearFocus();
+            }
+        }
+        relaySelected = relay;
+        directTab.setSelected(!relay);
+        relayTab.setSelected(relay);
+        directForm.setVisibility(relay ? View.GONE : View.VISIBLE);
+        lanPanel.setVisibility(relay ? View.GONE : View.VISIBLE);
+        relayPanel.setVisibility(relay ? View.VISIBLE : View.GONE);
+        historyPanel.setRoute(relay);
+        updateDeviceColumns(deviceColumns.getWidth());
+        updateRouteActivity();
+        if (remember) updateStatusPanel(currentHeadline());
+    }
+
+    private void updateRouteActivity() {
+        boolean devicesVisible = activityResumed && selectedPage == 0;
+        lanPanel.active(devicesVisible && !relaySelected);
+        relayPanel.active(devicesVisible && relaySelected);
+    }
+
+    private void updateDeviceColumns(int widthPx) {
+        int widthDp = (int)(widthPx / getResources().getDisplayMetrics().density);
+        boolean wide = !relaySelected && AndroidAdaptiveLayout.useMainTwoColumns(widthDp, getResources().getConfiguration().fontScale);
+        int orientation = wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL;
+        if (deviceColumns.getOrientation() == orientation) return;
+        deviceColumns.setOrientation(orientation);
+        routeColumn.setLayoutParams(new LinearLayout.LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0));
+        LinearLayout.LayoutParams recent = new LinearLayout.LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0);
+        if (wide) recent.setMarginStart(dp(24));
+        recentColumn.setLayoutParams(recent);
     }
 
     private void updateMainAdaptiveLayout() {
@@ -666,14 +736,14 @@ public final class MainActivity extends Activity {
         if (historyPanel != null) historyPanel.refresh(nodes -> {
             if (historyRestored) return;
             historyRestored = true;
-            if (viewerAddressEdit.getText().length() != 0) return;
+            String address = viewerAddressEdit.getText().toString();
+            if (viewerPasswordEdit.length() != 0) return;
             for (AndroidConnectionHistory.Node node : nodes) {
-                if (!node.relay()) { fillHistoryNode(node); break; }
+                if (!node.relay() && (address.isEmpty() || address.equals(node.address()))) { fillHistoryNode(node); break; }
             }
         });
-        if (lanPanel != null) lanPanel.active(selectedPage == 0);
+        updateRouteActivity();
         AndroidHostResume.tryResume(this);
-        if (relayPanel != null) relayPanel.active(selectedPage == 0);
         if (RemoteDeskForegroundService.isServiceRunning()) {
             stopDiscoveryPreviewAndWait();
             updateStatusPanel(currentHeadline());
@@ -743,11 +813,11 @@ public final class MainActivity extends Activity {
         key.setSingleLine(true); key.setSaveEnabled(false);
         key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        key.setHint("这台设备的密钥，不是服务器密码"); key.setText(remembered);
+        key.setHint("远端设备密钥"); key.setText(remembered);
         AndroidUiTheme.styleInput(this, key);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL); content.setPadding(dp(20), dp(8), dp(20), dp(8));
-        content.addView(AndroidUiTheme.createSectionSubtitle(this, name + "\n连接成功后自动记住。在线列表长按此设备可更改密钥。"));
+        content.addView(AndroidUiTheme.createSectionSubtitle(this, name + " · 连接成功后记住设备密钥。"));
         content.addView(key);
         // Let large text and landscape windows scroll the form instead of shrinking the key to zero height.
         ScrollView form = new ScrollView(this);
@@ -776,6 +846,7 @@ public final class MainActivity extends Activity {
     private void fillHistoryNode(AndroidConnectionHistory.Node node) {
         viewerAddressEdit.setText(node.address());
         viewerPasswordEdit.setText(node.password);
+        filledDirectNode = node;
     }
 
     private void openHistoryViewer(AndroidConnectionHistory.Node node) {
@@ -783,9 +854,12 @@ public final class MainActivity extends Activity {
         if (node.relay()) {
             try { AndroidRelayUiPolicy.historyTarget(node, AndroidRelaySettings.load(this)); }
             catch (Exception unavailable) {
-                new AlertDialog.Builder(this).setTitle("请先登录服务器")
-                    .setMessage("此记录的服务器：" + node.host + "\n请在设备页的公网中继中登录此服务器；更换服务器后请从在线列表重新连接。")
-                    .setPositiveButton("知道了", null).show();
+                new AlertDialog.Builder(this).setTitle("请先登录这条记录的中继")
+                    .setMessage(node.host)
+                    .setPositiveButton("服务器设置", (dialog, which) -> {
+                        selectRoute(true, true);
+                        relayPanel.openSettings();
+                    }).setNegativeButton("取消", null).show();
                 return;
             }
         }
@@ -887,6 +961,7 @@ public final class MainActivity extends Activity {
             return;
         }
 
+        if (requestStatusNotifications(REQUEST_HOST_NOTIFICATIONS)) return;
         if (AndroidHostResume.compatibleSelected(this)) {
             if (!RemoteDeskAccessibilityService.canCaptureScreen()) {
                 updateStatusPanel("请启用 RemoteDesk 无障碍权限；更新后如仍不可用，请在系统设置中关闭再开启一次。");
@@ -976,9 +1051,20 @@ public final class MainActivity extends Activity {
     }
 
     private void startPresenceService() {
+        if (requestStatusNotifications(REQUEST_DISCOVERY_NOTIFICATIONS)) return;
         Intent serviceIntent = new Intent(this, RemoteDeskForegroundService.class);
         serviceIntent.putExtra(RemoteDeskForegroundService.EXTRA_PRESENCE_ONLY, true);
         startRemoteDeskService(serviceIntent, "发现常驻已启动，可被局域网扫描");
+    }
+
+    private boolean requestStatusNotifications(int requestCode) {
+        if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+            return false;
+        android.content.SharedPreferences prefs = getSharedPreferences(RemoteDeskForegroundService.PREFS_NAME, MODE_PRIVATE);
+        if (prefs.getBoolean("notification.requested", false)) return false;
+        prefs.edit().putBoolean("notification.requested", true).apply();
+        requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, requestCode);
+        return true;
     }
 
     private void openViewer() {
@@ -1146,9 +1232,9 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == 1002) {
-            updateStatusPanel(currentHeadline());
-        }
+        if (selectedPage != 1 || isFinishing() || grantResults.length == 0) return;
+        if (requestCode == REQUEST_HOST_NOTIFICATIONS) requestProjection();
+        else if (requestCode == REQUEST_DISCOVERY_NOTIFICATIONS) startPresenceService();
     }
 
     private synchronized void startDiscoveryPreview() {
@@ -1554,7 +1640,9 @@ public final class MainActivity extends Activity {
     private void updateStatusPanel(String headline) {
         AndroidSessionLog.info("UI: " + headline);
         AndroidUiTheme.applyStatusBanner(this, statusView, headline);
-        readinessView.setText(localStatusText());
+        statusView.setVisibility(TextUtils.isEmpty(headline) || selectedPage == 0 && getString(R.string.controller_ready).equals(headline)
+            ? View.GONE : View.VISIBLE);
+        if (selectedPage == 2) readinessView.setText(localStatusText());
         boolean hostRunning = RemoteDeskForegroundService.isHostRunning();
         if (startHostButton != null) {
             startHostButton.setVisibility(hostRunning ? View.GONE : View.VISIBLE);
@@ -1579,6 +1667,11 @@ public final class MainActivity extends Activity {
         // This page controls another device. A missing local capture service
         // must not imply that connecting out requires screen-sharing permission.
         if (selectedPage == 0) return getString(R.string.controller_ready);
+        if (selectedPage == 2) return "";
+        return hostHeadline();
+    }
+
+    private String hostHeadline() {
         if (RemoteDeskForegroundService.isHostRunning()) {
             if (AndroidScreenCaptureSession.getInstance().isAccessibilityCapture()) {
                 return "免重复授权被控正在运行\n" + AndroidScreenCaptureSession.getInstance().captureStatus();
@@ -1644,7 +1737,7 @@ public final class MainActivity extends Activity {
             AndroidVideoCodecDiagnostics.cachedH264Report());
         String text = AndroidConnectionInfoFormatter.format(
             localIpAddresses(),
-            currentHeadline(),
+            hostHeadline(),
             hasPassword,
             inputEnabled,
             projectionStatus,

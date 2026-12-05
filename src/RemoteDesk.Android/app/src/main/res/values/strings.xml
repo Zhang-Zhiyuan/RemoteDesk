@@ -16,7 +16,7 @@
     <string name="relay_default_admin" translatable="false">root</string>
     <string name="relay_directory_failed">读取失败：请检查网络和服务器；配置有变化时重新用 root 密码登录。</string>
     <string name="relay_invalid_port">端口应为 1 至 65535 的数字；留空使用默认端口。</string>
-    <string name="relay_online_count">在线设备 %1$d 台；点击连接，长按更改该设备密钥。</string>
+    <string name="relay_online_count">在线设备 · %1$d 台</string>
     <string name="controller_ready">连接远端无需本机录屏授权</string>
     <string name="direct_ssh_action">SSH 直连…</string>
     <string name="add_device_action">新增设备</string>

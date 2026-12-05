@@ -21,7 +21,7 @@ final class AndroidConnectionHistoryPanel extends LinearLayout implements AutoCl
     private final Consumer<AndroidConnectionHistory.Node> connect, fill;
     private final Consumer<String> status;
     private final ExecutorService storage = Executors.newSingleThreadExecutor();
-    private boolean closed, expanded;
+    private boolean closed, expanded, relayOnly, readFailed;
     private List<AndroidConnectionHistory.Node> currentNodes = java.util.Collections.emptyList();
     private String localDeviceId = "";
 
@@ -41,29 +41,48 @@ final class AndroidConnectionHistoryPanel extends LinearLayout implements AutoCl
                 activity.runOnUiThread(() -> {
                     if (closed || activity.isFinishing()) return;
                     localDeviceId = identity;
-                    render(nodes);
+                    currentNodes = nodes;
+                    readFailed = false;
+                    render();
                     if (loaded != null) loaded.accept(nodes);
                 });
             } catch (Exception ex) {
                 activity.runOnUiThread(() -> {
                     if (closed) return;
                     currentNodes = java.util.Collections.emptyList();
-                    removeAllViews();
-                    addView(AndroidUiTheme.createSectionSubtitle(activity, "历史连接暂时无法读取；不影响手动连接。"));
+                    readFailed = true;
+                    render();
                 });
             }
         });
     }
 
-    private void render(List<AndroidConnectionHistory.Node> nodes) {
-        currentNodes = nodes;
+    void setRoute(boolean relay) {
+        if (relayOnly == relay) return;
+        relayOnly = relay;
+        expanded = false;
+        render();
+    }
+
+    private void render() {
+        List<AndroidConnectionHistory.Node> nodes = new java.util.ArrayList<>();
+        for (AndroidConnectionHistory.Node node : currentNodes) if (node.relay() == relayOnly) nodes.add(node);
         removeAllViews();
-        TextView heading = AndroidUiTheme.createFieldLabel(activity,
+        setVisibility(relayOnly && nodes.isEmpty() && !readFailed ? GONE : VISIBLE);
+        LinearLayout header = new LinearLayout(activity);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView heading = AndroidUiTheme.createSectionTitle(activity,
             nodes.isEmpty() ? "最近连接" : "最近连接 · " + nodes.size());
-        heading.setPadding(0, dp(8), 0, dp(6));
-        addView(heading);
+        header.addView(heading, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        if (!relayOnly) {
+            Button add = button(activity.getString(R.string.add_device_action));
+            AndroidUiTheme.styleInlineAction(activity, add, true);
+            add.setOnClickListener(view -> add());
+            header.addView(add);
+        }
+        addView(header);
         if (nodes.isEmpty()) {
-            addView(AndroidUiTheme.createSectionSubtitle(activity, "连接成功后自动保存，下次点一下即可连接。"));
+            addView(AndroidUiTheme.createSectionSubtitle(activity, readFailed ? "暂时无法读取已保存的设备。" : "连接成功的设备会保存在这里。"));
             return;
         }
         for (int i = 0; i < (expanded ? nodes.size() : Math.min(3, nodes.size())); i++) {
@@ -71,16 +90,17 @@ final class AndroidConnectionHistoryPanel extends LinearLayout implements AutoCl
             boolean self = AndroidSelfConnectionGuard.knownSelf(node, false, localDeviceId);
             LinearLayout row = new LinearLayout(activity);
             row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(AndroidUiTheme.shape(activity, AndroidUiTheme.SURFACE_MUTED, 12, AndroidUiTheme.BORDER, 1));
             Button entry = button(node.title() + "\n" +
                 (self ? "本机（不可自连） · " + node.address() :
                 node.relay() ? "中转 · " + node.address() + " · " + node.relayDeviceId.substring(0, 8) : "直连 · " + node.address()));
             entry.setEnabled(!self);
+            AndroidUiTheme.styleInlineAction(activity, entry, false);
             AndroidUiTheme.styleDeviceButton(activity, entry);
             entry.setContentDescription("连接 " + node.title() + "，" + (node.relay() ? "中转 " : "直连 ") + node.address());
             entry.setOnClickListener(view -> connect.accept(node));
             row.addView(entry, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
-            Button more = button("⋮");
-            more.setContentDescription("管理连接 " + node.title());
+            Button more = AndroidUiTheme.deviceMenuButton(activity, "管理连接 " + node.title());
             more.setOnClickListener(view -> {
                 PopupMenu menu = new PopupMenu(activity, more);
                 menu.getMenu().add("连接").setEnabled(!self).setOnMenuItemClickListener(item -> { connect.accept(node); return true; });
@@ -96,7 +116,7 @@ final class AndroidConnectionHistoryPanel extends LinearLayout implements AutoCl
         }
         if (nodes.size() > 3) {
             Button toggle = button(expanded ? "收起" : "查看全部 " + nodes.size() + " 台");
-            toggle.setOnClickListener(view -> { expanded = !expanded; render(nodes); });
+            toggle.setOnClickListener(view -> { expanded = !expanded; render(); });
             addView(toggle);
         }
     }
