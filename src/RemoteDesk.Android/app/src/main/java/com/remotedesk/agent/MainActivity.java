@@ -436,12 +436,13 @@ public final class MainActivity extends Activity {
         mainContentLayout = new LinearLayout(this);
         mainContentLayout.setOrientation(LinearLayout.VERTICAL);
         mainContentLayout.setGravity(Gravity.CENTER_HORIZONTAL);
-        View appHeader = createAppHeader();
-        LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT);
-        headerParams.bottomMargin = dp(12);
-        mainContentLayout.addView(appHeader, headerParams);
+        int windowHeightDp = getResources().getConfiguration().screenHeightDp;
+        if (windowHeightDp == 0 || windowHeightDp >= 420) {
+            LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            headerParams.bottomMargin = dp(12);
+            mainContentLayout.addView(createAppHeader(), headerParams);
+        }
         LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT);
