@@ -889,16 +889,17 @@ async def _list_devices_pages(options):
             seen.add(device_id)
             targets = ssh_destinations(item, device_id)
             limit = item.get("sshSessionLimit")
+            offered = item.get("services", ["desktop"])
+            services = [name for name in ("desktop", "ssh") if isinstance(offered, list) and name in offered]
             result.append(dict(deviceId=device_id, machineName=str(item.get("machineName", "未命名设备"))[:120],
                                platform=str(item.get("platform", "未知"))[:40], busy=item.get("busy") is True,
                                sharedName=str(item.get("sharedName", ""))[:80],
                                originalMachineName=str(item.get("originalMachineName", item.get("machineName", "")))[:120],
                                canRename=response.get("deviceNaming") is True,
                                sshTunneling=response.get("sshTunneling") is True,
-                               sshSessionLimit=limit if type(limit) is int and 1 <= limit <= SSH_SESSION_LIMIT else 4,
-                               services=[name for name in ("desktop", "ssh") if name in
-                                         (item.get("services") if isinstance(item.get("services"), list)
-                                          else ([] if "services" in item else ["desktop"]))],
+                               services=services,
+                               **({"sshSessionLimit": limit if type(limit) is int and 1 <= limit <= SSH_SESSION_LIMIT else 4}
+                                  if "ssh" in services else {}),
                                namingUnavailableReason=(naming_error_message(response['deviceNamingError'])
                                                         if response.get('deviceNamingError') else NAMING_UNAVAILABLE),
                                **({"sshTargets": targets} if targets else {}), **normalize_address_report(item)))
