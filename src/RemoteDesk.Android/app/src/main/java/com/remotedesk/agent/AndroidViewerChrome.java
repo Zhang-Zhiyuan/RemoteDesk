@@ -47,7 +47,7 @@ final class AndroidViewerChrome {
     private final LinearLayout entryRow;
     private final Button compactSwitch, compactClose;
     private boolean modeInitialized, previousTrackpad, previousLocked;
-    private boolean inputPaused;
+    private boolean inputPaused, remoteReadOnly, inputModeInitialized;
     private final Activity activity;
     private final Actions actions;
 
@@ -204,14 +204,20 @@ final class AndroidViewerChrome {
         composer.setEnabled(enabled);
         updateSendState();
         keyboardPanel.setAlpha(enabled ? 1 : 0.45f);
-        if (!enabled) { actions.keyboard(false); setMouseOpen(false); }
+        if (!enabled && keyboardOpen) actions.keyboard(false);
+        if (!enabled && mouseOpen) setMouseOpen(false);
     }
 
-    void inputPaused(boolean paused) {
+    void inputMode(boolean paused, boolean readOnly) {
+        if (inputModeInitialized && inputPaused == paused && remoteReadOnly == readOnly) return;
+        inputModeInitialized = true;
         inputPaused = paused;
-        watchOnly.setText(paused ? "仅观看：开" : "仅观看：关");
-        watchOnly.setContentDescription(paused ? "已暂停本地远端输入，点击恢复控制" : "点击仅观看并暂停本地远端输入");
-        mark(watchOnly, paused);
+        remoteReadOnly = readOnly;
+        watchOnly.setEnabled(!readOnly);
+        watchOnly.setText(readOnly ? "远端仅观看" : paused ? "仅观看：开" : "仅观看：关");
+        watchOnly.setContentDescription(readOnly ? "远端未开放输入，可以缩放浏览" :
+            paused ? "已暂停输入，点击恢复控制" : "点击暂停对远端的输入");
+        mark(watchOnly, paused || readOnly);
         modeInitialized = false;
         mode(previousTrackpad, previousLocked);
     }
@@ -264,7 +270,8 @@ final class AndroidViewerChrome {
         mode.setText(trackpad ? "触控板" : "直接触摸");
         mode.setContentDescription(trackpad ? "当前触控板模式，点击切换直接触摸" : "当前直接触摸模式，点击切换触控板");
         drag.setText(locked ? "结束拖动" : "拖动锁定"); mark(drag, locked);
-        hint.setText(inputPaused ? "仅观看 · 输入已暂停 · 可缩放浏览，已确认文件继续发送" : locked ? "拖动已锁定 · 移动手指定位 · 点结束拖动释放" :
+        hint.setText(remoteReadOnly ? (androidRemote ? "仅可观看 · 如需控制，请检查被控手机的无障碍权限" : "远端未开放输入 · 可双指缩放浏览") :
+            inputPaused ? "已暂停输入 · 可缩放浏览，已确认文件继续发送" : locked ? "拖动已锁定 · 移动手指定位 · 点结束拖动释放" :
             trackpad ? "滑动移鼠标 · 轻触点击 · 双指滑动滚动" : "点哪里点哪里 · 单指拖动 · 双指滑动滚动");
     }
 

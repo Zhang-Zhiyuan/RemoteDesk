@@ -61,7 +61,7 @@ public final class LayoutProbeActivity extends Activity {
             dp(getIntent().getIntExtra("width", 320)), dp(getIntent().getIntExtra("height", 640))));
         chrome.composer.setShowSoftInputOnFocus(false);
         chrome.status.setText("已连接 · 合成测试电脑");
-        chrome.watchOnly.setOnClickListener(v -> chrome.inputPaused(!chrome.watchOnly.isSelected()));
+        chrome.watchOnly.setOnClickListener(v -> chrome.inputMode(!chrome.watchOnly.isSelected(), false));
         chrome.mode(false, false); chrome.adapt(compact);
         chrome.screenSelection(true);
         chrome.phoneNavigation(getIntent().getStringExtra("platform"));
@@ -112,6 +112,11 @@ public final class LayoutProbeActivity extends Activity {
                     "Only-watch toggle clipped or coordinate tap missed");
                 require(actions == 5,
                     "Coordinate taps missed callbacks (including display settings): " + actions);
+                chrome.inputMode(false, true);
+                require(!chrome.watchOnly.isEnabled() && "远端仅观看".contentEquals(chrome.watchOnly.getText()),
+                    "A host without input permission looked controllable");
+                chrome.inputMode(true, false);
+                require(chrome.watchOnly.isEnabled() && chrome.watchOnly.isSelected(), "Local pause lost on permission change");
                 chrome.keyboard(true); chrome.adapt(compact);
             } else if (stage == 2) {
                 Rect editor = new Rect();

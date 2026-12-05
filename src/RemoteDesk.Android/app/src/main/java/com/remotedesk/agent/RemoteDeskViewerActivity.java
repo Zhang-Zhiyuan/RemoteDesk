@@ -286,7 +286,6 @@ public final class RemoteDeskViewerActivity extends Activity {
         statusView = chrome.status; healthView = chrome.health;
         chrome.watchOnly.setOnClickListener(v -> setLocalInputPaused(!localInputPaused));
         chrome.privacy.setOnLongClickListener(v -> { showPrivacyOptions(); return true; });
-        chrome.inputPaused(localInputPaused);
         connectionIndicator = chrome.indicator; toolbar = chrome.header;
         statusView.setText(getString(R.string.connecting_to, host, port));
         healthView.setText("加密连接 · 等待远端画面");
@@ -321,7 +320,6 @@ public final class RemoteDeskViewerActivity extends Activity {
         rootLayout.addView(toolbar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         rootLayout.addView(chrome.dock, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         exitFullscreenButton = new Button(this);
-        exitFullscreenButton.setText(localInputPaused ? "仅观看 · 工具栏" : "工具栏");
         exitFullscreenButton.setContentDescription("显示远控工具栏，退出全屏");
         AndroidUiTheme.styleViewerToolbarButton(this, exitFullscreenButton);
         exitFullscreenButton.setMinimumHeight(dp(48));
@@ -342,13 +340,23 @@ public final class RemoteDeskViewerActivity extends Activity {
         });
         viewerFrame.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateH264SurfaceLayout());
         setContentView(rootLayout);
-        chrome.controls(false); chrome.screenSelection(false);
+        updateInputControls(null); chrome.screenSelection(false);
         refreshInteraction(); updateFullscreenBackHandler();
         rootLayout.requestApplyInsets();
     }
 
     private boolean inputReady(ViewerConnectionOwner owner) {
         return owner != null && isCurrentConnectionOwner(owner) && owner.displayGeometryReady && canSendRemoteInput(owner);
+    }
+
+    private void updateInputControls(ViewerConnectionOwner owner) {
+        boolean known = owner != null && isCurrentConnectionOwner(owner) && owner.deviceInfoReceived.get();
+        boolean allowed = known && AndroidViewerInputCapabilityPolicy.canSendInput(true, owner.remoteCapabilities.get());
+        boolean readOnly = known && !allowed;
+        chrome.inputMode(localInputPaused, readOnly);
+        String fullscreenLabel = localInputPaused || readOnly ? "仅观看 · 工具栏" : "工具栏";
+        if (!fullscreenLabel.contentEquals(exitFullscreenButton.getText())) exitFullscreenButton.setText(fullscreenLabel);
+        chrome.controls(allowed && !localInputPaused);
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -373,9 +381,7 @@ public final class RemoteDeskViewerActivity extends Activity {
         }
         else localInputPaused = paused;
         releaseViewerGesture();
-        chrome.inputPaused(paused);
-        exitFullscreenButton.setText(paused ? "仅观看 · 工具栏" : "工具栏");
-        chrome.controls(owner != null && isCurrentConnectionOwner(owner) && canSendRemoteInput(owner));
+        updateInputControls(owner);
         toast(paused ? "仅观看：已暂停输入；已确认的文件继续发送，不会自动粘贴" : "已关闭仅观看；是否可控制仍取决于远端权限");
     }
 
@@ -1647,7 +1653,7 @@ public final class RemoteDeskViewerActivity extends Activity {
                     // must not release a held button unless input authority changed.
                     // Read the current authority here, not a stale queued snapshot.
                     chrome.phoneNavigation(owner.remotePlatform);
-                    chrome.controls(canSendRemoteInput(owner));
+                    updateInputControls(owner);
                     chrome.screenSelection(captureTargets.length > 1 &&
                         (owner.remoteCapabilities.get() & RemoteDeskProtocol.CAPABILITY_CAPTURE_TARGET_SELECTION) != 0);
                 });
@@ -2819,8 +2825,8 @@ public final class RemoteDeskViewerActivity extends Activity {
                 gestureOwner = null;
                 captureTargets = new RemoteDeskTransport.CaptureTarget[0];
                 selectedTargetId = "";
-                chrome.controls(false);
                 chrome.phoneNavigation("");
+                updateInputControls(null);
                 chrome.screenSelection(false);
                 owner.remoteGestureActive = false;
                 owner.lastMoveSentAt = 0L;
