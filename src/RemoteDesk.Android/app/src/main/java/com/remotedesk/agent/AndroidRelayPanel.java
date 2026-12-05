@@ -28,7 +28,7 @@ final class AndroidRelayPanel extends LinearLayout {
     private final Connector connectTarget;
     private final Consumer<String> useDirectAddress;
     private final LinearLayout content, devices, configuration;
-    private final TextView status, hostStatus, serverSummary;
+    private final TextView status, hostStatus, serverSummary, updateStatus;
     private final AndroidRelayPanelStatus panelStatus = new AndroidRelayPanelStatus();
     private final EditText server, sshPort, adminUser, adminPassword;
     private final CheckBox publish;
@@ -54,10 +54,8 @@ final class AndroidRelayPanel extends LinearLayout {
             String hostText = getContext().getString(R.string.relay_host_status,
                 RemoteDeskForegroundService.getRelayStatus());
             if (!hostText.contentEquals(hostStatus.getText())) hostStatus.setText(hostText);
-            String action = !BuildConfig.DEBUG && AndroidFleetUpdate.enabled(getContext())
-                ? AndroidFleetUpdate.actionLabel(getContext()) : "";
-            if (!action.contentEquals(installUpdate.getText())) installUpdate.setText(action);
-            installUpdate.setVisibility(action.isEmpty() ? GONE : VISIBLE);
+            refreshUpdateUi();
+            AndroidFleetUpdate.showForegroundAction(getContext(), saved);
             if (content.getVisibility() == VISIBLE && System.currentTimeMillis() - lastRefresh > 15000) refresh();
             ui.postDelayed(this, 1000);
         }
@@ -133,13 +131,15 @@ final class AndroidRelayPanel extends LinearLayout {
         autoUpdate.setChecked(AndroidFleetUpdate.enabled(context));
         autoUpdate.setOnCheckedChangeListener((box, enabled) -> AndroidFleetUpdate.setEnabled(context, enabled));
         if (!BuildConfig.DEBUG) content.addView(autoUpdate, layout());
-        installUpdate = button("", false);
-        installUpdate.setVisibility(GONE);
+        installUpdate = button("检查并更新", false);
+        updateStatus = AndroidUiTheme.createSectionSubtitle(context, "");
         installUpdate.setOnClickListener(view -> {
-            try { AndroidFleetUpdate.openAction(context); }
-            catch (RuntimeException ex) { setStatus("系统安装设置暂不可用。"); }
+            AndroidFleetUpdate.checkNow(context, saved);
+            refreshUpdateUi();
+            AndroidFleetUpdate.showForegroundAction(context, saved);
         });
         content.addView(installUpdate, layout());
+        content.addView(updateStatus, layout());
         saveButton = button("登录服务器", true);
         saveButton.setOnClickListener(view -> save());
         configuration.addView(saveButton, layout());
@@ -199,6 +199,15 @@ final class AndroidRelayPanel extends LinearLayout {
         manageButton.setText("服务器设置");
         clearButton.setEnabled(configured);
         publish.setEnabled(configured && !setupBusy);
+        refreshUpdateUi();
+    }
+
+    private void refreshUpdateUi() {
+        String message = AndroidFleetUpdate.message(saved);
+        if (!message.contentEquals(updateStatus.getText())) updateStatus.setText(message);
+        String label = AndroidFleetUpdate.hasConfirmation() ? "继续安装新版" : "检查并更新";
+        if (!label.contentEquals(installUpdate.getText())) installUpdate.setText(label);
+        installUpdate.setEnabled(saved != null && !AndroidFleetUpdate.manualRunning());
     }
 
     private void updatePublish(boolean enabled) {
@@ -620,7 +629,10 @@ final class AndroidRelayPanel extends LinearLayout {
         if (active == enabled && !closed) return;
         active = enabled; epoch++;
         ui.removeCallbacks(ticker);
-        if (enabled) { lastRefresh = 0; ui.post(ticker); }
+        if (enabled) {
+            AndroidFleetUpdate.resumePermission(getContext(), saved);
+            lastRefresh = 0; ui.post(ticker);
+        }
         else {
             if (nameDialog != null) nameDialog.dismiss();
             closePendingOperation();

@@ -30,7 +30,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.75"
+RELAY_RELEASE_VERSION = "1.0.76"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -381,6 +381,15 @@ class RelayServer:
                 await self.handle_directory(writer, hello)
             elif role == "update-package":
                 await asyncio.wait_for(self.updates.download(writer, hello), 600)
+            elif role == "update-check" and ("updatePlatform" in hello or "appVersion" in hello):
+                platform = hello.get("updatePlatform")
+                if not isinstance(platform, str) or platform not in UPDATE_PLATFORMS or not update_version(hello.get("appVersion")):
+                    raise ValueError("更新平台或本机版本无效。")
+                self.updates.refresh(force=True)
+                published = self.updates.tickets.get(platform)
+                await write_json(writer, {"ok": True, "updatePlatform": platform,
+                                          "versions": {platform: published["version"]} if published else {},
+                                          **self.updates.offer(hello)})
             elif role == "update-check":
                 if time.monotonic() >= self.next_update_check:
                     self.next_update_check = time.monotonic() + 5

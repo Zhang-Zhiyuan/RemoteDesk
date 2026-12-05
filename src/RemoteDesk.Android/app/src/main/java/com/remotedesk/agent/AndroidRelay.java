@@ -336,6 +336,8 @@ final class AndroidRelay {
         JSONObject result = read(socket.getInputStream());
         if (!Boolean.TRUE.equals(result.opt("ok"))) {
             if (result.optString("error").contains("访问密钥")) throw new IdentityFailure(false, null);
+            if ("update-check".equals(request.optString("role"))) throw new IOException("中继未能检查版本，请检查服务器连接和中继版本。");
+            if ("update-package".equals(request.optString("role"))) throw new IOException("中继上的安装包已变更或不可用，请重新检查更新。");
             throw new IOException("中转拒绝连接：目标可能已离线，请刷新设备列表。");
         }
         return result;

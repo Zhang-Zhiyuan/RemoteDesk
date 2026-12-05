@@ -8,8 +8,18 @@ import java.security.KeyPairGenerator;
 import java.security.Signature;
 import java.util.Base64;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public final class AndroidFleetUpdateTest {
+    @Test public void manualCheckComparesNumericVersionsAndRejectsMalformedAnnouncements() {
+        assertTrue(AndroidFleetUpdate.compareVersions("1.10.0", "1.9.999") > 0);
+        assertTrue(AndroidFleetUpdate.compareVersions("1.0.9", "1.0.76") < 0);
+        assertEquals(0, AndroidFleetUpdate.compareVersions("1.0.76", "1.0.76"));
+        assertThrows(IllegalArgumentException.class, () -> AndroidFleetUpdate.compareVersions("1.0.076", "1.0.76"));
+        assertThrows(IllegalArgumentException.class, () -> AndroidFleetUpdate.compareVersions("1.0", "1.0.76"));
+    }
+
     @Test public void pinsPackagePlatformVersionAndDigestBeforeOpeningAnInstallerSession() throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);

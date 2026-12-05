@@ -98,9 +98,27 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             return reader, writer, reply
         host = dict(updatePlatform="linux-python", appVersion="1.0.54", deviceId=options.device_id)
         try:
+            android = dict(updatePlatform="android", appVersion="1.0.54")
+            _, _, empty = await request("update-check", **android)
+            self.assertEqual({"ok": True, "updatePlatform": "android", "versions": {}}, empty)
             reader, _, initial = await request("host-control", **host)
             self.assertNotIn("update", initial)
             server.publish_updates(self.channel, io.BytesIO(data))
+            with mock.patch.object(relay, "_write_host", wraps=relay._write_host) as notify:
+                _, _, viewer_check = await request("update-check", **android)
+                self.assertEqual({"ok": True, "updatePlatform": "android", "versions": {"android": "1.0.55"},
+                                  "update": tickets["android"]}, viewer_check)
+                for installed in ("1.0.55", "1.0.56"):
+                    _, _, current = await request("update-check", **dict(android, appVersion=installed))
+                    self.assertNotIn("update", current)
+                    self.assertEqual({"android": "1.0.55"}, current["versions"])
+                for bad in ({"updatePlatform": "android"}, dict(android, appVersion="1.0"), dict(android, updatePlatform=[])):
+                    with self.assertRaises(ConnectionError):
+                        await request("update-check", **bad)
+                notify.assert_not_called()
+                self.assertEqual([options.device_id], list(relay.hosts))
+            package, _, metadata = await request("update-package", updatePlatform="android", sha256=tickets["android"]["sha256"])
+            self.assertEqual(files["android"], await package.readexactly(metadata["size"]))
             _, _, check = await request("update-check")
             self.assertEqual(1, check["notified"])
             self.assertEqual(tickets["linux-python"], (await client.read_json(reader))["update"])
