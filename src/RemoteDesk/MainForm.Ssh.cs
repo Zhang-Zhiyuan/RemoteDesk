@@ -332,7 +332,7 @@ public sealed partial class MainForm
     private void ConfirmReviewedHostKey(SshHostKeyReview review, string display, bool nativeWindows, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        using var dialog = CreateSshFingerprintDialog(display, review.HasPreviousKeys, nativeWindows, Font, out var expected);
+        using var dialog = CreateSshFingerprintDialog(display, review.HasPreviousEd25519, nativeWindows, Font, out var expected);
         if (dialog.ShowDialog(this) != DialogResult.OK) throw new OperationCanceledException();
         token.ThrowIfCancellationRequested();
         review.Confirm(expected.Text);
@@ -571,7 +571,7 @@ public sealed partial class MainForm
                             _diagnosticLog.Append("SSH", "由 OpenSSH 核对主机指纹。");
                         }
                         if (_isClosing || IsDisposed || generation != _relayConfigurationGeneration) return;
-                        if (review is { HasPreviousKeys: true, AlreadyTrusted: false })
+                        if (review is { HasPreviousEd25519: true, AlreadyTrusted: false })
                             ConfirmReviewedHostKey(review, display, selected.Platform == RemoteDevicePlatforms.Windows &&
                                 selected.DeviceId == system.Id, pending.Token);
                     }

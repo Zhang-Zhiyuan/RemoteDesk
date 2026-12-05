@@ -32,7 +32,7 @@ public sealed class SshHostKeyReviewTests : IDisposable
         File.WriteAllText(PathToHosts, before);
         byte[] offered = Key();
         var review = await Read(offered);
-        Assert.True(review.HasPreviousKeys); Assert.False(review.AlreadyTrusted);
+        Assert.True(review.HasPreviousEd25519); Assert.False(review.AlreadyTrusted);
         Assert.Throws<InvalidDataException>(() => review.Confirm("SHA256:unknown"));
         Assert.Equal(before, File.ReadAllText(PathToHosts));
         review.Confirm("SHA256:" + Convert.ToBase64String(SHA256.HashData(offered)).TrimEnd('='));
@@ -61,13 +61,27 @@ public sealed class SshHostKeyReviewTests : IDisposable
     public async Task FirstUseAndRecheckAfterConcurrentChange()
     {
         var review = await Read(Key());
-        Assert.False(review.HasPreviousKeys);
+        Assert.False(review.HasPreviousEd25519);
         File.WriteAllText(PathToHosts, "# concurrently created\n");
         Assert.Throws<IOException>(() => review.Confirm(review.Fingerprint));
         Assert.Equal("# concurrently created\n", File.ReadAllText(PathToHosts));
         review = await Read(Key());
         review.Confirm(review.Fingerprint);
         Assert.StartsWith("# concurrently created\n" + Alias, File.ReadAllText(PathToHosts));
+    }
+    [Fact]
+    public async Task EnrollingAnotherAlgorithmDoesNotReportRotationOrRemoveExistingKeys()
+    {
+        using var ec = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var point = ec.ExportParameters(false).Q;
+        byte[] ecdsa = [0, 0, 0, 19, .. "ecdsa-sha2-nistp256"u8, 0, 0, 0, 8, .. "nistp256"u8];
+        string other = Alias + " ecdsa-sha2-nistp256 " + Convert.ToBase64String(
+            [.. ecdsa, 0, 0, 0, 65, 4, .. point.X!, .. point.Y!]) + "\n";
+        File.WriteAllText(PathToHosts, other);
+        var review = await Read(Key());
+        Assert.False(review.HasPreviousEd25519);
+        review.Confirm(review.Fingerprint);
+        Assert.StartsWith(other + Alias + " ssh-ed25519 ", File.ReadAllText(PathToHosts));
     }
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 }

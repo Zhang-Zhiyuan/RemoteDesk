@@ -17,7 +17,7 @@ internal sealed class SshHostKeyReview
     private readonly HashSet<string> _matched;
     internal string Fingerprint { get; }
     internal bool AlreadyTrusted { get; }
-    internal bool HasPreviousKeys => _matched.Count != 0;
+    internal bool HasPreviousEd25519 { get; }
 
     internal static async Task<byte[]> ObserveAsync(SshRelayConnection connection, CancellationToken token)
     {
@@ -52,7 +52,8 @@ internal sealed class SshHostKeyReview
                 throw new IOException("该目标使用共享、撤销或自定义的 SSH 信任记录。请在 OpenSSH 中核对该条记录。");
             if (fields[1] == "ssh-ed25519") ed25519.Add(fields[2]);
         }
-        AlreadyTrusted = ed25519.Count > 0 && ed25519.All(k => k == _key);
+        HasPreviousEd25519 = ed25519.Count != 0;
+        AlreadyTrusted = HasPreviousEd25519 && ed25519.All(k => k == _key);
     }
 
     internal static async Task<SshHostKeyReview> ReadAsync(string path, string relayPin, string deviceId,
@@ -91,17 +92,20 @@ internal sealed class SshHostKeyReview
         if (AlreadyTrusted) return;
         string original = _original is null ? "" : Utf8.GetString(_original);
         var output = new StringBuilder();
-        var removed = new HashSet<string>(StringComparer.Ordinal);
+        var found = new HashSet<string>(StringComparer.Ordinal);
         string hostField = _alias;
         foreach (var line in System.Text.RegularExpressions.Regex.Split(original, "(?<=\n)"))
         {
             var row = line.Trim();
             if (!_matched.Contains(row)) { output.Append(line); continue; }
-            removed.Add(row);
+            found.Add(row);
             if (row.StartsWith("|1|", StringComparison.Ordinal))
                 hostField = row.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries)[0];
+            // A previously used algorithm can remain valid when an Ed25519
+            // key is enrolled for the first time on the same SSH server.
+            if (!HasPreviousEd25519) output.Append(line);
         }
-        if (!removed.SetEquals(_matched)) throw new IOException("SSH 主机记录已更改，请重新核对。");
+        if (!found.SetEquals(_matched)) throw new IOException("SSH 主机记录已更改，请重新核对。");
         if (output.Length > 0 && output[^1] != '\n') output.Append('\n');
         output.Append(hostField).Append(" ssh-ed25519 ").Append(_key).Append('\n');
         SshAliasConfig.ReplaceKnownHosts(_path, _original, Utf8.GetBytes(output.ToString()));
