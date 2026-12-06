@@ -6419,6 +6419,13 @@ class RemoteDeskLinuxApp:
         if selected and selected[0] in self.relay_devices: self.relay_list.selection_set(selected[0])
         self._update_relay_device_actions()
 
+    @staticmethod
+    def _ssh_destinations(target):
+        native = target.get("platform") or "本机系统"
+        yield target["deviceId"], "Windows 原生" if native == "Windows" else native
+        for distro in target.get("sshTargets", []):
+            yield distro["id"], "WSL · " + distro["name"]
+
     def _selected_ssh_system(self, target):
         picker = getattr(self, "ssh_system_picker", None)
         if picker is None or target is None:
@@ -6426,8 +6433,7 @@ class RemoteDeskLinuxApp:
                 picker.pack_forget()
             return target
         parent = target["deviceId"]
-        choices = [(parent, target.get("platform") or "本机系统")]
-        choices.extend((d["id"], "WSL · " + d["name"]) for d in target.get("sshTargets", []))
+        choices = list(self._ssh_destinations(target))
         previous = getattr(self, "_ssh_system_choices", [])
         current = picker.current()
         last = previous[current][0] if previous and previous[0][0] == parent and 0 <= current < len(previous) else parent
@@ -7122,6 +7128,45 @@ class RemoteDeskLinuxApp:
         style.configure("ViewerDanger.TButton", padding=(12, 7), background="#7f1d1d", foreground="#fee2e2", borderwidth=0)
         style.map("ViewerDanger.TButton", background=[("active", "#991b1b"), ("pressed", "#b91c1c")])
 
+    def _populate_codex_relay_menu(self, menu):
+        menu.delete(0, tk.END)
+        options = self.relay_options
+        if options is not None:
+            for device in self.relay_devices.values():
+                if not device.get("sshTunneling") or "ssh" not in device.get("services", []):
+                    continue
+                for system_id, label in self._ssh_destinations(device):
+                    menu.add_command(label=device["machineName"] + " · " + label,
+                        state=tk.DISABLED if self.ssh_alias_pending is not None else tk.NORMAL,
+                        command=lambda peer=device["deviceId"], system=system_id:
+                            self._open_codex_relay_device(options, peer, system))
+        if menu.index(tk.END) is not None:
+            menu.add_separator()
+
+        def show_directory():
+            self.main_notebook.select(2)
+            if self.relay_options is not None:
+                self._refresh_relay()
+
+        menu.add_command(label="查看或刷新在线设备…" if options else "设置公网中继…", command=show_directory)
+
+    def _open_codex_relay_device(self, options, device_id, system_id):
+        self.main_notebook.select(2)
+        device = self.relay_devices.get(device_id)
+        if (self.relay_options != options or not device or not device.get("sshTunneling") or
+                "ssh" not in device.get("services", []) or system_id not in dict(self._ssh_destinations(device))):
+            self.relay_status.configure(text="中继设备已变化，请刷新在线设备后再选择。")
+            return
+        if self.ssh_alias_pending is not None:
+            self.relay_status.configure(text="正在验证 SSH 连接，请在完成后打开会话。")
+            return
+        self.relay_list.selection_set(device_id)
+        self.relay_list.see(device_id)
+        self._select_relay_key()
+        self.ssh_system_picker.current(next(i for i, (key, _) in enumerate(self._ssh_system_choices) if key == system_id))
+        self._update_relay_device_actions()
+        self._configure_terminal_ssh_alias(open_codex=True)
+
     def _build_header(self, parent: tk.Misc) -> None:
         header = tk.Frame(parent, bg=HEADER_BG, padx=16, pady=9, bd=0, highlightthickness=0)
         header.pack(fill=tk.X)
@@ -7143,13 +7188,20 @@ class RemoteDeskLinuxApp:
             font=("DejaVu Sans", 19, "bold"),
             anchor=tk.W,
         )
+        codex = ttk.Menubutton(header, name="remote_codex_sessions", text="远端 Codex 会话")
+        routes = tk.Menu(codex, tearoff=False)
+        routes.add_command(label="IP 直连…", command=lambda: self._open_direct_ssh(codex_only=True))
+        peers = tk.Menu(routes, tearoff=False)
+        peers.configure(postcommand=lambda: self._populate_codex_relay_menu(peers))
+        routes.add_cascade(label="公网中继", menu=peers)
+        codex.configure(menu=routes)
         account_label = ACCOUNT_PACKAGE_TITLE + "…"
         account = ttk.Button(
             header, name="account_package", text=account_label, width=0,
             command=lambda: self.show_account_login(parent=self.root),
         )
         exit_button = ttk.Button(header, name="exit_app", text="退出程序", width=0, command=self.close)
-        exit_button.grid(row=0, column=3, sticky=tk.E, padx=(8, 0))
+        exit_button.grid(row=0, column=4, sticky=tk.E, padx=(8, 0))
         title.grid(row=0, column=1, sticky=tk.EW)
         header.columnconfigure(1, weight=1)
         button_font = tkfont.nametofont("TkDefaultFont", root=header)
@@ -7161,25 +7213,32 @@ class RemoteDeskLinuxApp:
             available = int(getattr(event, "width", header.winfo_width())) - 2 * int(header.cget("padx"))
             account_width = account.winfo_reqwidth() + button_font.measure(account_label) - button_font.measure(account.cget("text"))
             badge_width = brand.winfo_reqwidth() + 12
-            actions_width = account_width + 8 + exit_button.winfo_reqwidth()
+            actions_width = codex.winfo_reqwidth() + 8 + account_width + 8 + exit_button.winfo_reqwidth()
             full_header = available >= badge_width + title.winfo_reqwidth() + 16 + actions_width
             short_label = available < actions_width
             shrink_by = button_font.measure(account_label) - button_font.measure("账号登录…") if short_label else 0
             show_badge = available >= badge_width + actions_width - shrink_by
-            if (full_header, short_label, show_badge) == layout_state:
+            stacked = available < actions_width - shrink_by
+            if (full_header, short_label, show_badge, stacked) == layout_state:
                 return
-            layout_state = (full_header, short_label, show_badge)
+            layout_state = (full_header, short_label, show_badge, stacked)
             if show_badge:
                 brand.grid()
             else:
                 brand.grid_remove()
             account.configure(text="账号登录…" if short_label else account_label)
-            if full_header:
+            if stacked:
+                title.grid_remove()
+                codex.grid(row=1, column=1, columnspan=4, sticky=tk.W, padx=0, pady=(4, 0))
+                account.grid(row=0, column=1, sticky=tk.W, padx=0)
+            elif full_header:
                 title.grid()
-                account.grid(row=0, column=2, sticky=tk.E, padx=(16, 0))
+                codex.grid(row=0, column=2, columnspan=1, sticky=tk.E, padx=(16, 0), pady=0)
             else:
                 title.grid_remove()
-                account.grid(row=0, column=1, sticky=tk.W, padx=0)
+                codex.grid(row=0, column=1, columnspan=1, sticky=tk.W, padx=0, pady=0)
+            if not stacked:
+                account.grid(row=0, column=3, sticky=tk.E, padx=(8, 0))
 
         header.bind("<Configure>", update_header_layout, add="+")
         header.after_idle(update_header_layout)
@@ -7596,7 +7655,7 @@ class RemoteDeskLinuxApp:
         self.device_panel = DevicePanel(self, tab)
         self.device_panel.pack(fill=tk.X, before=form, pady=(0, 10))
 
-    def _open_direct_ssh(self):
+    def _open_direct_ssh(self, *, codex_only=False):
         device = self.viewer_host.get().strip()
         try:
             if device:
@@ -7606,7 +7665,7 @@ class RemoteDeskLinuxApp:
             messagebox.showerror("SSH 直连", str(error), parent=self.root)
             return
         window = tk.Toplevel(self.root)
-        window.title("SSH 直连")
+        window.title("远端 Codex 会话 · IP 直连" if codex_only else "SSH 直连")
         window.transient(self.root)
         window.columnconfigure(0, weight=1)
         form = ttk.Frame(window, padding=12)
@@ -7658,14 +7717,14 @@ class RemoteDeskLinuxApp:
             window.destroy()
         actions = ttk.Frame(window, padding=6)
         actions.grid(row=1, column=0, sticky=tk.EW)
-        self._wrap_action_buttons(actions, (
-            ttk.Button(actions, text="打开终端", command=launch),
-            ttk.Button(actions, text="用 VS Code 打开", command=lambda: launch(True)),
-            ttk.Button(actions, text="Codex 会话", command=lambda: launch(codex=True)),
+        buttons = [] if codex_only else [ttk.Button(actions, text="打开终端", command=launch),
+            ttk.Button(actions, text="用 VS Code 打开", command=lambda: launch(True))]
+        buttons.extend((ttk.Button(actions, text="打开 Codex 会话" if codex_only else "Codex 会话", command=lambda: launch(codex=True)),
             ttk.Button(actions, text="Linux / WSL 免密登录…", command=lambda: launch(pair_key=True)),
             ttk.Button(actions, text="取消", command=window.destroy)))
+        self._wrap_action_buttons(actions, buttons)
         window.bind("<Escape>", lambda _: window.destroy())
-        window.bind("<Return>", lambda _: launch())
+        window.bind("<Return>", lambda _: launch(codex=codex_only))
         apply_adaptive_window_geometry(window, preferred_size=(490, 310), minimum_size=(330, 250), parent=self.root)
         window.grab_set()
 

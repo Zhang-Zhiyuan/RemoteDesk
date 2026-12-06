@@ -195,12 +195,17 @@ public sealed partial class MainForm
         ? "请先选择在线设备。" : !selected.SupportsSsh
             ? "此设备未启用 SSH，或其中继 / 客户端版本尚不支持。" : null;
 
+    private static IEnumerable<SshDestination> SshDestinations(RelayOnlineDevice device)
+    {
+        yield return new SshDestination(device.DeviceId, device.Platform == RemoteDevicePlatforms.Windows ? "Windows 原生" : device.Platform);
+        foreach (var destination in device.WslDestinations) yield return destination;
+    }
+
     private SshDestination? SelectedSshSystem(RelayOnlineDevice? device)
     {
         if (device is null) { _sshSystem.Visible = false; _sshSystemDevice = null; return null; }
-        var primary = new SshDestination(device.DeviceId, device.Platform == RemoteDevicePlatforms.Windows ? "Windows 原生" : device.Platform);
-        var choices = new List<SshDestination> { primary };
-        choices.AddRange(device.WslDestinations);
+        var choices = SshDestinations(device).ToList();
+        var primary = choices[0];
         var last = _sshSystemDevice == device.DeviceId ? _sshSystem.SelectedItem as SshDestination : null;
         if (last is not null && choices.All(i => i.Id != last.Id)) choices.Add(last with { Available = false });
         if (_sshSystemDevice != device.DeviceId || !_sshSystem.Items.Cast<SshDestination>().SequenceEqual(choices))

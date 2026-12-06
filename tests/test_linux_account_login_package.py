@@ -53,6 +53,7 @@ class AccountLoginPackageTests(unittest.TestCase):
         ui._build_header(root)
         header, = root.winfo_children()
         account = header.children["account_package"]
+        codex = header.children["remote_codex_sessions"]
         exit_button = header.children["exit_app"]
         for scaling in (96 / 72, 192 / 72):
             root.tk.call("tk", "scaling", scaling)
@@ -65,7 +66,11 @@ class AccountLoginPackageTests(unittest.TestCase):
                     self.assertLessEqual(account.winfo_x() + account.winfo_width(), exit_button.winfo_x())
                     if width == 1000:
                         self.assertEqual(app.ACCOUNT_PACKAGE_TITLE + "…", account.cget("text"))
-                    for button in (account, exit_button):
+                    if int(codex.grid_info()["row"]) == 0:
+                        self.assertLessEqual(codex.winfo_x() + codex.winfo_width(), account.winfo_x())
+                    else:
+                        self.assertGreaterEqual(codex.winfo_y(), account.winfo_y() + account.winfo_height())
+                    for button in (codex, account, exit_button):
                         self.assertTrue(button.winfo_ismapped())
                         self.assertGreaterEqual(button.winfo_x(), 0)
                         self.assertLessEqual(button.winfo_x() + button.winfo_width(), header.winfo_width())

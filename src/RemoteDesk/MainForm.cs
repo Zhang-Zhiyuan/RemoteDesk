@@ -682,7 +682,7 @@ public sealed partial class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             MinimumSize = new Size(0, 56),
-            ColumnCount = 3,
+            ColumnCount = 4,
             RowCount = 1,
             BackColor = SurfaceBackColor,
             Padding = new Padding(20, 8, 20, 8),
@@ -699,8 +699,9 @@ public sealed partial class MainForm : Form
                 Math.Max(0, header.ClientSize.Height - 1));
         };
 
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 48));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -713,13 +714,14 @@ public sealed partial class MainForm : Form
             ForeColor = Color.White,
             Font = new Font(Font.FontFamily, 11F, FontStyle.Bold),
             TextAlign = ContentAlignment.MiddleCenter,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 0, 8, 0)
         };
         var title = new Label
         {
             Text = "RemoteDesk",
-            Anchor = AnchorStyles.Left,
-            AutoSize = true,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
             ForeColor = TextColor,
             Font = new Font(Font.FontFamily, 15F, FontStyle.Bold),
             Margin = new Padding(0)
@@ -732,9 +734,29 @@ public sealed partial class MainForm : Form
         _sendAccountPackageButton.Click += async (_, _) => await DeveloperLogin.ShowAsync(this,
             _viewerClient.IsConnected ? _viewerClient : null, ShowTransferTasks);
 
+        var codexButton = CreateCodexSessionMenuButton();
+        _sendAccountPackageButton.AccessibleName = DeveloperLogin.Title;
+        void FitHeader()
+        {
+            if (header.ClientSize.Width == 0) return;
+            var account = _sendAccountPackageButton;
+            int current = account.GetPreferredSize(Size.Empty).Width;
+            int full = current + TextRenderer.MeasureText(DeveloperLogin.Action, account.Font).Width
+                - TextRenderer.MeasureText(account.Text, account.Font).Width;
+            int available = header.ClientSize.Width - header.Padding.Horizontal
+                - codexButton.GetPreferredSize(Size.Empty).Width - account.Margin.Horizontal;
+            int badge = mark.Width + mark.Margin.Horizontal;
+            string label = available < full + badge + title.PreferredWidth ? "账号登录…" : DeveloperLogin.Action;
+            if (account.Text != label) account.Text = label;
+            mark.Visible = available >= badge + account.GetPreferredSize(Size.Empty).Width;
+        }
         header.Controls.Add(mark, 0, 0);
         header.Controls.Add(title, 1, 0);
-        header.Controls.Add(_sendAccountPackageButton, 2, 0);
+        header.Controls.Add(codexButton, 2, 0);
+        header.Controls.Add(_sendAccountPackageButton, 3, 0);
+        header.ClientSizeChanged += (_, _) => FitHeader();
+        header.DpiChangedAfterParent += (_, _) => FitHeader();
+        header.FontChanged += (_, _) => FitHeader();
         return header;
     }
 

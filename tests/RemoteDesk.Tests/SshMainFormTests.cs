@@ -8,6 +8,34 @@ namespace RemoteDesk.Tests;
 public sealed class SshMainFormTests
 {
     [Fact]
+    public void CodexHeaderOffersDirectAndOnlyAvailableRelaySystemsOnEveryTab() => OnSta(() =>
+    {
+        using var main = CreatePreview();
+        main.Show();
+        var button = Assert.IsAssignableFrom<Button>(Assert.Single(main.Controls.Find("remoteCodexSessions", true)));
+        var tabs = Field<TabControl>(main, "_tabs");
+        foreach (TabPage tab in tabs.TabPages) { tabs.SelectedTab = tab; Assert.True(button.Visible); }
+        var guest = new SshDestination(Guid.NewGuid().ToString(), "WSL · Ubuntu");
+        var online = Device with { MachineName = "Lab", SupportsSsh = true, WslDestinations = [guest] };
+        Assert.True(main.ApplyRelayDeviceList([online], 0));
+        var menu = button.ContextMenuStrip!;
+        void OpenMenu() => typeof(ToolStripDropDown).GetMethod("OnOpening", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(menu, [new System.ComponentModel.CancelEventArgs()]);
+        OpenMenu();
+        Assert.Equal("IP 直连…", menu.Items[0].Text);
+        var relay = Assert.IsType<ToolStripMenuItem>(menu.Items[1]);
+        Assert.Equal(["Lab · Windows 原生", "Lab · WSL · Ubuntu"], relay.DropDownItems.Cast<ToolStripItem>().Take(2).Select(i => i.Text));
+        Assert.True(main.ApplyRelayDeviceList([], 0));
+        relay.DropDownItems[1].PerformClick();
+        Assert.Contains("中继设备已变化", Field<Label>(main, "_relayStatusLabel").Text);
+        OpenMenu();
+        Assert.Equal("查看或刷新在线设备…", Assert.Single(relay.DropDownItems.Cast<ToolStripItem>()).Text);
+        using var direct = (Form)Call(main, "CreateDirectSshDialog", true)!;
+        Assert.Contains("Codex", direct.Text);
+        Assert.Equal("打开 Codex 会话", Assert.IsType<Button>(direct.AcceptButton).Text);
+    });
+
+    [Fact]
     public void DirectPickerTracksUnseenRoutedPeersWithoutLosingSelectionOnHeartbeatOrDhcp() => OnSta(() =>
     {
         using var main = CreatePreview();
@@ -56,7 +84,7 @@ public sealed class SshMainFormTests
         Assert.Equal("DESKTOP-LAB", current.MachineName);
         Assert.Contains("旧记录", Assert.IsType<MainForm.RemoteDeviceListItem>(list.Items[1]).ListTitle);
         Assert.Contains("Windows 原生", Field<Button>(main, "_directSshButton").Text);
-        using var dialog = (Form)Call(main, "CreateDirectSshDialog")!;
+        using var dialog = (Form)Call(main, "CreateDirectSshDialog", false)!;
         Assert.Contains("Lab", dialog.Text);
         var controls = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls;
         var system = controls.OfType<ComboBox>().Single();
@@ -100,7 +128,7 @@ public sealed class SshMainFormTests
         Field<TextBox>(main, "_viewerHostBox").Text = "192.0.2.1";
         var settings = Field<RemoteDeskSettings>(main, "_settings");
         settings.Viewer.DirectSshTargets = [new("192.0.2.1", false, new("saved.example", 22, "saved"))];
-        using var dialog = (Form)Call(main, "CreateDirectSshDialog")!;
+        using var dialog = (Form)Call(main, "CreateDirectSshDialog", false)!;
         var controls = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls;
         var system = controls.OfType<ComboBox>().Single();
         var fields = controls.OfType<TextBox>().ToDictionary(box => box.AccessibleName!);

@@ -41,22 +41,76 @@ public sealed partial class MainForm
         if (_toolTip.GetToolTip(_directSshButton) != hint) SetToolTip(_directSshButton, hint);
     }
 
-    private void OpenDirectSsh()
+    private Button CreateCodexSessionMenuButton()
     {
-        using var dialog = CreateDirectSshDialog();
-        dialog.ShowDialog(this);
+        var button = CreateSecondaryButton("远端 Codex 会话 ▾");
+        button.Name = "remoteCodexSessions";
+        button.AccessibleName = "远端 Codex 会话";
+        button.Anchor = AnchorStyles.Right;
+        button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        button.Margin = Padding.Empty;
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("IP 直连…", null, (_, _) => OpenDirectSsh(codexOnly: true));
+        var relay = new ToolStripMenuItem("公网中继");
+        menu.Items.Add(relay);
+        menu.Opening += (_, _) =>
+        {
+            while (relay.DropDownItems.Count > 0) relay.DropDownItems[0].Dispose();
+            long generation = _relayConfigurationGeneration;
+            if (IsRelayConfigured())
+            {
+                foreach (var device in _relayDevicesList.Items.Cast<ListViewItem>().Select(i => i.Tag).OfType<RelayOnlineDevice>().Where(d => d.SupportsSsh))
+                {
+                    foreach (var system in SshDestinations(device).Where(s => s.Available))
+                    {
+                        string label = (device.MachineName + " · " + system.Label).Replace("&", "&&");
+                        var entry = relay.DropDownItems.Add(label, null, async (_, _) =>
+                        {
+                            if (generation == _relayConfigurationGeneration && SelectRelaySshTarget(device.DeviceId, system.Id))
+                                await ConfigureSshAliasAsync(openCodex: true);
+                            else
+                            {
+                                _tabs.SelectedTab = _relayPage;
+                                SetRelayStatus("中继设备已变化，请刷新在线设备后再选择。", MutedTextColor);
+                            }
+                        });
+                        entry.Enabled = !_isClosing && _sshOpening is null && !_relayOperationInProgress;
+                    }
+                }
+            }
+            if (relay.DropDownItems.Count > 0) relay.DropDownItems.Add(new ToolStripSeparator());
+            relay.DropDownItems.Add(IsRelayConfigured() ? "查看或刷新在线设备…" : "设置公网中继…", null, async (_, _) =>
+            {
+                bool alreadyOpen = _tabs.SelectedTab == _relayPage;
+                _tabs.SelectedTab = _relayPage;
+                if (alreadyOpen && IsRelayConfigured()) await RefreshRelayDevicesAsync(silent: false);
+            });
+        };
+        button.ContextMenuStrip = menu;
+        button.Click += (_, _) => menu.Show(button, new Point(0, button.Height));
+        button.Disposed += (_, _) => menu.Dispose();
+        return button;
     }
 
-    private Form CreateDirectSshDialog()
+    private void OpenDirectSsh(bool codexOnly = false)
+    {
+        using var dialog = CreateDirectSshDialog(codexOnly);
+        if (dialog.ShowDialog(this) == DialogResult.Yes && codexOnly)
+            _ = ConfigureSshAliasAsync(openCodex: true);
+    }
+
+    private Form CreateDirectSshDialog(bool codexOnly)
     {
         string device = _viewerHostBox.Text.Trim();
         var row = SelectedDirectEndpoint();
+        if (row?.ReplacedAtAddress == true) { row = null; device = ""; }
         var history = DirectSshHistory(device, row).ToList();
         string native = DirectHostSystem(row);
         var peer = row?.DirectoryDeviceId is { } knownId ? RelayRow(knownId)?.Tag as RelayOnlineDevice : null;
         bool hasWsl = peer?.WslDestinations.Count > 0;
         string name = row?.DisplayName ?? device;
-        var dialog = new Form { Text = name.Length == 0 ? "SSH 直连" : $"SSH 直连 · {name}", Font = Font, AutoScaleMode = AutoScaleMode.Dpi,
+        string title = codexOnly ? "远端 Codex 会话 · IP 直连" : "SSH 直连";
+        var dialog = new Form { Text = name.Length == 0 ? title : $"{title} · {name}", Font = Font, AutoScaleMode = AutoScaleMode.Dpi,
             StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false };
         var panel = new TableLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(14),
             ColumnCount = 1, RowCount = 0, GrowStyle = TableLayoutPanelGrowStyle.AddRows };
@@ -90,7 +144,7 @@ public sealed partial class MainForm
                 preference.Target.Username));
         var terminal = new Button { Text = "打开终端", AutoSize = true };
         var editor = new Button { Text = "用 VS Code 打开", AutoSize = true };
-        var codex = new Button { Text = "Codex 会话", AutoSize = true };
+        var codex = new Button { Text = codexOnly ? "打开 Codex 会话" : "Codex 会话", AutoSize = true };
         bool? displayed = null;
         bool IsWsl() => system.SelectedIndex == 1;
         string TargetLabel() => IsWsl() ? "WSL" : system.SelectedItem?.ToString() ?? native;
@@ -152,7 +206,7 @@ public sealed partial class MainForm
             {
                 if (generation != _relayConfigurationGeneration || !SelectRelaySshTarget(id, systemId))
                 { hint.Text = "中继上的目标已变化，请刷新设备后再选择。"; return; }
-                dialog.DialogResult = DialogResult.Cancel;
+                dialog.DialogResult = codexOnly ? DialogResult.Yes : DialogResult.Cancel;
             }
             void UpdateLink()
             {
@@ -211,8 +265,10 @@ public sealed partial class MainForm
             catch (Exception ex) when (ex is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
             { hint.Text = ex.Message; }
         };
+        // Keep all buttons parented so that the dialog also disposes the hidden actions.
+        terminal.Visible = editor.Visible = !codexOnly;
         actions.Controls.AddRange([terminal, editor, codex, cancel]); ConfigureWrappingDialogActions(actions);
-        dialog.Controls.Add(panel); dialog.Controls.Add(actions); dialog.AcceptButton = terminal; dialog.CancelButton = cancel;
+        dialog.Controls.Add(panel); dialog.Controls.Add(actions); dialog.AcceptButton = codexOnly ? codex : terminal; dialog.CancelButton = cancel;
         ResponsiveWindowLayout.ConfigureDialog(dialog, new Size(560, 460), new Size(340, 310));
         return dialog;
     }

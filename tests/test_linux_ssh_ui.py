@@ -86,6 +86,33 @@ class SshUiTests(unittest.TestCase):
         self.ui._show_relay_directory([device])
         self.assertEqual(guest, self.ui._selected_ssh_system(device)["deviceId"])
 
+    def test_header_opens_selected_codex_route_and_rechecks_list(self):
+        guest = "b060ccda-3207-4000-802d-ec333445448d"
+        target = dict(self.target(["ssh"]), platform="Windows", sshTargets=[dict(id=guest, name="Ubuntu")])
+        self.ui._show_relay_directory([target])
+        header = next(w for w in self.root.winfo_children() if "remote_codex_sessions" in w.children)
+        button = header.children["remote_codex_sessions"]
+        for index in range(3):
+            self.ui.main_notebook.select(index)
+            self.root.update()
+            self.assertTrue(button.winfo_ismapped())
+        routes = self.root.nametowidget(button.cget("menu"))
+        with mock.patch.object(self.ui, "_open_direct_ssh") as open_direct:
+            routes.invoke(0)
+            open_direct.assert_called_once_with(codex_only=True)
+        peers = self.root.nametowidget(routes.entrycget(1, "menu"))
+        self.ui._populate_codex_relay_menu(peers)
+        self.assertEqual(["Owned target · Windows 原生", "Owned target · WSL · Ubuntu"],
+                         [peers.entrycget(i, "label") for i in (0, 1)])
+        with mock.patch.object(self.ui, "_configure_terminal_ssh_alias") as open_codex:
+            peers.invoke(1)
+            open_codex.assert_called_once_with(open_codex=True)
+            self.assertEqual(guest, self.ui._selected_ssh_system(target)["deviceId"])
+            self.ui._show_relay_directory([])
+            peers.invoke(1)
+            open_codex.assert_called_once()
+            self.assertIn("中继设备已变化", self.ui.relay_status.cget("text"))
+
     def test_terminal_advanced_actions_are_collapsed_by_default(self):
         self.target(["ssh"])
         self.assertEqual("打开终端", self.ui.relay_ssh_button.cget("text"))
