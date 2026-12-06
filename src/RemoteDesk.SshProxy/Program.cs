@@ -6,6 +6,13 @@ internal static class Program
     {
         using var stop = new CancellationTokenSource();
         Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; stop.Cancel(); };
+        if (args.FirstOrDefault() is "--codex" or "--codex-direct")
+        {
+            try { await CodexPanel.OpenAsync(args, stop.Token); return 0; }
+            catch (OperationCanceledException) { return 1; }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            { Console.Error.WriteLine("Codex 会话无法打开。 " + ex.Message); return 1; }
+        }
         if (args.FirstOrDefault() is "--pair" or "--pair-direct")
         {
             int status = 0;

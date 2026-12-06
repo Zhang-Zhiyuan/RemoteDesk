@@ -42,8 +42,8 @@ final class AndroidDirectSshDialog {
             fill.run();
         });
         ScrollView scroll = new ScrollView(activity); scroll.addView(form);
-        AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("SSH 直连").setView(scroll)
-            .setPositiveButton("打开终端", null).setNegativeButton("取消", null).create();
+        AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("SSH / Codex 直连").setView(scroll)
+            .setPositiveButton("下一步", null).setNegativeButton("取消", null).create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             try {
                 String entry = port.getText().toString().trim();

@@ -1,6 +1,8 @@
 package com.remotedesk.agent;
 
 import android.content.Context;
+import com.jcraft.jsch.Channel;
+import com.jcraft.jsch.ChannelExec;
 import com.jcraft.jsch.ChannelShell;
 import com.jcraft.jsch.HostKey;
 import com.jcraft.jsch.HostKeyRepository;
@@ -21,7 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLSocket;
 
-/** One user-started SSH shell; no retry, forwarding, exec channel, or desktop access. */
+/** One authenticated terminal or Codex app-server session. */
 final class AndroidSshConnection implements AutoCloseable {
     interface Listener {
         boolean confirmHostKey(String fingerprint) throws Exception;
@@ -34,18 +36,25 @@ final class AndroidSshConnection implements AutoCloseable {
     private final Context context;
     private final Listener listener;
     private final AndroidSshHostKeys hostKeys;
+    private final boolean codex;
+    boolean isCodexSession() { return codex; }
     private final AndroidRelayNetworkSelector.Dial dial = new AndroidRelayNetworkSelector.Dial();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ArrayBlockingQueue<byte[]> input = new ArrayBlockingQueue<>(16);
     private volatile Session session;
-    private volatile ChannelShell shell;
+    private volatile Channel channel;
     private volatile Thread writer;
     private volatile int columns = 80, rows = 24;
     private volatile boolean resizePending = true;
     private volatile String trustFailure;
 
     AndroidSshConnection(Context context, Listener listener) {
+        this(context, listener, false);
+    }
+
+    AndroidSshConnection(Context context, Listener listener, boolean codex) {
         this.context = context.getApplicationContext(); this.listener = listener;
+        this.codex = codex;
         hostKeys = new AndroidSshHostKeys(this.context);
     }
 
@@ -158,12 +167,20 @@ final class AndroidSshConnection implements AutoCloseable {
             checkOpen();
             session.setServerAliveInterval(15000);
             session.setServerAliveCountMax(2);
-            shell = (ChannelShell) session.openChannel("shell");
-            shell.setPty(true);
-            shell.setPtyType("xterm-256color", columns, rows, 0, 0);
-            InputStream output = shell.getInputStream();
-            OutputStream terminalInput = shell.getOutputStream();
-            shell.connect(15000);
+            if (codex) {
+                ChannelExec exec = (ChannelExec) session.openChannel("exec");
+                exec.setPty(false);
+                exec.setCommand(AndroidCodexView.command(context, session.getServerVersion()));
+                channel = exec;
+            } else {
+                ChannelShell shell = (ChannelShell) session.openChannel("shell");
+                shell.setPty(true);
+                shell.setPtyType("xterm-256color", columns, rows, 0, 0);
+                channel = shell;
+            }
+            InputStream output = channel.getInputStream();
+            OutputStream terminalInput = channel.getOutputStream();
+            channel.connect(15000);
             checkOpen();
             listener.status("SSH 已连接 · 独立通道，不接管桌面");
             writer = AndroidRelay.thread("SshInput", () -> writeInput(terminalInput));
@@ -172,7 +189,13 @@ final class AndroidSshConnection implements AutoCloseable {
             int count;
             while (!closed.get() && (count = output.read(buffer)) != -1)
                 if (count > 0) listener.output(Arrays.copyOf(buffer, count));
-            if (!closed.get()) listener.ended("SSH 会话已结束；不会自动重连或重放输入。");
+            if (!closed.get()) {
+                String message = "SSH 会话已结束；不会自动重连或重放输入。";
+                if (codex) message = channel.getExitStatus() == 127
+                    ? "SSH 已连接，但此系统账号找不到 Codex。请安装 Codex CLI 或 VS Code 的 Codex 扩展。"
+                    : "远端 Codex 已退出。请确认所选系统账号已安装 Codex 并已登录。";
+                listener.ended(message);
+            }
         } catch (Exception ex) {
             if (!closed.get()) listener.ended(trustFailure != null ? trustFailure :
                 ex instanceof AndroidRelay.IdentityFailure ? ex.getMessage() :
@@ -198,7 +221,7 @@ final class AndroidSshConnection implements AutoCloseable {
 
     boolean send(byte[] bytes) {
         synchronized (input) {
-            if (closed.get() || shell == null || !shell.isConnected() || bytes.length == 0 || bytes.length > 8192) return false;
+            if (closed.get() || channel == null || !channel.isConnected() || bytes.length == 0 || bytes.length > (codex ? 262145 : 8192)) return false;
             byte[] copy = bytes.clone();
             if (input.offer(copy)) return true; // Never let congested SSH block the UI/IME thread.
             Arrays.fill(copy, (byte) 0); return false;
@@ -210,7 +233,7 @@ final class AndroidSshConnection implements AutoCloseable {
             while (!closed.get()) {
                 if (resizePending) {
                     resizePending = false;
-                    shell.setPtySize(columns, rows, 0, 0);
+                    if (channel instanceof ChannelShell shell) shell.setPtySize(columns, rows, 0, 0);
                 }
                 byte[] bytes = input.poll(100, TimeUnit.MILLISECONDS);
                 if (bytes == null) continue;

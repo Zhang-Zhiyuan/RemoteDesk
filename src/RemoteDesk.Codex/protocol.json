@@ -1,0 +1,14 @@
+{
+  "initialize": ["clientInfo", "capabilities"],
+  "initialized": [],
+  "model/list": ["cursor", "limit"],
+  "thread/list": ["cursor", "limit", "archived", "sortKey", "sourceKinds", "modelProviders"],
+  "thread/read": ["threadId", "includeTurns"],
+  "thread/turns/list": ["threadId", "limit", "cursor", "sortDirection", "itemsView"],
+  "thread/start": ["cwd", "model"],
+  "thread/resume": ["threadId", "excludeTurns"],
+  "thread/unsubscribe": ["threadId"],
+  "thread/fork": ["threadId", "excludeTurns"],
+  "turn/start": ["threadId", "input", "model", "effort"],
+  "turn/interrupt": ["threadId", "turnId"]
+}

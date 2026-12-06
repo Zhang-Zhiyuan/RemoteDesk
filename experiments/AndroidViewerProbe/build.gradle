@@ -20,6 +20,7 @@ dependencies {
 
 def relayLoginAssets = tasks.register("prepareRelayLoginAssets", Copy) {
     from(file("../../scripts/relay/read_remotedesk_relay_config.py"))
+    from(file("../../src/RemoteDesk.Codex")) { into("codex") }
     into(layout.buildDirectory.dir("generated/relayLoginAssets"))
 }
 android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir("generated/relayLoginAssets"))

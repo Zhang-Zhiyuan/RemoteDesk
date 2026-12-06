@@ -11,6 +11,8 @@
     <InformationalVersion>$(Version)+remotedesk.$(RemoteDeskBuildStamp)</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <EmbeddedResource Include="..\RemoteDesk.Codex\*" LogicalName="RemoteDesk.Codex.%(Filename)%(Extension)" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
     <PackageReference Include="SSH.NET" Version="2026.0.0" />
     <Compile Include="..\RemoteDesk\SshCommandProfiles.cs" Link="Core\SshCommandProfiles.cs" />

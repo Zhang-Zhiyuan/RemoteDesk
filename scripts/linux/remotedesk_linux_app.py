@@ -6028,6 +6028,8 @@ class RemoteDeskLinuxApp:
         self.relay_ssh_button = ttk.Button(ssh_actions, text="打开终端", command=self._open_relay_ssh, state=tk.DISABLED)
         self.relay_editor_button = ttk.Button(ssh_actions, text="用 VS Code 打开",
             command=lambda: self._configure_terminal_ssh_alias(open_editor=True), state=tk.DISABLED)
+        self.relay_codex_button = ttk.Button(ssh_actions, text="Codex 会话",
+            command=lambda: self._configure_terminal_ssh_alias(open_codex=True), state=tk.DISABLED)
         self.relay_ssh_advanced = ttk.Frame(tab)
         def toggle_ssh_options():
             expanded = bool(self.relay_ssh_advanced.winfo_manager())
@@ -6037,7 +6039,7 @@ class RemoteDeskLinuxApp:
                 self.relay_ssh_advanced.pack(fill=tk.X, after=ssh_actions, pady=(4, 0))
             self.relay_ssh_more_button.configure(text="终端选项 ▸" if expanded else "收起选项 ▾")
         self.relay_ssh_more_button = ttk.Button(ssh_actions, text="终端选项 ▸", command=toggle_ssh_options)
-        self._wrap_action_buttons(ssh_actions, (self.relay_ssh_button, self.relay_editor_button, self.relay_ssh_more_button))
+        self._wrap_action_buttons(ssh_actions, (self.relay_ssh_button, self.relay_editor_button, self.relay_codex_button, self.relay_ssh_more_button))
         self.relay_ssh_settings_button = ttk.Button(self.relay_ssh_advanced, text="换账号连接…",
             command=lambda: self._open_relay_ssh(configure=True, force_new=True), state=tk.DISABLED)
         self.relay_ssh_settings_button.pack(anchor=tk.W, pady=(8, 0))
@@ -6466,6 +6468,8 @@ class RemoteDeskLinuxApp:
                  and "ssh" in target.get("services", [])),
                 ("relay_editor_button", getattr(self, "ssh_alias_pending", None) is None and target is not None
                  and target.get("sshTunneling") is True and "ssh" in target.get("services", [])),
+                ("relay_codex_button", getattr(self, "ssh_alias_pending", None) is None and ssh_target is not None
+                 and ssh_target.get("sshTunneling") is True and "ssh" in ssh_target.get("services", [])),
                 ("relay_ssh_pair_button", getattr(self, "ssh_alias_pending", None) is None and ssh_target is not None
                  and (ssh_target.get("platform") == "Linux" or ssh_target["deviceId"] != target["deviceId"])
                  and ssh_target.get("sshTunneling") is True and "ssh" in ssh_target.get("services", [])),
@@ -6778,7 +6782,7 @@ class RemoteDeskLinuxApp:
                 dialog.result = ssh_terminal.validate_alias(dialog.alias.get())
         return AliasDialog(self.root, "移除终端 SSH 别名" if remove else "配置终端 SSH 别名").result
 
-    def _configure_terminal_ssh_alias(self, *, open_editor=False, pair_key=False):
+    def _configure_terminal_ssh_alias(self, *, open_editor=False, pair_key=False, open_codex=False):
         if self.ssh_alias_pending is not None:
             self._cancel_ssh_alias_verification()
             self.relay_status.config(text="已取消 SSH 别名验证；未更改现有别名或设备密钥。")
@@ -6795,11 +6799,15 @@ class RemoteDeskLinuxApp:
         if pair_key and target.get("platform") != "Linux" and target["deviceId"] == parent["deviceId"]:
             self.relay_status.config(text="请选择 Linux 设备或 WSL 发行版。")
             return
-        if open_editor or pair_key:
+        system = "linux" if target["deviceId"] != parent["deviceId"] else {"Windows": "windows", "Linux": "linux"}.get(target.get("platform"), "auto")
+        quick = open_editor or pair_key or open_codex
+        if quick:
             try:
                 existing = ssh_terminal.editor_alias(options)
                 if existing:
-                    if pair_key:
+                    if open_codex:
+                        ssh_terminal.open_codex(existing, system)
+                    elif pair_key:
                         ssh_terminal.open_key_pairing(existing, options)
                         self.relay_status.config(text=f"正在终端检查 {existing} 的免密登录。")
                     else:
@@ -6813,7 +6821,7 @@ class RemoteDeskLinuxApp:
             self.relay_status.config(text="请填写所选设备的设备密钥；别名仅引用本用户加密保存的设备密钥。")
             return
         suggested = target["machineName"] if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", target["machineName"]) else "rd-" + options.device_id[:8]
-        alias = ("rd-" + suggested[:61] if not suggested.startswith("rd-") else suggested) if open_editor or pair_key else self._ask_terminal_alias(initial=suggested)
+        alias = ("rd-" + suggested[:61] if not suggested.startswith("rd-") else suggested) if quick else self._ask_terminal_alias(initial=suggested)
         if not alias or self.closing or current != self.relay_options:
             return
         try:
@@ -6835,7 +6843,7 @@ class RemoteDeskLinuxApp:
             lambda verified: put_ui_event(events, "ssh_alias_verified", (token, verified)))
         self.ssh_alias_pending = dict(token=token, current=current, generation=self.relay_setup_generation,
             alias=alias, username=username.strip(), options=options, key=key, identity_file=identity_file or None, operation=operation,
-            open_editor=open_editor, pair_key=pair_key)
+            open_editor=open_editor, pair_key=pair_key, codex_system=system if open_codex else None)
         self.relay_ssh_alias_button.configure(text="取消 SSH 别名验证", state=tk.NORMAL)
         self.relay_status.config(text="正在验证中继与目标 SSH 设备门禁（最多 20 秒）；再次点击可取消，尚未保存配置。")
         operation.start()
@@ -6875,7 +6883,12 @@ class RemoteDeskLinuxApp:
             pending["key"] = ""
         self.relay_status.config(text=f"已配置：ssh {pending['alias']}。系统 SSH 负责登录和主机身份验证；不需要 GUI 保持运行。" +
                                  (" 原配置备份：" + result["backup"] if result["backup"] else ""))
-        if pending.get("open_editor"):
+        if pending.get("codex_system"):
+            try:
+                ssh_terminal.open_codex(pending["alias"], pending["codex_system"])
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Codex 会话", str(error), parent=self.root)
+        elif pending.get("open_editor"):
             self._launch_ssh_editor(pending["alias"])
         elif pending.get("pair_key"):
             try:
@@ -7562,7 +7575,7 @@ class RemoteDeskLinuxApp:
         text_frame.columnconfigure(0, weight=1)
         self.main_text_controls = (text_entry, send_text_button, tk.StringVar(text_frame))
         self._update_viewer_text_controls()
-        direct_ssh = ttk.Button(buttons, text="SSH 直连…", command=self._open_direct_ssh)
+        direct_ssh = ttk.Button(buttons, text="SSH / Codex 直连…", command=self._open_direct_ssh)
         viewer_actions = (
             self.connect_button,
             direct_ssh,
@@ -7601,7 +7614,7 @@ class RemoteDeskLinuxApp:
         system = tk.StringVar(window, history[0][1] if history else "主机系统")
         host, port, user = (tk.StringVar(window) for _ in range(3))
         ttk.Label(form, text="目标系统").grid(row=0, column=0, sticky=tk.W)
-        picker = ttk.Combobox(form, textvariable=system, state="readonly", width=10, values=("主机系统", "WSL"))
+        picker = ttk.Combobox(form, textvariable=system, state="readonly", width=10, values=("主机系统", "Linux", "Windows", "WSL"))
         picker.grid(row=0, column=1, sticky=tk.EW)
         self._row_entry(form, 1, "SSH 主机 / IP", host)
         self._row_entry(form, 2, "SSH 端口", port)
@@ -7621,7 +7634,7 @@ class RemoteDeskLinuxApp:
                            else "端口和账号可留空使用 SSH 配置。默认端口为 22。")
         picker.bind("<<ComboboxSelected>>", select)
         select()
-        def launch(editor=False, pair_key=False):
+        def launch(editor=False, pair_key=False, codex=False):
             try:
                 target = ssh_terminal.DirectTarget.parse(host.get(), port.get(), user.get())
                 if system.get() == "WSL" and not target.port and target.host.casefold() == device.casefold():
@@ -7630,7 +7643,10 @@ class RemoteDeskLinuxApp:
                     ssh_terminal.open_key_pairing(target)
                     hint.configure(text="请在打开的终端查看公钥登录检查结果。")
                     return
-                ssh_terminal.open_direct(target, editor)
+                if codex:
+                    ssh_terminal.open_codex(target, {"Windows": "windows", "WSL": "linux", "Linux": "linux"}.get(system.get(), "auto"))
+                else:
+                    ssh_terminal.open_direct(target, editor)
             except (OSError, ValueError) as error:
                 hint.configure(text=str(error))
                 return
@@ -7645,6 +7661,7 @@ class RemoteDeskLinuxApp:
         self._wrap_action_buttons(actions, (
             ttk.Button(actions, text="打开终端", command=launch),
             ttk.Button(actions, text="用 VS Code 打开", command=lambda: launch(True)),
+            ttk.Button(actions, text="Codex 会话", command=lambda: launch(codex=True)),
             ttk.Button(actions, text="Linux / WSL 免密登录…", command=lambda: launch(pair_key=True)),
             ttk.Button(actions, text="取消", command=window.destroy)))
         window.bind("<Escape>", lambda _: window.destroy())

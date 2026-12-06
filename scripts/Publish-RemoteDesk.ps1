@@ -1247,6 +1247,8 @@ function New-LinuxSelfContainedRuntime {
     Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_linux_ssh.py") -Destination (Join-Path $Staging "app\remotedesk_linux_ssh.py") -Force
     Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_ssh_lan.py") -Destination (Join-Path $Staging "app\remotedesk_ssh_lan.py") -Force
     Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_ssh_endpoint.py") -Destination (Join-Path $Staging "app\remotedesk_ssh_endpoint.py") -Force
+    Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_codex.py") -Destination (Join-Path $Staging "app\remotedesk_codex.py") -Force
+    Copy-Item -LiteralPath (Join-Path $Root "src\RemoteDesk.Codex") -Destination (Join-Path $Staging "app\codex") -Recurse -Force
     foreach ($name in 'remotedesk_ssh_pair.py', 'remotedesk_authorize_key.py') {
         Copy-Item -LiteralPath (Join-Path $Root "scripts/linux/$name") -Destination (Join-Path $Staging "app/$name") -Force
     }

@@ -34,10 +34,10 @@ public sealed partial class MainForm
         var row = SelectedDirectEndpoint();
         bool wsl = MayChooseWsl(row) && DirectSshHistory(_viewerHostBox.Text.Trim(), row).FirstOrDefault()?.Wsl == true;
         string label = wsl ? "WSL" : row?.KnownPlatform is null or "" or RemoteDevicePlatforms.Unknown ? "选择系统" : DirectHostSystem(row);
-        _directSshButton.Text = $"SSH · {label}…";
+        _directSshButton.Text = $"SSH / Codex · {label}…";
         _directSshButton.Enabled = row?.ReplacedAtAddress != true;
         string hint = row?.ReplacedAtAddress == true ? "此地址已由另一设备使用。请选择正在监听的设备。" :
-            "选择 SSH 目标系统，核对直连地址和端口，然后打开终端或 VS Code。";
+            "选择目标系统并打开终端、VS Code 或 Codex 会话。";
         if (_toolTip.GetToolTip(_directSshButton) != hint) SetToolTip(_directSshButton, hint);
     }
 
@@ -69,6 +69,8 @@ public sealed partial class MainForm
         var system = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         system.Items.Add(native);
         if (MayChooseWsl(row)) system.Items.Add("WSL（Linux 子系统）");
+        if (row?.KnownPlatform is null or "" or RemoteDevicePlatforms.Unknown)
+            system.Items.AddRange(["Windows 原生", "Linux"]);
         var host = new TextBox { MaxLength = 253 };
         var port = new TextBox { MaxLength = 5, PlaceholderText = "留空使用 SSH 配置，通常为 22" };
         var user = new TextBox { MaxLength = 128, PlaceholderText = "留空使用 SSH 配置" };
@@ -88,9 +90,10 @@ public sealed partial class MainForm
                 preference.Target.Username));
         var terminal = new Button { Text = "打开终端", AutoSize = true };
         var editor = new Button { Text = "用 VS Code 打开", AutoSize = true };
+        var codex = new Button { Text = "Codex 会话", AutoSize = true };
         bool? displayed = null;
         bool IsWsl() => system.SelectedIndex == 1;
-        string TargetLabel() => IsWsl() ? "WSL" : native;
+        string TargetLabel() => IsWsl() ? "WSL" : system.SelectedItem?.ToString() ?? native;
         string EndpointText() => string.IsNullOrWhiteSpace(port.Text)
             ? $"{host.Text.Trim()}（端口由 SSH 配置决定，默认 22）"
             : int.TryParse(port.Text, out int number) && number is > 0 and <= 65535
@@ -117,11 +120,11 @@ public sealed partial class MainForm
             try
             {
                 ValidateDirectSshSystem(IsWsl(), DirectSshTarget.Create(host.Text, port.Text, user.Text), device, row?.WindowsSshPort, hasWsl);
-                terminal.Enabled = editor.Enabled = pair.Enabled = true;
+                terminal.Enabled = editor.Enabled = codex.Enabled = pair.Enabled = true;
             }
             catch (ArgumentException error)
             {
-                terminal.Enabled = editor.Enabled = pair.Enabled = false;
+                terminal.Enabled = editor.Enabled = codex.Enabled = pair.Enabled = false;
                 if (!string.IsNullOrWhiteSpace(host.Text)) hint.Text = error.Message;
             }
         }
@@ -172,14 +175,16 @@ public sealed partial class MainForm
         }
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom, WrapContents = true, Padding = new Padding(8) };
         var cancel = new Button { Text = "取消", AutoSize = true, DialogResult = DialogResult.Cancel };
-        void Launch(bool useEditor)
+        void Launch(bool useEditor, bool openCodex = false)
         {
             try
             {
                 var target = DirectSshTarget.Create(host.Text, port.Text, user.Text);
                 bool wsl = IsWsl();
                 ValidateDirectSshSystem(wsl, target, device, row?.WindowsSshPort, hasWsl);
-                DesktopUserLaunch.OpenDirectSsh(target, useEditor);
+                if (openCodex) DesktopUserLaunch.OpenDirectCodex(target, TargetLabel() switch {
+                    "WSL" or "Linux" => RemoteDevicePlatforms.Linux, "Windows 原生" => RemoteDevicePlatforms.Windows, _ => row?.KnownPlatform });
+                else DesktopUserLaunch.OpenDirectSsh(target, useEditor);
                 var entry = new DirectSshPreference(device.Length == 0 ? target.Host : device, wsl, target)
                 { DeviceId = row?.DirectoryDeviceId, UseReportedPort = !wsl && target.Port is > 0 && target.Port == row?.WindowsSshPort && DirectSshTarget.SameHost(target.Host, device) };
                 _settings.Viewer.DirectSshTargets = _settings.Viewer.DirectSshTargets.Prepend(entry)
@@ -187,12 +192,13 @@ public sealed partial class MainForm
                 if (device.Length == 0) _viewerHostBox.Text = target.Host;
                 TrySaveSettings();
                 UpdateDirectSshButton();
-                SetViewerStatus($"已请求{(useEditor ? " VS Code " : "终端")}直连 {TargetLabel()} · {EndpointText()}。", SuccessTextColor);
+                SetViewerStatus($"已请求{(openCodex ? " Codex 会话" : useEditor ? " VS Code " : "终端")}直连 {TargetLabel()} · {EndpointText()}。", SuccessTextColor);
                 dialog.DialogResult = DialogResult.OK;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException) { hint.Text = ex.Message; }
         }
         terminal.Click += (_, _) => Launch(false); editor.Click += (_, _) => Launch(true);
+        codex.Click += (_, _) => Launch(false, openCodex: true);
         pair.LinkClicked += (_, _) =>
         {
             try
@@ -205,7 +211,7 @@ public sealed partial class MainForm
             catch (Exception ex) when (ex is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
             { hint.Text = ex.Message; }
         };
-        actions.Controls.AddRange([terminal, editor, cancel]); ConfigureWrappingDialogActions(actions);
+        actions.Controls.AddRange([terminal, editor, codex, cancel]); ConfigureWrappingDialogActions(actions);
         dialog.Controls.Add(panel); dialog.Controls.Add(actions); dialog.AcceptButton = terminal; dialog.CancelButton = cancel;
         ResponsiveWindowLayout.ConfigureDialog(dialog, new Size(560, 460), new Size(340, 310));
         return dialog;

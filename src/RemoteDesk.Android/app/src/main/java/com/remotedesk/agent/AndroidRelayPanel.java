@@ -513,7 +513,7 @@ final class AndroidRelayPanel extends LinearLayout {
     private void addDeviceRow(AndroidRelay.Options options, AndroidRelay.Device device, int generation) {
         boolean local = device.deviceId.equals(deviceId);
         String action = local ? "本机" : device.desktopAvailable ? (device.busy ? "桌面使用中 · 可接管" : "连接桌面")
-            : device.sshAvailable ? "打开 SSH 终端" : "远程桌面与 SSH 均未开启";
+            : device.sshAvailable ? "打开 SSH / Codex" : "远程桌面与 SSH 均未开启";
         LinearLayout row = new LinearLayout(getContext());
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
         row.setBackground(AndroidUiTheme.shape(getContext(), AndroidUiTheme.SURFACE_MUTED, 12, AndroidUiTheme.BORDER, 1));
@@ -536,7 +536,7 @@ final class AndroidRelayPanel extends LinearLayout {
         if (!local && device.sshAvailable && device.desktopAvailable) {
             Button ssh = button("SSH", false);
             AndroidUiTheme.styleInlineAction(getContext(), ssh, true);
-            ssh.setContentDescription("SSH 终端 · " + device.name);
+            ssh.setContentDescription("SSH 终端或 Codex 会话 · " + device.name);
             ssh.setMinimumWidth(AndroidDisplay.dp(getContext(), 48));
             ssh.setMinWidth(AndroidDisplay.dp(getContext(), 48));
             ssh.setOnClickListener(v -> { if (current.getAsBoolean()) openSshSystem(options, device, generation); });
@@ -547,6 +547,10 @@ final class AndroidRelayPanel extends LinearLayout {
             android.widget.PopupMenu menu = new android.widget.PopupMenu(getContext(), more);
             deviceMenu = menu;
             menu.setOnDismissListener(closedMenu -> { if (deviceMenu == closedMenu) deviceMenu = null; });
+            if (!local && device.sshAvailable) menu.getMenu().add("SSH / Codex 会话…").setOnMenuItemClickListener(m -> {
+                if (current.getAsBoolean()) openSshSystem(options, device, generation);
+                return true;
+            });
             if (!local && device.desktopAvailable) menu.getMenu().add("更换设备密钥并连接").setOnMenuItemClickListener(m -> {
                 if (current.getAsBoolean()) connectTarget.connect(options.target(device.deviceId), device.name, true);
                 return true;

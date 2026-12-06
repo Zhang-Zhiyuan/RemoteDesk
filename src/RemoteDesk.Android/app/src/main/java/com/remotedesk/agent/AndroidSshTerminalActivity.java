@@ -44,6 +44,7 @@ public final class AndroidSshTerminalActivity extends Activity {
     private EditText username, password, deviceKey;
     private Button connect, ctrl;
     private WebView terminal;
+    private AndroidCodexView codexView;
     private volatile AndroidSshConnection connection;
     private volatile boolean destroyed;
     private boolean pageReady;
@@ -183,8 +184,9 @@ public final class AndroidSshTerminalActivity extends Activity {
         advanced.addView(button("查看 / 管理主机身份", v -> showHostIdentity()));
         loginScroll.addView(form); loginPanel.addView(loginScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout loginActions = new LinearLayout(this); loginActions.setPadding(pad, 0, pad, pad);
-        connect = button("连接终端", v -> startConnection()); connect.setEnabled(false);
+        connect = button("连接终端", v -> startConnection(false)); connect.setEnabled(false);
         loginActions.addView(connect, new LinearLayout.LayoutParams(0, -2, 1));
+        loginActions.addView(button("Codex 会话", v -> startConnection(true)), new LinearLayout.LayoutParams(0, -2, 1));
         Button back = button("返回", v -> finish()); loginActions.addView(back, new LinearLayout.LayoutParams(0, -2, 1));
         loginPanel.addView(loginActions); root.addView(loginPanel, new LinearLayout.LayoutParams(-1, 0, 1));
         terminalPanel = new LinearLayout(this); terminalPanel.setOrientation(LinearLayout.VERTICAL);
@@ -263,20 +265,27 @@ public final class AndroidSshTerminalActivity extends Activity {
                 return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
             }
             @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                disconnect("终端显示进程已退出，SSH 已安全断开。请返回在线列表重新打开。");
-                pageReady = false; connect.setEnabled(false); return true;
+                terminalUnavailable("终端显示进程已退出，请重新打开 SSH 终端。");
+                if (view.getParent() instanceof android.view.ViewGroup parent) parent.removeView(view);
+                view.destroy();
+                if (terminal == view) terminal = null;
+                return true;
             }
         });
     }
 
     private void terminalUnavailable() {
-        disconnect("终端组件加载失败或系统 WebView 过旧。请更新/启用 Android System WebView 后重新打开；未建立可用终端。");
-        pageReady = false;
-        if (connect != null) connect.setEnabled(false);
+        terminalUnavailable("终端组件加载失败，请更新或启用 Android System WebView 后重新打开。");
     }
 
-    private void startConnection() {
-        if (connection != null || !pageReady || identityBusy) return;
+    private void terminalUnavailable(String note) {
+        pageReady = false;
+        if (connect != null) connect.setEnabled(false);
+        if (!destroyed && codexView == null) disconnect(note);
+    }
+
+    private void startConnection(boolean asCodex) {
+        if (connection != null || (!asCodex && !pageReady) || identityBusy) return;
         if (direct == null) try {
             AndroidRelay.Options saved = AndroidRelaySettings.load(this);
             if (saved == null || !saved.tlsCertificateSha256.equals(target.tlsCertificateSha256))
@@ -311,8 +320,23 @@ public final class AndroidSshTerminalActivity extends Activity {
         ++selectionGeneration; // A pending provider read must not replace the chosen authentication mode.
         final int sessionGeneration = ++inputGeneration;
         password.setText(""); deviceKey.setText("");
-        loginPanel.setVisibility(View.GONE); terminalPanel.setVisibility(View.VISIBLE);
         final AndroidSshConnection[] owner = new AndroidSshConnection[1];
+        if (asCodex) {
+            try {
+                codexView = new AndroidCodexView(this, new AndroidCodexView.Callbacks() {
+                    public boolean send(byte[] bytes) {
+                        AndroidSshConnection current = connection;
+                        return current != null && current == owner[0] && current.send(bytes);
+                    }
+                    public void ack(int seq) { if (connection == owner[0] && seq == outputSequence && outputWait != null) outputWait.countDown(); }
+                    public void close(String note) { if (connection == owner[0]) disconnect(note); }
+                });
+                root.addView(codexView.web, new LinearLayout.LayoutParams(-1, 0, 1));
+            } catch (IOException | org.json.JSONException | RuntimeException ex) {
+                Arrays.fill(secret, (byte)0); disconnect("Codex 会话组件无法加载。请检查应用安装和 Android System WebView。"); return;
+            }
+        }
+        loginPanel.setVisibility(View.GONE); terminalPanel.setVisibility(asCodex ? View.GONE : View.VISIBLE);
         AndroidSshConnection next = new AndroidSshConnection(this, new AndroidSshConnection.Listener() {
             private boolean current() { return !destroyed && connection == owner[0]; }
             @Override public boolean confirmHostKey(String fingerprint) throws Exception {
@@ -333,9 +357,11 @@ public final class AndroidSshTerminalActivity extends Activity {
                 return completed && accepted.get() && current();
             }
             @Override public void status(String text) { ui.post(() -> { if (current()) {
-                status.setText(text); terminal.evaluateJavascript("sshEnabled(" + text.startsWith("SSH 已连接") + "," + sessionGeneration + ")", null);
+                status.setText(text);
+                if (!asCodex) terminal.evaluateJavascript("sshEnabled(" + text.startsWith("SSH 已连接") + "," + sessionGeneration + ")", null);
                 if (text.startsWith("SSH 已连接")) {
                     sshConnected = true;
+                    if (codexView != null) codexView.connected(user + "@" + deviceName);
                     android.content.SharedPreferences accounts = getSharedPreferences("ssh_target_accounts", MODE_PRIVATE);
                     String alias = hostAlias();
                     if (accounts.contains(alias) || accounts.getAll().size() < 256) accounts.edit().putString(alias, user).apply();
@@ -368,7 +394,7 @@ public final class AndroidSshTerminalActivity extends Activity {
                 ui.post(() -> { if (current() && outputWait == wait) pendingOutput = null; });
             }
             @Override public void ended(String text) { ui.post(() -> { if (current()) disconnect(text); }); }
-        });
+        }, asCodex);
         // Listener callbacks must be fenced to the exact session, never a later retry.
         owner[0] = next;
         connection = next;
@@ -379,8 +405,9 @@ public final class AndroidSshTerminalActivity extends Activity {
     }
 
     private void displayPendingOutput() {
-        if (foreground && pageReady && !destroyed && pendingOutput != null && outputWait != null && outputWait.getCount() != 0)
-            terminal.evaluateJavascript("sshOutput('" + pendingOutput + "'," + pendingSequence + ")", null);
+        if (!foreground || destroyed || pendingOutput == null || outputWait == null || outputWait.getCount() == 0) return;
+        if (codexView != null) codexView.output(pendingOutput, pendingSequence);
+        else if (pageReady) terminal.evaluateJavascript("sshOutput('" + pendingOutput + "'," + pendingSequence + ")", null);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -397,7 +424,7 @@ public final class AndroidSshTerminalActivity extends Activity {
                 if (!AndroidRelaySettings.sameSshLogin(target, saved)) disconnect("服务器登录已变化，SSH 已断开。");
             } catch (Exception ex) { disconnect("无法确认服务器登录，SSH 已断开。"); }
         }
-        if (terminal != null && pageReady) terminal.evaluateJavascript("sshEnabled(" + sshConnected + "," + inputGeneration + ")", null);
+        if (codexView == null && terminal != null && pageReady) terminal.evaluateJavascript("sshEnabled(" + sshConnected + "," + inputGeneration + ")", null);
         displayPendingOutput();
     }
 
@@ -471,21 +498,21 @@ public final class AndroidSshTerminalActivity extends Activity {
 
     private final class Bridge {
         @JavascriptInterface public void unavailable() { ui.post(() -> { if (!destroyed) terminalUnavailable(); }); }
-        @JavascriptInterface public void ready() { ui.post(() -> { if (!destroyed) { pageReady = true; connect.setEnabled(true); } }); }
+        @JavascriptInterface public void ready() { ui.post(() -> { if (!destroyed && terminal != null) { pageReady = true; connect.setEnabled(!identityBusy); } }); }
         @JavascriptInterface public void input(String text, int generation) {
             AndroidSshConnection current = connection;
-            if (!foreground || current == null || generation != inputGeneration || text == null || text.isEmpty()) return;
+            if (!foreground || current == null || current.isCodexSession() || generation != inputGeneration || text == null || text.isEmpty()) return;
             if (text.length() > 8192) { ui.post(() -> { if (connection == current) disconnect("SSH 输入过长，未发送；会话已断开。"); }); return; }
             byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
             boolean sent = bytes.length <= 8192 && current.send(bytes);
             Arrays.fill(bytes, (byte) 0);
             if (!sent) ui.post(() -> { if (connection == current) disconnect("SSH 输入未发送（未就绪或队列已满）；为避免缺字误执行，会话已断开。"); });
         }
-        @JavascriptInterface public void resize(int cols, int rows) { AndroidSshConnection current = connection; if (current != null) current.resize(cols, rows); }
+        @JavascriptInterface public void resize(int cols, int rows) { AndroidSshConnection current = connection; if (current != null && !current.isCodexSession()) current.resize(cols, rows); }
         @JavascriptInterface public void ack(int sequence) { ui.post(() -> {
             // Sequence and latch are a pair; compare them on the same thread
             // that publishes the next chunk, including after reconnect.
-            if (sequence == outputSequence && outputWait != null) outputWait.countDown();
+            if (codexView == null && sequence == outputSequence && outputWait != null) outputWait.countDown();
         }); }
         @JavascriptInterface public void ctrl(boolean enabled) { ui.post(() -> { if (!destroyed) ctrl.setText(enabled ? "Ctrl ✓" : "Ctrl"); }); }
         @JavascriptInterface public void copy(String text) { ui.post(() -> {
@@ -525,6 +552,7 @@ public final class AndroidSshTerminalActivity extends Activity {
 
     private void disconnect(String message) {
         AndroidSshConnection current = connection; connection = null;
+        if (codexView != null) { codexView.destroy(); codexView = null; }
         sshConnected = false; pendingOutput = null;
         String previous = keepAliveId; keepAliveId = null;
         if (previous != null) AndroidSshKeepAliveService.release(this, previous);

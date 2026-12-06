@@ -69,6 +69,17 @@ internal static class DesktopUserLaunch
     internal static void PairSshKey(string helper, Guid profile) =>
         Open(helper, "--pair " + profile.ToString("D"));
 
+    internal static void OpenCodex(string helper, Guid profile, string platform) =>
+        Open(helper, $"--codex {profile:D} {CodexSystem(platform)}");
+
+    internal static void OpenDirectCodex(DirectSshTarget target, string? platform) =>
+        Open(SshProxyDeployment.EnsureInstalled(), $"--codex-direct {target.Host} {target.Port?.ToString() ?? "-"} {(target.Username.Length == 0 ? "-" : target.Username)} {CodexSystem(platform)}");
+
+    private static string CodexSystem(string? platform) => platform switch
+    {
+        RemoteDevicePlatforms.Windows => "windows", RemoteDevicePlatforms.Linux => "linux", _ => "auto"
+    };
+
     internal static void PairDirectSshKey(DirectSshTarget target) =>
         Open(SshProxyDeployment.EnsureInstalled(), $"--pair-direct {target.Host} {target.Port?.ToString() ?? "-"} {(target.Username.Length == 0 ? "-" : target.Username)}");
 

@@ -30,10 +30,11 @@ try {
         "remotedesk_linux_dependencies.py", "remotedesk_linux_relay.py", "remotedesk_linux_relay_login.py", "remotedesk_protocol_probe.py",
         "remotedesk_linux_startup.py", "remotedesk_linux_devices.py", "remotedesk_linux_device_panel.py",
         "remotedesk_linux_control_notice.py", "remotedesk_linux_transfers.py", "remotedesk_linux_ssh.py", "remotedesk_ssh_lan.py", "remotedesk_ssh_endpoint.py",
-        "remotedesk_ssh_pair.py", "remotedesk_authorize_key.py", "remotedesk_linux_update.py")) {
+        "remotedesk_ssh_pair.py", "remotedesk_authorize_key.py", "remotedesk_codex.py", "remotedesk_linux_update.py")) {
         Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/linux/$name") -Destination (Join-Path $staging "app/$name")
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/relay/read_remotedesk_relay_config.py') -Destination (Join-Path $staging 'app/read_remotedesk_relay_config.py')
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'src/RemoteDesk.Codex') -Destination (Join-Path $staging 'app/codex') -Recurse
     Copy-Item -LiteralPath (Join-Path $repoRoot "src/RemoteDesk/Assets/RemoteDesk.png") -Destination (Join-Path $staging "app/RemoteDesk.png")
     Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/linux/remotedesk-linux-app") -Destination $staging
     Copy-Item -LiteralPath (Join-Path $repoRoot "src/RemoteDesk.Android/app/src/main/assets/fleet-publisher.cer") -Destination (Join-Path $staging "app")

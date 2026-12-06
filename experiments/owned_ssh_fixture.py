@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 
-async def run(output, key_type="rsa", allow_forwarding=False, desktop=False):
+async def run(output, key_type="rsa", allow_forwarding=False, desktop=False, *, codex_home=None):
     if desktop and (os.environ.get("REMOTEDESK_ISOLATED_XVFB") != "1" or not os.environ.get("DISPLAY")
                     or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("WAYLAND_SOCKET")):
         raise RuntimeError("Desktop fixture requires explicitly owned xvfb-run with Wayland unset")
@@ -58,6 +58,7 @@ async def run(output, key_type="rsa", allow_forwarding=False, desktop=False):
             "PubkeyAuthentication yes", "UsePAM no", "StrictModes no", "PermitRootLogin no",
             f"AllowUsers {getpass.getuser()}", "AllowTcpForwarding " + ("yes" if allow_forwarding else "no"), "AllowAgentForwarding no", "X11Forwarding no",
             "Subsystem sftp internal-sftp",
+            *([f'SetEnv "CODEX_HOME={codex_home}"'] if codex_home else []),
             "PermitTunnel no", "LogLevel VERBOSE", "MaxSessions 4", "PrintMotd no", "PrintLastLog no", ""]))
         with (output / "sshd.log").open("w") as sshd_log:
             process = subprocess.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", str(sshd_config)], stdout=sshd_log, stderr=subprocess.STDOUT)

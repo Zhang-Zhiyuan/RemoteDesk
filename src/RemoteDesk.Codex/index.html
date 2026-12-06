@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>远端 Codex · RemoteDesk</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><script src="app.js" defer></script></head>
+<body>
+<header><button id="historyToggle" aria-expanded="true" aria-controls="history">历史对话</button><strong>远端 Codex</strong><span id="host"></span><button id="disconnect">断开</button></header>
+<main>
+<aside id="history"><div class="rail-head"><h2>历史对话</h2><button id="refresh">刷新</button></div><button class="primary" id="newChat">＋ 新对话</button><label class="archived"><input type="checkbox" id="archived">查看已归档</label><nav id="threads" aria-label="远端对话"></nav><button id="moreThreads" hidden>加载更多对话</button></aside>
+<section id="chat" aria-label="对话"><div class="chat-head"><h1 id="title">新对话</h1><span id="project"></span></div>
+<div id="transcript" tabindex="0"><button id="older" hidden>加载更早的消息</button><div id="messages"></div></div>
+<form id="compose"><div id="status" role="status">正在连接远端 Codex…</div>
+<button type="button" id="fork" hidden>保留原对话，在新分支中发送</button>
+<div id="approvals" aria-live="polite"></div>
+<label id="cwdRow">远端项目目录 <input id="cwd" placeholder="留空使用 SSH 登录目录" autocomplete="off" spellcheck="false"></label>
+<label class="sr" for="prompt">发给远端 Codex 的消息</label><textarea id="prompt" rows="2" placeholder="给远端 Codex 发消息" maxlength="32000"></textarea>
+<div class="actions"><label>模型<select id="model"><option value="">远端默认</option></select></label><label>推理力度<select id="effort"><option value="">模型默认</option></select></label><button class="primary" type="submit" id="send" disabled>发送</button><button type="button" id="stop" hidden>停止生成</button></div>
+</form></section></main></body></html>

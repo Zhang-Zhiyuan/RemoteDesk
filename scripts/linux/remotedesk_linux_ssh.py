@@ -689,6 +689,13 @@ def open_editor(alias):
     _open_editor_authority("ssh-remote+" + validate_alias(alias))
 
 
+def open_codex(target, system):
+    args = (["--direct", target.host, str(target.port or ""), target.user]
+            if isinstance(target, DirectTarget) else ["--alias", validate_alias(target)])
+    script = Path(__file__).with_name("remotedesk_codex.py")
+    subprocess.Popen(terminal_arguments([sys.executable, str(script), system, *args], "RemoteDesk · Codex"), start_new_session=True)
+
+
 def open_key_pairing(target, options=None):
     if isinstance(target, DirectTarget):
         args = ["--pair-direct", target.host, str(target.port or ""), target.user]

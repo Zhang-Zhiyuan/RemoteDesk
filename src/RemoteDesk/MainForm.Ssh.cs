@@ -9,6 +9,7 @@ public sealed partial class MainForm
     private NumericUpDown _sshHostPortBox = null!;
     private Button _sshTerminalButton = null!;
     private Button _sshEditorButton = null!;
+    private Button _codexPanelButton = null!;
     private Button _sshMoreButton = null!;
     private readonly ComboBox _sshSystem = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170,
         AccessibleName = "SSH 目标系统", Visible = false };
@@ -58,6 +59,7 @@ public sealed partial class MainForm
     {
         _sshTerminalButton = CreateSecondaryButton("打开终端");
         _sshEditorButton = CreateSecondaryButton("用 VS Code 打开");
+        _codexPanelButton = CreateSecondaryButton("Codex 会话");
         _sshMoreButton = CreateSecondaryButton("终端选项 ▾");
         _sshLoginSettingsButton = new ToolStripMenuItem("换账号连接…");
         _sshPairKeyButton = new ToolStripMenuItem("配置 SSH 免密登录…");
@@ -66,6 +68,7 @@ public sealed partial class MainForm
         _closeSshTerminalsButton = new ToolStripMenuItem("断开所有 SSH 终端…");
         _sshTerminalButton.Click += async (_, _) => await OpenSshTerminalAsync();
         _sshEditorButton.Click += async (_, _) => await ConfigureSshAliasAsync(openEditor: true);
+        _codexPanelButton.Click += async (_, _) => await ConfigureSshAliasAsync(openCodex: true);
         _sshLoginSettingsButton.Click += async (_, _) => await OpenSshTerminalCoreAsync(configure: true, forceNew: true);
         var terminalMenu = new ContextMenuStrip();
         terminalMenu.Items.Add("新建终端（保留已有连接）", null, async (_, _) => await OpenSshTerminalCoreAsync(forceNew: true));
@@ -112,6 +115,7 @@ public sealed partial class MainForm
         actions.Controls.Add(_sshSystem);
         actions.Controls.Add(_sshTerminalButton);
         actions.Controls.Add(_sshEditorButton);
+        actions.Controls.Add(_codexPanelButton);
         actions.Controls.Add(_sshMoreButton);
     }
 
@@ -242,6 +246,8 @@ public sealed partial class MainForm
         _sshPairKeyButton.ToolTipText = "检查本机已有公钥。首次配对时用目标 Linux 或 WSL 账号登录一次，终端和 VS Code 均可使用。";
         _configureSshAliasButton.Enabled = _sshOpening is null && !_isClosing && IsRelayConfigured() && !_relayOperationInProgress && reason is null;
         _sshEditorButton.Enabled = _configureSshAliasButton.Enabled;
+        _codexPanelButton.Enabled = _configureSshAliasButton.Enabled;
+        SetToolTip(_codexPanelButton, reason ?? "查看所选系统账号的 Codex 历史，继续或新建对话。");
         string capacity = selected is { SupportsSsh: true } ? $" 当前使用 {selected.SshSessions}/{selected.SshSessionLimit} 条 SSH 通道。" : "";
         SetToolTip(_sshEditorButton, reason ?? "使用 VS Code Remote - SSH 打开所选系统。" + capacity);
         _configureSshAliasButton.ToolTipText = reason ?? "在系统命令行和 VS Code 中使用同一 SSH 别名。";
@@ -490,7 +496,7 @@ public sealed partial class MainForm
         }
     }
 
-    private async Task ConfigureSshAliasAsync(bool openEditor = false, bool pairKey = false)
+    private async Task ConfigureSshAliasAsync(bool openEditor = false, bool pairKey = false, bool openCodex = false)
     {
         RelayOnlineDevice? selected = GetSelectedRelayDevice();
         if (_sshOpening is not null || _isClosing || _relayOperationInProgress || !IsRelayConfigured() || selected is null || SshConnectionBlockReason(selected) is not null) return;
@@ -515,7 +521,8 @@ public sealed partial class MainForm
                     RelayDeviceKeys.Find(_settings.Relay.DeviceKeys, route with { DeviceId = selected.DeviceId }));
             string key = editedKey ? selectedKey : onDisk?.DeviceKey ?? selectedKey;
             SshCommandProfile profile;
-            bool quickOpen = (openEditor || pairKey) && previous is not null;
+            bool launch = openEditor || pairKey || openCodex;
+            bool quickOpen = launch && previous is not null;
             if (quickOpen)
             {
                 profile = previous!;
@@ -528,7 +535,7 @@ public sealed partial class MainForm
                 string suggestedAlias = previous?.Alias ?? (SshAliasConfig.IsValidAlias(selected.MachineName) ? selected.MachineName.ToLowerInvariant() : "rd-" + route.DeviceId[..8]);
                 if (previous is null && system.Id != selected.DeviceId)
                     suggestedAlias = suggestedAlias[..Math.Min(46, suggestedAlias.Length)] + "-wsl-" + system.Id[..8];
-                if ((openEditor || pairKey) && !suggestedAlias.StartsWith("rd-", StringComparison.Ordinal))
+                if (launch && !suggestedAlias.StartsWith("rd-", StringComparison.Ordinal))
                     suggestedAlias = "rd-" + suggestedAlias[..Math.Min(61, suggestedAlias.Length)];
                 using var dialog = CreateSshAliasDialog(display, Font, key, preferences, suggestedAlias,
                     out TextBox username, out TextBox deviceKey, out TextBox identityFile, out TextBox commandAlias);
@@ -555,7 +562,7 @@ public sealed partial class MainForm
                 try
                 {
                     using var connection = await SshRelayClient.OpenAsync(route, key, pending.Token, allowLan: false);
-                    if (openEditor && previous is not null && File.Exists(SshCommandProfiles.KnownHostsPath))
+                    if ((openEditor || openCodex) && previous is not null && File.Exists(SshCommandProfiles.KnownHostsPath))
                     {
                         SshHostKeyReview? review = null;
                         try
@@ -616,6 +623,12 @@ public sealed partial class MainForm
                 throw;
             }
             SetRelayStatus($"终端 SSH 已配置：ssh {profile.Alias}", SuccessTextColor);
+            if (openCodex)
+            {
+                DesktopUserLaunch.OpenCodex(helper, profile.Id, system.Id == selected.DeviceId ? selected.Platform : RemoteDevicePlatforms.Linux);
+                SetRelayStatus($"已打开 {display} 的 Codex 会话面板。", SuccessTextColor);
+                return;
+            }
             if (pairKey)
             {
                 DesktopUserLaunch.PairSshKey(helper, profile.Id);

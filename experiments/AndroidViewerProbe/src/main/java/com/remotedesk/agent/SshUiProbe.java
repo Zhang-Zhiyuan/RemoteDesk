@@ -35,11 +35,13 @@ final class SshUiProbe {
         } else if ("selectKey".equals(action)) {
             android.net.Uri uri=android.provider.DocumentsContract.buildDocumentUri("com.remotedesk.viewerprobe.saf",command.getStringExtra("text"));
             activity.onActivityResult(7101, android.app.Activity.RESULT_OK, new Intent().setData(uri));
-        } else if ("connect".equals(action)) {
+        } else if ("connect".equals(action) || "connectCodex".equals(action)) {
             ((EditText) field("username")).setText(fixture.getString("sshUsername"));
             java.lang.reflect.Field selected=AndroidSshTerminalActivity.class.getDeclaredField("selectedPrivateKey"); selected.setAccessible(true);
             selected.set(activity, Files.readAllBytes(new File(activity.getFilesDir(),"ssh-key.pem").toPath()));
-            ((View) field("connect")).performClick();
+            if ("connectCodex".equals(action)) {
+                if (!click((View)field("root"), "Codex 会话")) throw new IllegalStateException("Missing Codex action");
+            } else ((View) field("connect")).performClick();
         } else if ("trust".equals(action) || "reject".equals(action)) {
             AlertDialog dialog=(AlertDialog)field("trustDialog");
             if (dialog==null) throw new IllegalStateException("Expected real product trust dialog");
@@ -142,14 +144,21 @@ final class SshUiProbe {
                 .put("selectionGeneration",field("selectionGeneration"))
                 .put("ctrl",((TextView)field("ctrl")).getText())
                 .put("clipboardText",clipboardText)
-                .put("terminalBounds",ViewerProbeApplication.bounds((View)field("terminal")))
+                .put("terminalBounds",field("terminal") == null ? JSONObject.NULL : ViewerProbeApplication.bounds((View)field("terminal")))
                 .put("loginBounds",ViewerProbeApplication.bounds((View)field("loginPanel")))
                 .put("statusBounds",ViewerProbeApplication.bounds((View)field("status")))
                 .put("webView",android.webkit.WebView.getCurrentWebViewPackage().versionName)
                 .put("config",owner.getResources().getConfiguration().toString());
+            AndroidCodexView codex = (AndroidCodexView)field("codexView");
+            if (codex != null) {
+                codex.web.evaluateJavascript("JSON.stringify({status:document.querySelector('#status')?.textContent,threads:document.querySelectorAll('#threads button').length,models:document.querySelectorAll('#model option').length})", value -> {
+                    try { Files.write(new File(owner.getFilesDir(), "codex-state.json").toPath(), value.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
+                    catch (Exception ex) { failure="Codex snapshot failed"; }
+                });
+            }
             Files.write(new File(owner.getFilesDir(),"ssh-state.json").toPath(),data.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             WebView terminal=(WebView)field("terminal");
-            if ((boolean)field("foreground")) terminal.evaluateJavascript("document.querySelector('.xterm-rows') ? document.querySelector('.xterm-rows').textContent.slice(-16000) : (document.body ? document.body.innerText : '')", value -> {
+            if (terminal != null && (boolean)field("foreground")) terminal.evaluateJavascript("document.querySelector('.xterm-rows') ? document.querySelector('.xterm-rows').textContent.slice(-16000) : (document.body ? document.body.innerText : '')", value -> {
                 try { data.put("terminalDom",value); Files.write(new File(owner.getFilesDir(),"ssh-state.json").toPath(),data.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
                 catch(Exception ex) { failure="snapshot write failed"; }
             });
