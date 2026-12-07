@@ -1192,7 +1192,7 @@ public final class RemoteDeskViewerActivity extends Activity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         releaseViewerGesture();
-        AndroidDisplay.configureEdgeToEdge(this, false);
+        AndroidDisplay.configureEdgeToEdge(this, sessionEnded);
         if (viewerFullscreen) {
             AndroidDisplay.setImmersiveMode(this, true);
         }
@@ -2640,6 +2640,8 @@ public final class RemoteDeskViewerActivity extends Activity {
             if (sessionEnded || isFinishing() || isDestroyed() || connectionOwner != null) return;
             sessionEnded = true;
             setViewerFullscreen(false);
+            rootLayout.setBackgroundColor(AndroidUiTheme.BACKGROUND);
+            AndroidDisplay.configureEdgeToEdge(this, true);
             statusView.setText(text);
             healthView.setText(AndroidViewerStatusText.terminalConnectionDetail(connectedBefore));
             viewerFrame.setKeepScreenOn(false);

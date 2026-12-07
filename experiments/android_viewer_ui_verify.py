@@ -240,6 +240,13 @@ def main():
         tap("工具栏")
         restored = wait(lambda s: not s.get("fullscreen", True))
         check("Floating toolbar button exits fullscreen", not restored["fullscreen"])
+        tap("鼠标")
+        wait(lambda s: s.get("mouseOpen"))
+        tap("更多"); tap("全屏显示")
+        wait(lambda s: s.get("fullscreen"))
+        adb("shell", "input", "keyevent", 4)
+        restored = wait(lambda s: not s.get("fullscreen") and not s.get("mouseOpen"))
+        check("One Back exits fullscreen even after opening the mouse panel", server()["sessions"] == session)
         report["beforeBack"] = {key: restored.get(key) for key in ("keyboard", "mouseOpen", "fullscreen")}
         adb("shell", "input", "keyevent", 4)
         check("Back asks before disconnecting", any(n.get("text") == "断开并返回设备列表？" for n in ui()))
