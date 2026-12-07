@@ -39,10 +39,10 @@ public final class AndroidSshTerminalActivity extends Activity {
     private AndroidDirectSshTarget direct;
     private String deviceName, savedKey = "";
     private LinearLayout root, terminalPanel;
-    private LinearLayout loginPanel;
+    private LinearLayout loginPanel, advanced;
     private TextView status;
     private EditText username, password, deviceKey;
-    private Button connect, ctrl;
+    private Button connect, ctrl, moreSettings, devicesButton;
     private WebView terminal;
     private AndroidCodexView codexView;
     private volatile AndroidSshConnection connection;
@@ -60,7 +60,8 @@ public final class AndroidSshTerminalActivity extends Activity {
     private String keepAliveId;
     private String pendingOutput;
     private int pendingSequence;
-    private android.window.OnBackInvokedCallback backCallback;
+    private final AndroidBackHandler backHandler = new AndroidBackHandler(this, this::leaveTerminal);
+    private boolean handlingWebBack;
 
     static void launch(Context context, AndroidRelay.Options options, String name) {
         context.startActivity(recallIntent(context, options, name));
@@ -122,10 +123,7 @@ public final class AndroidSshTerminalActivity extends Activity {
         }
         try {
             buildUi();
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                backCallback = this::leaveTerminal;
-                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
-            }
+            backHandler.setEnabled(true);
         }
         catch (RuntimeException ex) { new AlertDialog.Builder(this).setTitle("终端组件不可用")
             .setMessage("无法启动 Android System WebView。请启用或更新系统 WebView 后重试；尚未连接 SSH。")
@@ -148,14 +146,18 @@ public final class AndroidSshTerminalActivity extends Activity {
         status.setGravity(android.view.Gravity.CENTER_VERTICAL);
         status.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("SSH 状态")
             .setMessage(status.getText()).setPositiveButton("关闭", null).show());
-        root.addView(status);
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        devicesButton = button("返回设备", v -> returnToDevices());
+        header.addView(devicesButton);
+        header.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(header);
         loginPanel = new LinearLayout(this); loginPanel.setOrientation(LinearLayout.VERTICAL);
         ScrollView loginScroll = new ScrollView(this);
         LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL);
         int pad = AndroidDisplay.dp(this, 12); form.setPadding(pad, pad, pad, pad);
-        form.addView(label(direct == null ? "用目标电脑的系统账号登录。返回列表后连接会保留，再点此设备可回到终端。"
-            : "通过 IP 直连目标的 SSH 服务。首次连接请核对主机指纹。"));
-        LinearLayout advanced = new LinearLayout(this); advanced.setOrientation(LinearLayout.VERTICAL);
+        form.addView(label(direct == null ? "使用目标电脑的系统账号登录。" : "直连目标电脑上的 SSH 服务。"));
+        advanced = new LinearLayout(this); advanced.setOrientation(LinearLayout.VERTICAL);
         advanced.setVisibility(View.GONE);
         deviceKey = field("设备密钥", true); deviceKey.setText(savedKey);
         deviceKey.setContentDescription("目标设备密钥；已保存密钥可在此更改，仅用于本次 SSH 连接");
@@ -166,12 +168,8 @@ public final class AndroidSshTerminalActivity extends Activity {
         username = field("目标电脑的系统账号", false); form.addView(username);
         username.setText(getSharedPreferences("ssh_target_accounts", MODE_PRIVATE).getString(hostAlias(), ""));
         password = field("目标 SSH 密码（不保存）", true); form.addView(password);
-        Button moreSettings = button("更多设置 ▸", v -> {
-            boolean expanded = advanced.getVisibility() != View.VISIBLE;
-            advanced.setVisibility(expanded ? View.VISIBLE : View.GONE);
-            ((Button)v).setText(expanded ? "收起更多设置 ▾" : "更多设置 ▸");
-        });
-        moreSettings.setContentDescription(direct == null ? "展开可选的私钥、设备密钥和主机身份设置" : "展开私钥和主机身份设置");
+        moreSettings = button("更多设置 ▸", v -> setAdvanced(advanced.getVisibility() != View.VISIBLE));
+        setAdvanced(false);
         form.addView(moreSettings); form.addView(advanced);
         advanced.addView(label("以下均为可选项；密码登录无需配置私钥、端口或命令行别名。"));
         advanced.addView(button("选择 SSH 私钥（可选）", v -> {
@@ -187,7 +185,6 @@ public final class AndroidSshTerminalActivity extends Activity {
         connect = button("连接终端", v -> startConnection(false)); connect.setEnabled(false);
         loginActions.addView(connect, new LinearLayout.LayoutParams(0, -2, 1));
         loginActions.addView(button("Codex 会话", v -> startConnection(true)), new LinearLayout.LayoutParams(0, -2, 1));
-        Button back = button("返回", v -> finish()); loginActions.addView(back, new LinearLayout.LayoutParams(0, -2, 1));
         loginPanel.addView(loginActions); root.addView(loginPanel, new LinearLayout.LayoutParams(-1, 0, 1));
         terminalPanel = new LinearLayout(this); terminalPanel.setOrientation(LinearLayout.VERTICAL);
         terminalPanel.setVisibility(View.GONE);
@@ -211,7 +208,6 @@ public final class AndroidSshTerminalActivity extends Activity {
             if (code.equals("ctrl")) ctrl = key;
         }
         keys.addView(button("断开", v -> disconnect("SSH 已断开；未发送的输入已丢弃。")));
-        keys.addView(button("返回（保持连接）", v -> moveTaskToBack(true)));
         Button copy = button("复制", v -> terminal.evaluateJavascript("sshCopy()", null));
         copy.setContentDescription("复制终端所选文字；Ctrl+C 是远端中断，不是复制"); keys.addView(copy);
         keys.addView(button("粘贴", v -> pasteClipboard()));
@@ -310,7 +306,8 @@ public final class AndroidSshTerminalActivity extends Activity {
         String sessionId = java.util.UUID.randomUUID().toString();
         Intent recall = direct == null ? recallIntent(this, target, deviceName) : directIntent(this, direct);
         if (direct == null && getIntent().hasExtra("parentDeviceId")) recall.putExtra("parentDeviceId", getIntent().getStringExtra("parentDeviceId"));
-        if (!AndroidSshKeepAliveService.keep(this, sessionId, deviceName, recall,
+        String sessionName = (asCodex ? "Codex" : "SSH") + " · " + deviceName;
+        if (!AndroidSshKeepAliveService.keep(this, sessionId, sessionName, recall,
                 () -> ui.post(() -> { if (sessionId.equals(keepAliveId)) disconnect("SSH 已断开（通知、系统服务或服务器登录状态已变化）。"); }))) {
             Arrays.fill(secret, (byte) 0);
             status.setText(R.string.ssh_keepalive_unavailable);
@@ -361,6 +358,8 @@ public final class AndroidSshTerminalActivity extends Activity {
                 if (!asCodex) terminal.evaluateJavascript("sshEnabled(" + text.startsWith("SSH 已连接") + "," + sessionGeneration + ")", null);
                 if (text.startsWith("SSH 已连接")) {
                     sshConnected = true;
+                    AndroidSshKeepAliveService.markConnected(sessionId);
+                    devicesButton.setContentDescription("返回设备列表，保持" + (asCodex ? " Codex 会话" : " SSH 连接"));
                     if (codexView != null) codexView.connected(user + "@" + deviceName);
                     android.content.SharedPreferences accounts = getSharedPreferences("ssh_target_accounts", MODE_PRIVATE);
                     String alias = hostAlias();
@@ -428,9 +427,32 @@ public final class AndroidSshTerminalActivity extends Activity {
         displayPendingOutput();
     }
 
+    private void setAdvanced(boolean expanded) {
+        advanced.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        moreSettings.setText(expanded ? "收起更多设置 ▾" : "更多设置 ▸");
+        moreSettings.setContentDescription((expanded ? "收起" : "展开") + "私钥与主机身份设置");
+    }
+
+    private void returnToDevices() {
+        Intent home = Intent.makeMainActivity(new android.content.ComponentName(this, MainActivity.class));
+        home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(MainActivity.EXTRA_SSH_RELAY_ROUTE, direct == null);
+        startActivity(home);
+        if (!sshConnected) finish();
+    }
+
     private void leaveTerminal() {
-        if (connection != null) moveTaskToBack(true);
-        else finish();
+        AndroidCodexView panel = codexView;
+        if (panel != null && sshConnected) {
+            if (handlingWebBack) return;
+            handlingWebBack = true;
+            panel.web.evaluateJavascript("typeof codexBack === 'function' && codexBack()", consumed -> {
+                handlingWebBack = false;
+                if (foreground && codexView == panel && !"true".equals(consumed)) returnToDevices();
+            });
+        } else if (connection == null && advanced != null && advanced.getVisibility() == View.VISIBLE) {
+            setAdvanced(false);
+        } else returnToDevices();
     }
     @SuppressWarnings("deprecation") // API 26–32 fallback; newer Android uses the registered dispatcher.
     @Override public void onBackPressed() { leaveTerminal(); }
@@ -552,6 +574,8 @@ public final class AndroidSshTerminalActivity extends Activity {
 
     private void disconnect(String message) {
         AndroidSshConnection current = connection; connection = null;
+        handlingWebBack = false;
+        if (devicesButton != null) devicesButton.setContentDescription("返回设备");
         if (codexView != null) { codexView.destroy(); codexView = null; }
         sshConnected = false; pendingOutput = null;
         String previous = keepAliveId; keepAliveId = null;
@@ -579,8 +603,7 @@ public final class AndroidSshTerminalActivity extends Activity {
         if (focused) AndroidDisplay.configureEdgeToEdge(this, true);
     }
     @Override protected void onDestroy() {
-        if (android.os.Build.VERSION.SDK_INT >= 33 && backCallback != null)
-            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+        backHandler.setEnabled(false);
         destroyed = true; disconnect("SSH 已关闭。"); savedKey = "";
         clearPrivateKey();
         if (terminal != null) { terminal.removeJavascriptInterface("RemoteSsh"); terminal.destroy(); }

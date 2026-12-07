@@ -27,7 +27,9 @@ final class AndroidRelayPanel extends LinearLayout {
     interface Connector { void connect(AndroidRelay.Options target, String name, boolean editKey); }
     private final Connector connectTarget;
     private final Consumer<String> useDirectAddress;
-    private final LinearLayout content, devices, configuration;
+    private final LinearLayout content, devices, configuration, advanced;
+    private final Button advancedButton;
+    private Runnable backStateChanged = () -> {};
     private final LinearLayout directoryActions, localOptions;
     private final TextView status, hostStatus, serverSummary, updateStatus;
     private final AndroidRelayPanelStatus panelStatus = new AndroidRelayPanelStatus();
@@ -92,10 +94,8 @@ final class AndroidRelayPanel extends LinearLayout {
         configuration.setOrientation(VERTICAL);
         content.addView(configuration, layout());
         manageButton.setOnClickListener(view -> {
-            if (configuration.getVisibility() == VISIBLE) {
-                configuration.setVisibility(GONE);
-                manageButton.setText("服务器设置");
-            } else openSettings();
+            if (configuration.getVisibility() == VISIBLE) closeSettings();
+            else openSettings();
         });
         server = field("服务器地址 / IP", false);
         adminPassword = field("服务器管理员密码", true);
@@ -103,15 +103,11 @@ final class AndroidRelayPanel extends LinearLayout {
         configuration.addView(AndroidUiTheme.createSectionSubtitle(context,
             "默认账号为 root，可在高级设置中更改。管理员密码仅用于本次登录。"), layout());
         adminPassword.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        LinearLayout advanced = new LinearLayout(context);
+        advanced = new LinearLayout(context);
         advanced.setOrientation(VERTICAL);
         advanced.setVisibility(GONE);
-        Button advancedButton = button("展开高级设置", false);
-        advancedButton.setOnClickListener(view -> {
-            boolean expanded = advanced.getVisibility() != VISIBLE;
-            advanced.setVisibility(expanded ? VISIBLE : GONE);
-            advancedButton.setText(expanded ? "收起高级设置" : "展开高级设置");
-        });
+        advancedButton = button("展开高级设置", false);
+        advancedButton.setOnClickListener(view -> setAdvanced(advanced.getVisibility() != VISIBLE));
         configuration.addView(advancedButton, layout());
         sshPort = field(advanced, "SSH 端口（默认 22）", false);
         sshPort.setInputType(InputType.TYPE_CLASS_NUMBER);
@@ -207,14 +203,39 @@ final class AndroidRelayPanel extends LinearLayout {
         updateStatus.setVisibility(configured ? VISIBLE : GONE);
         localOptions.setVisibility(configured ? VISIBLE : GONE);
         publish.setEnabled(!setupBusy);
+        setAdvanced(false);
         refreshUpdateUi();
     }
 
     boolean configured() { return saved != null; }
 
+    void onBackStateChanged(Runnable listener) { backStateChanged = listener; }
+
+    boolean hasSettingsToClose() {
+        return configuration.getVisibility() == VISIBLE && (advanced.getVisibility() == VISIBLE || configured());
+    }
+
+    void backFromSettings() {
+        if (advanced.getVisibility() == VISIBLE) setAdvanced(false);
+        else closeSettings();
+    }
+
+    private void setAdvanced(boolean expanded) {
+        advanced.setVisibility(expanded ? VISIBLE : GONE);
+        advancedButton.setText(expanded ? "收起高级设置" : "展开高级设置");
+        backStateChanged.run();
+    }
+
+    private void closeSettings() {
+        configuration.setVisibility(GONE);
+        manageButton.setText("服务器设置");
+        setAdvanced(false);
+    }
+
     void openSettings() {
         configuration.setVisibility(VISIBLE);
         if (configured()) manageButton.setText("收起服务器设置");
+        backStateChanged.run();
         server.post(() -> server.requestRectangleOnScreen(new android.graphics.Rect(0, 0, server.getWidth(), server.getHeight()), true));
     }
 

@@ -47,9 +47,26 @@ function stopClient(note) {
     pending.clear(); el('approvals').replaceChildren(); controls(); status(note || 'Codex 会话已断开。');
 }
 function showHistory(visible) {
+    const overlay = visible && mobile.matches;
+    if (!visible && el('history').contains(document.activeElement)) el('historyToggle').focus();
+    if (overlay && el('chat').contains(document.activeElement)) el('historyToggle').focus();
     el('history').hidden = !visible;
+    el('historyBackdrop').hidden = !overlay;
+    el('chat').inert = overlay;
+    el('historyToggle').textContent = overlay ? '收起历史' : '历史对话';
     el('historyToggle').setAttribute('aria-expanded', String(visible));
 }
+function closeHistoryOverlay() {
+    if (!mobile.matches || el('history').hidden) return false;
+    showHistory(false);
+    return true;
+}
+el('historyBackdrop').onclick = closeHistoryOverlay;
+document.addEventListener('keydown', event => {
+    if (!event.defaultPrevented && event.key === 'Escape' && closeHistoryOverlay()) event.preventDefault();
+});
+mobile.addEventListener('change', () => showHistory(!mobile.matches));
+showHistory(!el('history').hidden);
 function newView(thread, isArchived) {
     clearTimeout(followTimer);
     joining = null;
@@ -433,6 +450,7 @@ function connectWire(label, accept, pong) {
     }, () => stopClient('已离开远端 Codex 后台服务'));
 }
 if (window.RemoteCodex) {
+    window.codexBack = closeHistoryOverlay;
     transport = msg => { if (!window.RemoteCodex.send(JSON.stringify(msg))) throw new Error('SSH 未就绪或发送队列已满。'); };
     closeTransport = () => window.RemoteCodex.close();
     window.codexConnected = (label, accept) => connectWire(label, accept, data => {

@@ -65,6 +65,8 @@ public final class MainActivity extends Activity {
     private static final String STATE_SCROLL_X = "main.scroll_x";
     private static final String STATE_SCROLL_Y = "main.scroll_y";
     private static final String STATE_PAGE = "main.page";
+    private static final String STATE_PAGE_POSITIONS = "main.page_positions";
+    static final String EXTRA_SSH_RELAY_ROUTE = "com.remotedesk.agent.extra.SSH_RELAY_ROUTE";
     private static final int CONTENT_MARGIN_DP = 16;
     private static final int CONTROL_SPACING_DP = 8;
 
@@ -95,6 +97,10 @@ public final class MainActivity extends Activity {
     private LinearLayout connectionColumn;
     private LinearLayout hostColumn;
     private final Button[] navigationButtons = new Button[3];
+    private final int[] pagePositions = new int[4]; // Direct, relay, this device, settings.
+    private final AndroidBackHandler backHandler = new AndroidBackHandler(this, this::backWithinMain);
+    private LinearLayout activeSessions;
+    private long sessionRevision = -1;
     private int selectedPage;
     private AndroidRelayPanel relayPanel;
     private AndroidConnectionHistoryPanel historyPanel;
@@ -272,6 +278,10 @@ public final class MainActivity extends Activity {
             AndroidUiTheme.ButtonRole.SECONDARY);
 
         connectionColumn = createVerticalColumn();
+        activeSessions = new LinearLayout(this);
+        activeSessions.setOrientation(LinearLayout.VERTICAL);
+        activeSessions.setVisibility(View.GONE);
+        addColumnView(connectionColumn, activeSessions);
         directTab = new Button(this);
         directTab.setText("IP 直连");
         relayTab = new Button(this);
@@ -324,6 +334,7 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "已填入最新地址和端口，确认设备密钥后点击连接；跨网可使用中转。", Toast.LENGTH_LONG).show();
         });
         routeColumn.addView(relayPanel);
+        relayPanel.onBackStateChanged(this::updateBackHandler);
         selectRoute(getPreferences(MODE_PRIVATE).getBoolean(PREF_RELAY_PAGE, relayPanel.configured()), false);
 
         hostColumn = createVerticalColumn();
@@ -495,6 +506,7 @@ public final class MainActivity extends Activity {
         selectPage(savedInstanceState == null ? 0 : savedInstanceState.getInt(STATE_PAGE, 0), false);
 
         restoreMainUiState(savedInstanceState);
+        returnFromSsh(getIntent());
 
         startDiscoveryPreview();
         updateStatusPanel(currentHeadline());
@@ -614,6 +626,12 @@ public final class MainActivity extends Activity {
     }
 
     private void selectPage(int page, boolean resetScroll) {
+        if (resetScroll && page != selectedPage) {
+            pagePositions[positionIndex()] = scrollView.getScrollY();
+            viewerLaunchEpoch++;
+            dismissFieldKeyboard();
+        }
+        boolean reselected = page == selectedPage;
         selectedPage = Math.max(0, Math.min(2, page));
         connectionColumn.setVisibility(selectedPage == 0 ? View.VISIBLE : View.GONE);
         hostColumn.setVisibility(selectedPage == 1 ? View.VISIBLE : View.GONE);
@@ -621,7 +639,8 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < navigationButtons.length; i++) {
             navigationButtons[i].setSelected(i == selectedPage);
         }
-        if (resetScroll) scrollView.post(() -> scrollView.scrollTo(0, 0));
+        if (resetScroll) scrollToPosition(reselected ? 0 : pagePositions[positionIndex()]);
+        updateBackHandler();
         updateRouteActivity();
         if (resetScroll) updateStatusPanel(currentHeadline());
     }
@@ -631,11 +650,8 @@ public final class MainActivity extends Activity {
         if (remember) {
             getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_RELAY_PAGE, relay).apply();
             viewerLaunchEpoch++;
-            View focus = getCurrentFocus();
-            if (focus instanceof EditText) {
-                getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(focus.getWindowToken(), 0);
-                focus.clearFocus();
-            }
+            pagePositions[positionIndex()] = scrollView.getScrollY();
+            dismissFieldKeyboard();
         }
         relaySelected = relay;
         directTab.setSelected(!relay);
@@ -646,7 +662,54 @@ public final class MainActivity extends Activity {
         historyPanel.setRoute(relay);
         updateDeviceColumns(deviceColumns.getWidth());
         updateRouteActivity();
+        updateBackHandler();
+        if (remember) scrollToPosition(pagePositions[positionIndex()]);
         if (remember) updateStatusPanel(currentHeadline());
+    }
+
+    private void dismissFieldKeyboard() {
+        View focus = getCurrentFocus();
+        if (focus instanceof EditText) {
+            getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(focus.getWindowToken(), 0);
+            focus.clearFocus();
+        }
+    }
+
+    private int positionIndex() { return selectedPage == 0 ? (relaySelected ? 1 : 0) : selectedPage + 1; }
+
+    private void scrollToPosition(int position) {
+        int index = positionIndex();
+        scrollView.post(() -> { if (index == positionIndex()) scrollView.scrollTo(0, position); });
+    }
+
+    private boolean hasInnerPage() {
+        return selectedPage != 0 || (relaySelected && relayPanel.hasSettingsToClose());
+    }
+
+    private void updateBackHandler() { backHandler.setEnabled(hasInnerPage()); }
+
+    private void backWithinMain() {
+        if (selectedPage != 0) selectPage(0, true);
+        else if (relaySelected && relayPanel.hasSettingsToClose()) relayPanel.backFromSettings();
+    }
+
+    @Override @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (hasInnerPage()) backWithinMain();
+        else super.onBackPressed();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        returnFromSsh(intent);
+    }
+
+    private void returnFromSsh(Intent intent) {
+        if (!intent.hasExtra(EXTRA_SSH_RELAY_ROUTE)) return;
+        if (selectedPage != 0) selectPage(0, true);
+        selectRoute(intent.getBooleanExtra(EXTRA_SSH_RELAY_ROUTE, false), true);
+        intent.removeExtra(EXTRA_SSH_RELAY_ROUTE);
+        scrollToPosition(0);
     }
 
     private void updateRouteActivity() {
@@ -712,6 +775,9 @@ public final class MainActivity extends Activity {
             viewerAddressEdit.getText().toString()));
         int scrollX = savedInstanceState.getInt(STATE_SCROLL_X, 0);
         int scrollY = savedInstanceState.getInt(STATE_SCROLL_Y, 0);
+        int[] positions = savedInstanceState.getIntArray(STATE_PAGE_POSITIONS);
+        if (positions != null && positions.length == pagePositions.length)
+            System.arraycopy(positions, 0, pagePositions, 0, positions.length);
         scrollView.post(() -> scrollView.scrollTo(scrollX, scrollY));
     }
 
@@ -721,6 +787,7 @@ public final class MainActivity extends Activity {
         outState.putInt(STATE_SCROLL_X, scrollView.getScrollX());
         outState.putInt(STATE_SCROLL_Y, scrollView.getScrollY());
         outState.putInt(STATE_PAGE, selectedPage);
+        outState.putIntArray(STATE_PAGE_POSITIONS, pagePositions.clone());
         super.onSaveInstanceState(outState);
     }
 
@@ -728,6 +795,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        refreshActiveSessions();
         // SystemUI can resume this Activity before the projection-stop callback
         // reaches the service. Watch cheap state flags while visible, not just
         // onResume, so a revoked grant cannot leave the restart button disabled.
@@ -760,6 +828,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        backHandler.setEnabled(false);
         if (statusView != null) statusView.removeCallbacks(hostStatusCheck);
         receivedFilesLoad.close();
         receivedFilesExecutor.shutdownNow();
@@ -800,7 +869,31 @@ public final class MainActivity extends Activity {
     private void checkHostStatus() {
         if (!activityResumed || isFinishing() || isDestroyed()) return;
         if (rememberHostStatus()) updateStatusPanel(currentHeadline());
+        if (selectedPage == 0) refreshActiveSessions();
         statusView.postDelayed(hostStatusCheck, 750);
+    }
+
+    private void refreshActiveSessions() {
+        long revision = AndroidSshKeepAliveService.revision();
+        if (sessionRevision == revision) return;
+        sessionRevision = revision;
+        activeSessions.removeAllViews();
+        for (AndroidSshKeepAliveService.Entry entry : AndroidSshKeepAliveService.connectedSessions()) {
+            String sessionId = entry.id;
+            Button open = new Button(this);
+            open.setText("继续 " + entry.name);
+            AndroidUiTheme.styleButton(this, open, AndroidUiTheme.ButtonRole.SECONDARY);
+            open.setMaxLines(2);
+            open.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            open.setOnClickListener(v -> {
+                if (!AndroidSshKeepAliveService.reopen(this, sessionId)) {
+                    refreshActiveSessions();
+                    Toast.makeText(this, "这个会话已断开", Toast.LENGTH_SHORT).show();
+                }
+            });
+            activeSessions.addView(open);
+        }
+        activeSessions.setVisibility(activeSessions.getChildCount() == 0 ? View.GONE : View.VISIBLE);
     }
 
     private void openRelayViewer(AndroidRelay.Options target, String name, boolean editKey) {

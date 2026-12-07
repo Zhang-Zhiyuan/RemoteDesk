@@ -21,12 +21,37 @@ public final class AndroidSshKeepAliveService extends Service {
     private static final int NOTIFICATION = 56569;
     private static final String STOP = "com.remotedesk.agent.STOP_SSH";
     private static final ConcurrentHashMap<String, Entry> sessions = new ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
     static boolean hasSessions() { return !sessions.isEmpty(); }
-    private static final class Entry {
+    static long revision() { return revision.get(); }
+    static java.util.List<Entry> connectedSessions() {
+        java.util.ArrayList<Entry> result = new java.util.ArrayList<>();
+        for (Entry entry : sessions.values()) if (entry.connected) result.add(entry);
+        result.sort(java.util.Comparator.comparing(entry -> entry.name));
+        return result;
+    }
+    static void markConnected(String id) {
+        Entry entry = sessions.get(id);
+        if (entry != null && !entry.connected) {
+            entry.connected = true;
+            revision.incrementAndGet();
+        }
+    }
+    static final class Entry {
+        final String id;
         final String name;
-        final Intent recall;
-        final Runnable stop;
-        Entry(String name, Intent recall, Runnable stop) { this.name = name; this.recall = recall; this.stop = stop; }
+        private final Intent recall;
+        private final Runnable stop;
+        private volatile boolean connected;
+        Entry(String id, String name, Intent recall, Runnable stop) {
+            this.id = id; this.name = name; this.recall = recall; this.stop = stop;
+        }
+    }
+    static boolean reopen(Context context, String id) {
+        Entry entry = sessions.get(id);
+        if (entry == null || !entry.connected) return false;
+        context.startActivity(new Intent(entry.recall));
+        return true;
     }
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final java.util.HashSet<String> ownedIds = new java.util.HashSet<>();
@@ -43,13 +68,14 @@ public final class AndroidSshKeepAliveService extends Service {
 
     static boolean keep(Context context, String id, String name, Intent recall, Runnable stop) {
         if (sessions.size() >= 4) return false;
-        sessions.put(id, new Entry(name, new Intent(recall), stop));
+        sessions.put(id, new Entry(id, name, new Intent(recall), stop));
         try { context.startForegroundService(new Intent(context, AndroidSshKeepAliveService.class)); return true; }
         catch (RuntimeException ex) { sessions.remove(id); return false; }
     }
 
     static void release(Context context, String id) {
         sessions.remove(id);
+        revision.incrementAndGet();
         if (sessions.isEmpty()) context.stopService(new Intent(context, AndroidSshKeepAliveService.class));
         else try { context.startService(new Intent(context, AndroidSshKeepAliveService.class)); }
         catch (RuntimeException ignored) { } // Existing visible service continues to own the remaining sessions.

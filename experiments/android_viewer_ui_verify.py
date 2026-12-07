@@ -242,8 +242,8 @@ def main():
         check("Floating toolbar button exits fullscreen", not restored["fullscreen"])
         report["beforeBack"] = {key: restored.get(key) for key in ("keyboard", "mouseOpen", "fullscreen")}
         adb("shell", "input", "keyevent", 4)
-        check("Back asks before disconnecting", any(n.get("text") == "断开远程连接？" for n in ui()))
-        tap("继续控制")
+        check("Back asks before disconnecting", any(n.get("text") == "断开并返回设备列表？" for n in ui()))
+        tap("留在远控")
         check("UI operations preserve the TCP session", server()["sessions"] == session, {"start":session,"end":server()["sessions"]})
         action("portrait"); photo("final-portrait")
         tap("键盘"); keyboard = wait(lambda s: s["keyboard"] and s["imeInset"] > 0, stable_seconds=.6)

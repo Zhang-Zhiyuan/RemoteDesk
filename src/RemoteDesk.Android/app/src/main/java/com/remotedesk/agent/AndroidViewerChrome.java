@@ -78,11 +78,11 @@ final class AndroidViewerChrome {
         dock.addView(hint);
 
         LinearLayout phoneRow = row();
-        phoneBack = button("返回", v -> actions.phoneNavigation(AndroidViewerNavigation.BACK));
-        phoneHome = button("主页", v -> actions.phoneNavigation(AndroidViewerNavigation.HOME));
-        phoneRecents = button("最近任务", v -> actions.phoneNavigation(AndroidViewerNavigation.RECENTS));
+        phoneBack = button("远端返回", v -> actions.phoneNavigation(AndroidViewerNavigation.BACK));
+        phoneHome = button("远端主页", v -> actions.phoneNavigation(AndroidViewerNavigation.HOME));
+        phoneRecents = button("远端任务", v -> actions.phoneNavigation(AndroidViewerNavigation.RECENTS));
+        phoneRecents.setContentDescription("查看远端手机的最近任务");
         for (Button navigation : new Button[] {phoneBack, phoneHome, phoneRecents}) {
-            navigation.setContentDescription("远端手机" + navigation.getText());
             navigation.setEnabled(false); weighted(phoneRow, navigation);
         }
         phoneNavigationStrip = scroll(phoneRow);
@@ -272,7 +272,7 @@ final class AndroidViewerChrome {
         drag.setText(locked ? "结束拖动" : "拖动锁定"); mark(drag, locked);
         hint.setText(remoteReadOnly ? (androidRemote ? "仅可观看 · 如需控制，请检查被控手机的无障碍权限" : "远端未开放输入 · 可双指缩放浏览") :
             inputPaused ? "已暂停输入 · 可缩放浏览，已确认文件继续发送" : locked ? "拖动已锁定 · 移动手指定位 · 点结束拖动释放" :
-            trackpad ? "滑动移鼠标 · 轻触点击 · 双指滑动滚动" : "点哪里点哪里 · 单指拖动 · 双指滑动滚动");
+            trackpad ? "滑动移鼠标 · 轻触点击 · 双指滚动" : "轻触定位并点击 · 单指拖动 · 双指滚动");
     }
 
     private void updateSendState() { send.setEnabled(composer.isEnabled() && composer.length() > 0); }

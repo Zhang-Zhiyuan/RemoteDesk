@@ -23,8 +23,6 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
-import android.window.OnBackInvokedCallback;
-import android.window.OnBackInvokedDispatcher;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -97,7 +95,8 @@ public final class RemoteDeskViewerActivity extends Activity {
         }
     };
 
-    private Api33FullscreenBackHandler fullscreenBackHandler;
+    private final AndroidBackHandler backHandler = new AndroidBackHandler(this, this::handleViewerBack);
+    private boolean sessionEnded;
 
     private TextView statusView;
     private TextView healthView;
@@ -341,7 +340,7 @@ public final class RemoteDeskViewerActivity extends Activity {
         viewerFrame.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateH264SurfaceLayout());
         setContentView(rootLayout);
         updateInputControls(null); chrome.screenSelection(false);
-        refreshInteraction(); updateFullscreenBackHandler();
+        refreshInteraction(); backHandler.setEnabled(true);
         rootLayout.requestApplyInsets();
     }
 
@@ -1072,9 +1071,8 @@ public final class RemoteDeskViewerActivity extends Activity {
 
     private void confirmDisconnect() {
         releaseViewerGesture();
-        new android.app.AlertDialog.Builder(this).setTitle("断开远程连接？")
-            .setMessage("只结束本次查看，不会关闭远端电脑。")
-            .setNegativeButton("继续控制", null).setPositiveButton("断开", (dialog, which) -> finish()).show();
+        new android.app.AlertDialog.Builder(this).setTitle("断开并返回设备列表？")
+            .setNegativeButton("留在远控", null).setPositiveButton("断开", (dialog, which) -> finish()).show();
     }
 
     private void toast(String message) { android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show(); }
@@ -1108,6 +1106,7 @@ public final class RemoteDeskViewerActivity extends Activity {
     private void setViewerFullscreen(boolean enabled) {
         releaseViewerGesture();
         if (chrome.keyboardOpen) setKeyboardOpen(false);
+        if (chrome.mouseOpen) chrome.setMouseOpen(false);
         viewerFullscreen = enabled;
         toolbar.setVisibility(enabled ? View.GONE : View.VISIBLE);
         chrome.dock.setVisibility(enabled ? View.GONE : View.VISIBLE);
@@ -1180,7 +1179,7 @@ public final class RemoteDeskViewerActivity extends Activity {
     }
 
     private void updateViewerToolbarLayout() {
-        if (chrome == null) return;
+        if (chrome == null || sessionEnded) return;
         boolean compact = AndroidAdaptiveLayout.compactViewerChrome(
             rootLayout.getHeight(), rootLayout.getPaddingTop() + rootLayout.getPaddingBottom(),
             getResources().getDisplayMetrics().density, getResources().getConfiguration().screenHeightDp);
@@ -1218,7 +1217,8 @@ public final class RemoteDeskViewerActivity extends Activity {
     public void onBackPressed() { handleViewerBack(); }
 
     private void handleViewerBack() {
-        if (chrome.keyboardOpen) setKeyboardOpen(false);
+        if (sessionEnded) finish();
+        else if (chrome.keyboardOpen) setKeyboardOpen(false);
         else if (chrome.mouseOpen) chrome.setMouseOpen(false);
         else if (viewerFullscreen) setViewerFullscreen(false);
         else confirmDisconnect();
@@ -1251,7 +1251,7 @@ public final class RemoteDeskViewerActivity extends Activity {
         releaseFilePicker();
         privacyHandler.removeCallbacks(privacyPoll);
         if (localClipboard != null) localClipboard.removePrimaryClipChangedListener(clipboardChanged);
-        clearFullscreenBackHandler();
+        backHandler.setEnabled(false);
         running.set(false);
         unregisterDefaultNetworkCallback();
         frameMailbox.close();
@@ -1267,63 +1267,6 @@ public final class RemoteDeskViewerActivity extends Activity {
         realtimeLogSink.close();
         super.onDestroy();
         AndroidFleetUpdate.viewers.decrementAndGet();
-    }
-
-    private void updateFullscreenBackHandler() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return;
-        }
-
-        if (chrome != null) {
-            if (fullscreenBackHandler == null) {
-                fullscreenBackHandler = new Api33FullscreenBackHandler(this);
-                fullscreenBackHandler.register();
-            }
-            return;
-        }
-
-        clearFullscreenBackHandler();
-    }
-
-    private void clearFullscreenBackHandler() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            fullscreenBackHandler != null) {
-            fullscreenBackHandler.unregister();
-            fullscreenBackHandler = null;
-        }
-    }
-
-    @androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    private static final class Api33FullscreenBackHandler {
-        private final RemoteDeskViewerActivity activity;
-        private final OnBackInvokedCallback callback;
-        private boolean registered;
-
-        Api33FullscreenBackHandler(RemoteDeskViewerActivity activity) {
-            this.activity = activity;
-            callback = activity::handleViewerBack;
-        }
-
-        void register() {
-            if (registered) {
-                return;
-            }
-
-            activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                callback);
-            registered = true;
-        }
-
-        void unregister() {
-            if (!registered) {
-                return;
-            }
-
-            activity.getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
-                callback);
-            registered = false;
-        }
     }
 
     private void runViewer(String host, int port, String password) {
@@ -2694,11 +2637,39 @@ public final class RemoteDeskViewerActivity extends Activity {
         // Only terminal return paths use this. Normal reconnection and active
         // owner telemetry retain their existing status/health update paths.
         runOnUiThread(() -> {
-            if (isFinishing() || isDestroyed() || connectionOwner != null) return;
+            if (sessionEnded || isFinishing() || isDestroyed() || connectionOwner != null) return;
+            sessionEnded = true;
+            setViewerFullscreen(false);
             statusView.setText(text);
             healthView.setText(AndroidViewerStatusText.terminalConnectionDetail(connectedBefore));
-            AndroidUiTheme.styleViewerStatusIndicator(this, connectionIndicator, text);
-            toolbar.post(this::updateViewerToolbarLayout);
+            viewerFrame.setKeepScreenOn(false);
+            viewerFrame.setVisibility(View.GONE);
+            toolbar.setVisibility(View.GONE);
+            chrome.dock.setVisibility(View.GONE);
+            android.widget.ScrollView endPage = new android.widget.ScrollView(this);
+            endPage.setFillViewport(true);
+            endPage.setBackgroundColor(AndroidUiTheme.BACKGROUND);
+            LinearLayout body = new LinearLayout(this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setGravity(Gravity.CENTER);
+            body.setPadding(dp(20), dp(16), dp(20), dp(16));
+            TextView reason = AndroidUiTheme.createSectionTitle(this, text);
+            reason.setGravity(Gravity.CENTER);
+            body.addView(reason);
+            Button back = new Button(this);
+            back.setText("返回设备列表");
+            AndroidUiTheme.styleButton(this, back, AndroidUiTheme.ButtonRole.PRIMARY);
+            back.setOnClickListener(v -> finish());
+            LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(-2, -2);
+            action.topMargin = dp(16);
+            body.addView(back, action);
+            endPage.addView(body);
+            endPage.setOnApplyWindowInsetsListener((v, insets) -> {
+                v.setPadding(0, AndroidDisplay.safeInsets(insets, true).top, 0, 0);
+                return insets;
+            });
+            rootLayout.addView(endPage, new FrameLayout.LayoutParams(-1, -1));
+            endPage.requestApplyInsets();
         });
     }
 

@@ -38,17 +38,41 @@ test('private stdio is selected explicitly and preserves split Chinese messages'
     assert.deepEqual(v.log,[true,'原窗口','继续']);
 });
 
-test('viewing an original client thread and leaving never sends an approval or a turn command', async () => {
+function loadPanel(narrow = false) {
     const elements = new Map(), sent = [];
     const element = id => {
-        if (!elements.has(id)) elements.set(id,{value:'',children:[],setAttribute(){},replaceChildren(){}});
+        if (!elements.has(id)) elements.set(id,{value:'',children:[],contains(){return false;},setAttribute(){},replaceChildren(){}});
         return elements.get(id);
     };
-    const ctx = vm.createContext({document:{getElementById:element},matchMedia:()=>({matches:false}),
+    const media = {matches:narrow, addEventListener(event, listener){this.change = listener;}};
+    const ctx = vm.createContext({document:{getElementById:element,addEventListener(){}},matchMedia:()=>media,
         window:{RemoteCodex:{ready(){},close(){},send(raw){sent.push(JSON.parse(raw));return true;}}},
         cancelAnimationFrame(){},clearTimeout,setTimeout,Option:class {}});
     const app = fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex/app.js'),'utf8');
     vm.runInContext(app,ctx);
+    return {ctx, sent, element, media};
+}
+
+test('Android Back consumes only the mobile history overlay and preserves the draft', () => {
+    const {ctx, sent, element, media} = loadPanel(true);
+    element('prompt').value = 'draft';
+    assert.equal(element('chat').inert, true);
+    assert.equal(ctx.window.codexBack(), true);
+    assert.equal(element('historyBackdrop').hidden, true);
+    assert.equal(element('chat').inert, false);
+    assert.equal(ctx.window.codexBack(), false);
+    element('historyToggle').onclick();
+    assert.equal(element('historyBackdrop').onclick(), true);
+    media.matches = false;
+    media.change();
+    assert.equal(element('history').hidden, false);
+    assert.equal(ctx.window.codexBack(), false);
+    assert.equal(element('prompt').value, 'draft');
+    assert.deepEqual(sent, []);
+});
+
+test('viewing an original client thread and leaving never sends an approval or a turn command', async () => {
+    const {ctx, sent} = loadPanel();
     await vm.runInContext(`(async () => {
         connected = true;
         const original={id:"ide",status:{type:"active",activeFlags:[]}};
