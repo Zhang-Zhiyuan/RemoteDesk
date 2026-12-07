@@ -1,8 +1,10 @@
 """Private browser UI for one authenticated SSH stdio session."""
 import base64
 import collections
+import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import secrets
 import shlex
@@ -18,9 +20,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ASSETS = Path(__file__).resolve().with_name("codex")
 if not ASSETS.is_dir():
     ASSETS = Path(__file__).resolve().parents[2] / "src/RemoteDesk.Codex"
-FILES = {"index.html": "text/html", "app.js": "application/javascript", "style.css": "text/css"}
+FILES = {"index.html": "text/html", "app.js": "application/javascript", "wire.js": "application/javascript", "style.css": "text/css"}
 METHODS = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
 MAX_FRAME = 8 * 1024 * 1024
+UNKNOWN_SYSTEM_COMMAND = "codex -c thread_unload_delay_secs=1 app-server"
 
 
 def remote_command(system):
@@ -29,13 +32,24 @@ def remote_command(system):
         return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode("ascii")
     if system == "linux":
         return "sh -c " + shlex.quote((ASSETS / "launch-linux.sh").read_text(encoding="utf-8"))
-    return "codex -c thread_unload_delay_secs=1 app-server"
+    return UNKNOWN_SYSTEM_COMMAND
+
+
+def client_frame(opcode, data):
+    size = len(data)
+    length = bytes([128 | size]) if size < 126 else (
+        b"\xfe" + size.to_bytes(2, "big") if size <= 65535 else b"\xff" + size.to_bytes(8, "big"))
+    mask = secrets.token_bytes(4)
+    masked = bytes(value ^ mask[index % 4] for index, value in enumerate(data))
+    return bytes([0x80 | opcode]) + length + mask + masked
 
 
 class Panel:
     def __init__(self, command, label):
         self.label = label
         self.token = secrets.token_urlsafe(32)
+        key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        self.accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
         self.condition = threading.Condition()
         self.writer = threading.Lock()
         self.messages = collections.deque()
@@ -43,9 +57,21 @@ class Panel:
         self.closed = False
         self.reason = ""
         self.claimed = False
+        self.stdio = command[-1] == UNKNOWN_SYSTEM_COMMAND
         self.last_visit = time.monotonic()
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        if self.stdio:
+            marker = b"RD-CODEX-STDIO/1\r\n"
+            self.messages.append(marker)
+            self.size = len(marker)
         threading.Thread(target=self.read_output, daemon=True).start()
+        if self.stdio:
+            return
+        try:
+            self.write((f"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode("ascii"))
+        except OSError:
+            pass  # read_output reports SSH's specific exit status.
 
     def end(self, reason):
         with self.condition:
@@ -58,30 +84,31 @@ class Panel:
 
     def read_output(self):
         reason = "远端 Codex 已退出。请确认目标系统账号已安装 Codex，并在其环境中登录。"
+        first = not self.stdio
         try:
             while True:
-                line = self.process.stdout.readline(MAX_FRAME + 1)
-                if not line:
+                chunk = os.read(self.process.stdout.fileno(), 32768)
+                if not chunk:
                     try:
                         code = self.process.wait(timeout=1)
                         if code == 127:
                             reason = "SSH 已连接，但此系统账号找不到 Codex。请安装 Codex CLI 或 VS Code 的 Codex 扩展。"
+                        elif code == 78:
+                            reason = "远端 Codex 后台服务未就绪。请在目标账号的普通终端运行 codex app-server daemon start，并确认该版本支持 app-server proxy。"
                         elif code == 255:
                             reason = "SSH 连接或登录失败。请在此设备的 SSH 终端核对主机指纹、账号和端口后重试。"
                     except subprocess.TimeoutExpired:
                         pass
                     break
-                if len(line) > MAX_FRAME:
-                    reason = "远端返回的单条消息过大。请在目标电脑查看此轮记录。"
-                    break
-                if not isinstance(json.loads(line), dict):
-                    raise ValueError("Unexpected Codex frame")
+                if first:
+                    self.stdio = chunk.startswith(b"R")
+                    first = False
                 with self.condition:
-                    self.condition.wait_for(lambda: self.closed or (len(self.messages) < 128 and self.size + len(line) <= MAX_FRAME))
+                    self.condition.wait_for(lambda: self.closed or self.size < MAX_FRAME)
                     if self.closed:
                         return
-                    self.messages.append(line)
-                    self.size += len(line)
+                    self.messages.append(chunk)
+                    self.size += len(chunk)
                     self.condition.notify_all()
         except (OSError, ValueError, RecursionError):
             reason = "SSH 输出不符合 Codex 协议。请核对目标系统和 Codex 版本。"
@@ -98,11 +125,14 @@ class Panel:
                 raise ValueError()
         elif "id" not in msg or ("result" in msg) == ("error" in msg):
             raise ValueError()
-        encoded = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+        encoded = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode()
+        self.write(encoded + b"\n" if self.stdio else client_frame(1, encoded))
+
+    def write(self, data):
         with self.writer:
             if self.closed:
                 raise BrokenPipeError()
-            self.process.stdin.write(encoded)
+            self.process.stdin.write(data)
             self.process.stdin.flush()
 
     def events(self):
@@ -111,13 +141,12 @@ class Panel:
             batch, total = [], 0
             while self.messages and total < 256 * 1024:
                 frame = self.messages.popleft()
-                batch.append(frame.strip())
+                batch.append(base64.b64encode(frame).decode("ascii"))
                 total += len(frame)
             self.size -= total
             self.condition.notify_all()
-            return (b'{"messages":[' + b",".join(batch) + b'],"closed":' +
-                    json.dumps(self.closed and not self.messages).encode() + b',"error":' +
-                    json.dumps(self.reason).encode() + b"}")
+            return json.dumps({"wire": batch, "closed": self.closed and not self.messages,
+                               "error": self.reason}, separators=(",", ":")).encode()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -161,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
                     if panel.claimed:
                         return self.respond(409)
                     panel.claimed = True
-                return self.respond(200, json.dumps({"label": panel.label}).encode())
+                return self.respond(200, json.dumps({"label": panel.label, "accept": panel.accept}).encode())
             if not panel.claimed:
                 return self.respond(409)
             if self.path == "/api/events":
@@ -170,6 +199,13 @@ class Handler(BaseHTTPRequestHandler):
                 panel.end("已断开")
             elif self.path == "/api/send":
                 panel.send(msg)
+            elif self.path == "/api/pong":
+                if panel.stdio or not isinstance(msg, str) or len(msg) > 168:
+                    return self.respond(400)
+                data = base64.b64decode(msg, validate=True)
+                if len(data) > 125:
+                    return self.respond(400)
+                panel.write(client_frame(10, data))
             else:
                 return self.respond(404)
         except (ValueError, TypeError, UnicodeError, RecursionError):

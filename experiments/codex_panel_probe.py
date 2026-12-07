@@ -2,20 +2,17 @@
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-import owned_ssh_fixture
-import remotedesk_codex as panel
-import remotedesk_linux_relay as relay
-import remotedesk_linux_ssh as ssh
-
 
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -31,13 +28,18 @@ class Model(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", 0))
         data = self.rfile.read(size)
         if self.headers.get("Content-Encoding") == "zstd":
-            import subprocess
-            data = subprocess.run(["zstd", "-qd", "-c"], input=data, capture_output=True, check=True).stdout
+            zstd = ["wsl.exe", "--", "zstd"] if os.name == "nt" and not shutil.which("zstd") else ["zstd"]
+            data = subprocess.run([*zstd, "-qd", "-c"], input=data, capture_output=True, check=True).stdout
         request = json.loads(data)
         effort = (request.get("reasoning") or {}).get("effort")
         with self.server.lock:
             self.server.calls.append({"model": request.get("model"), "effort": effort})
             self.server.report.write_text(json.dumps(self.server.calls))
+        # QA can hold a reply until after all of its submitting clients have exited.
+        wait_file = self.server.report.parent / "hold-reply"
+        deadline = time.monotonic() + 180
+        while wait_file.exists() and time.monotonic() < deadline:
+            time.sleep(.1)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -60,7 +62,11 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.flush()
 
 
-async def run(destination):
+async def run(destination, disconnect_test=False):
+    import owned_ssh_fixture
+    import remotedesk_codex as panel
+    import remotedesk_linux_relay as relay
+    import remotedesk_linux_ssh as ssh
     destination.mkdir(parents=True, exist_ok=True)
     cache = Path.home() / ".cache"
     cache.mkdir(exist_ok=True)
@@ -81,18 +87,10 @@ supports_websockets = false
 ''')
         model.report, model.calls, model.lock = destination / "model-calls.json", [], threading.Lock()
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        # Initialize the test account once before opening multiple app-server processes.
-        import os
+        # Every daemon and thread in this fixture belongs to a unique test account directory.
         binary = shutil.which("codex") or str(Path.home() / ".local/bin/codex")
-        with subprocess.Popen([binary, "app-server"], cwd=workspace, env=dict(os.environ, CODEX_HOME=str(home)),
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as warm:
-            warm.stdin.write(b'{"id":1,"method":"initialize","params":{"clientInfo":{"name":"probe","version":"1"}}}\n')
-            warm.stdin.flush()
-            if "result" not in json.loads(warm.stdout.readline()):
-                raise RuntimeError("Isolated Codex initialization failed")
-            warm.stdin.close()
-            warm.wait(timeout=10)
         fixture = asyncio.create_task(owned_ssh_fixture.run(root, codex_home=home))
+        clients = {}
         try:
             for _ in range(400):
                 if fixture.done():
@@ -126,25 +124,49 @@ supports_websockets = false
                 common = [shutil.which("ssh"), "-F", "/dev/null", "-T", "-o", "HostKeyAlias=owned-target", "-o", "StrictHostKeyChecking=yes",
                           "-o", "UserKnownHostsFile=" + str(known), "-o", "BatchMode=yes", "-i", info["linuxKeyPath"], "-l", info["sshUsername"]]
                 # The target has an isolated CODEX_HOME. Open conversations in the empty project.
-                for name, port in (("direct", info["sshPort"]), ("relay", bridge.sockets[0].getsockname()[1])):
+                def launch(name, port):
                     command = [*common, "-p", str(port), "--", "127.0.0.1", "cd " + shlex.quote(str(workspace)) + " && " + panel.remote_command("linux")]
-                    def start(url, name=name):
-                        (destination / (name + ".url")).write_text(url)
-                        return True
-                    threading.Thread(target=panel.serve, args=(command, "QA · " + name, start), daemon=True).start()
+                    clients[name] = subprocess.Popen([sys.executable, __file__, "--client-url",
+                        str(destination / (name + ".url")), *command], stdin=subprocess.DEVNULL)
+                launch("direct", info["sshPort"])
+                relay_port = bridge.sockets[0].getsockname()[1]
+                if not disconnect_test:
+                    launch("relay", relay_port)
                 (destination / "workspace.txt").write_text(str(workspace))
                 print("Direct SSH and TLS relay ready. Test workspace and panel links are in the chosen output directory.", flush=True)
                 for _ in range(2400):
                     if (destination / "stop").exists():
                         break
+                    if disconnect_test:
+                        if (destination / "kill-client").is_file() and clients["direct"].poll() is None:
+                            clients["direct"].kill()
+                        if clients["direct"].poll() is not None:
+                            (destination / "client-exited").touch(exist_ok=True)
+                        if "relay" not in clients and (destination / "open-relay").is_file():
+                            launch("relay", relay_port)
                     await asyncio.sleep(.25)
         finally:
+            (destination / "hold-reply").unlink(missing_ok=True)
+            for child in clients.values():
+                if child.poll() is None:
+                    child.terminate()
+                child.wait(timeout=10)
             (root / "stop").touch()
             await fixture
+            subprocess.run([binary, "app-server", "daemon", "stop"], cwd=workspace,
+                           env=dict(os.environ, CODEX_HOME=str(home)), capture_output=True, timeout=30)
             model.shutdown()
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--client-url"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/linux"))
+        import remotedesk_codex as panel
+        url_path = Path(sys.argv[2])
+        panel.serve(sys.argv[3:], "QA · " + url_path.stem, lambda url: url_path.write_text(url) > 0)
+        sys.exit(0)
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
-    asyncio.run(run(parser.parse_args().output.resolve()))
+    parser.add_argument("--disconnect-test", action="store_true", help="Open the relay only on request, after detaching the first viewer")
+    options = parser.parse_args()
+    asyncio.run(run(options.output.resolve(), options.disconnect_test))

@@ -193,6 +193,7 @@ final class AndroidSshConnection implements AutoCloseable {
                 String message = "SSH 会话已结束；不会自动重连或重放输入。";
                 if (codex) message = channel.getExitStatus() == 127
                     ? "SSH 已连接，但此系统账号找不到 Codex。请安装 Codex CLI 或 VS Code 的 Codex 扩展。"
+                    : channel.getExitStatus() == 78 ? "远端 Codex 后台服务未就绪。请在目标账号的普通终端运行 codex app-server daemon start，并确认该版本支持 app-server proxy。"
                     : "远端 Codex 已退出。请确认所选系统账号已安装 Codex 并已登录。";
                 listener.ended(message);
             }
@@ -221,7 +222,7 @@ final class AndroidSshConnection implements AutoCloseable {
 
     boolean send(byte[] bytes) {
         synchronized (input) {
-            if (closed.get() || channel == null || !channel.isConnected() || bytes.length == 0 || bytes.length > (codex ? 262145 : 8192)) return false;
+            if (closed.get() || channel == null || !channel.isConnected() || bytes.length == 0 || bytes.length > (codex ? 262144 + 14 : 8192)) return false;
             byte[] copy = bytes.clone();
             if (input.offer(copy)) return true; // Never let congested SSH block the UI/IME thread.
             Arrays.fill(copy, (byte) 0); return false;

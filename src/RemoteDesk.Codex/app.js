@@ -7,16 +7,20 @@ let sequence = 0, view = 0, directory = 0, current = null, threadCursor = null, 
 let connected = false, loading = false, sending = false, activeTurn = null, resumed = false;
 let startedTurn = null;
 let threadBusy = false, archived = false, preferencesChanged = false, requestInFlight = false;
-let transport, closeTransport, closed = false;
+let transport, closeTransport, closed = false, privateStdio = false;
 let release = Promise.resolve(), writerConflict = false;
+let followTimer = 0, joining = null;
 const queuedItems = new Map();
 let paint = 0, queuedChars = 0, listedArchive = null;
 function status(text) { el('status').textContent = text; }
 function errorText(e) { return e && e.message || String(e); }
+function replyStatus() { return privateStdio ? 'Codex 正在回复 · 此机使用兼容连接，请保持面板打开。' : 'Codex 正在回复…'; }
 function controls() {
     el('send').disabled = !connected || loading || sending || threadBusy || archived || !el('prompt').value.trim();
-    el('stop').hidden = !activeTurn || !connected;
+    el('stop').hidden = !startedTurn || startedTurn !== activeTurn || !connected;
     el('stop').disabled = sending || requestInFlight || startedTurn !== activeTurn;
+    el('reviewRequest').hidden = !connected || archived || resumed || !current?.status?.activeFlags?.includes('waitingOnApproval');
+    el('reviewRequest').disabled = loading || joining !== null;
     el('model').disabled = el('effort').disabled = loading || sending || threadBusy || archived || !connected;
     el('prompt').disabled = !connected || loading || sending || archived;
     el('newChat').disabled = !connected || sending || Boolean(activeTurn);
@@ -36,6 +40,7 @@ function rpc(method, params) {
 }
 function stopClient(note) {
     if (closed) return;
+    clearTimeout(followTimer);
     flushItems();
     closed = true; connected = false;
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error('连接已断开')); }
@@ -46,6 +51,9 @@ function showHistory(visible) {
     el('historyToggle').setAttribute('aria-expanded', String(visible));
 }
 function newView(thread, isArchived) {
+    clearTimeout(followTimer);
+    joining = null;
+    el('approvals').replaceChildren();
     if (resumed && current && !activeTurn) releaseThread(current.id);
     writerConflict = false;
     const old = current?.id || '';
@@ -180,8 +188,9 @@ function renderItem(item, parent) {
     if (item?.type === 'userMessage') message(item.id, item.type, userText(item), true, parent);
     if (item?.type === 'agentMessage') message(item.id, item.type, item.text || '', true, parent);
 }
-async function loadTurns(thread, earlier, generation) {
+async function loadTurns(thread, earlier, generation, follow = false) {
     const box = el('transcript'), initialHeight = box.scrollHeight;
+    const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 70;
     el('older').disabled = true;
     try {
         let turns, cursor = null;
@@ -198,7 +207,8 @@ async function loadTurns(thread, earlier, generation) {
         for (const turn of turns) for (const item of turn.items || []) renderItem(item, fragment);
         if (earlier) el('messages').prepend(fragment); else el('messages').append(fragment);
         turnCursor = cursor; el('older').hidden = !cursor;
-        if (earlier) box.scrollTop += box.scrollHeight - initialHeight; else box.scrollTop = box.scrollHeight;
+        if (earlier) box.scrollTop += box.scrollHeight - initialHeight;
+        else if (!follow || pinned) box.scrollTop = box.scrollHeight;
     } finally { if (generation === view) el('older').disabled = false; }
 }
 async function openThread(t, isArchived) {
@@ -209,9 +219,32 @@ async function openThread(t, isArchived) {
         if (generation !== view) return;
         current = thread; threadBusy = thread.status?.type === 'active'; chooseDefaults();
         await loadTurns(thread, false, generation);
-        if (generation === view) status(isArchived ? '已归档 · 可查看历史' : threadBusy ? '远端正在处理本对话，稍后可刷新。' : '可继续此对话');
+        if (generation === view) {
+            status(isArchived ? '已归档 · 可查看历史' : threadBusy ? '远端正在回复，进度会自动刷新。' : '可继续此对话');
+            if (threadBusy && !isArchived) followThread(thread.id, generation);
+        }
     } catch (e) { if (!closed && generation === view) { status(errorText(e)); archived = true; } }
     finally { if (generation === view) { loading = false; controls(); } }
+}
+function followThread(id, generation) {
+    clearTimeout(followTimer);
+    followTimer = setTimeout(async () => {
+        if (closed || generation !== view || !threadBusy) return;
+        try {
+            const {thread} = await rpc('thread/read',{threadId:id,includeTurns:false});
+            if (closed || generation !== view) return;
+            await loadTurns(thread, false, generation, true);
+            if (closed || generation !== view) return;
+            current.status = thread.status;
+            threadBusy = thread.status?.type === 'active';
+            if (!threadBusy) {
+                if (resumed && !activeTurn) releaseThread(id);
+                status('本轮已结束 · 可继续此对话'); controls(); return;
+            }
+            controls();
+        } catch (e) { if (!closed && generation === view) status('暂时无法刷新进度 · '+errorText(e)); }
+        if (!closed && generation === view) followThread(id, generation);
+    }, 3000);
 }
 function releaseThread(threadId) {
     resumed = false;
@@ -257,7 +290,8 @@ async function sendTurn(fork = false) {
         el('title').textContent = current.name || current.preview;
         rememberCurrent();
         if (result.turn && result.turn.status === 'inProgress' && !completed.has(result.turn.id)) {
-            activeTurn = result.turn.id; threadBusy = true; status('Codex 正在回复…');
+            activeTurn = startedTurn = result.turn.id; threadBusy = true;
+            status(replyStatus());
         }
     } catch (e) {
         if (!closed && generation === view) {
@@ -271,10 +305,9 @@ async function sendTurn(fork = false) {
 function serverRequest(msg) {
     const p = msg.params || {}, method = msg.method;
     const reply = (result, error) => Promise.resolve(transport(error ? {id:msg.id,error} : {id:msg.id,result})).catch(e => stopClient(errorText(e)));
-    if (!current || p.threadId !== current.id || !resumed) {
-        void reply(null, {code:-32601,message:'This client does not handle requests outside the selected conversation.'}); return;
-    }
+    if (!current || p.threadId !== current.id || (!resumed && joining !== current.id)) return;
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+        if (Array.from(el('approvals').children).some(card => card.dataset.request === String(msg.id))) return;
         const detail = [p.command, p.cwd, p.grantRoot, p.reason].filter(v => typeof v === 'string').join('\n');
         const card = document.createElement('section'), question = document.createElement('strong'), context = document.createElement('pre');
         question.textContent = method.includes('commandExecution') ? '允许远端执行本次命令？' : '允许远端执行本次文件修改？';
@@ -287,7 +320,6 @@ function serverRequest(msg) {
         }
         el('approvals').append(card);
     } else {
-        void reply(null,{code:-32601,message:'Interactive request unsupported by this client.'});
         status('这项交互需要在远端 Codex 客户端处理。');
     }
 }
@@ -306,6 +338,7 @@ function receive(msg) {
         return;
     }
     if (!current || p.threadId !== current.id) return;
+    if (!resumed && joining !== current.id && msg.method !== 'thread/status/changed' && msg.method !== 'thread/name/updated') return;
     if (msg.method === 'item/agentMessage/delta') {
         queueItem(p.itemId, 'agentMessage', p.delta || '', false); return;
     }
@@ -317,19 +350,28 @@ function receive(msg) {
     }
     if (msg.method === 'turn/started') {
         if (completed.has(p.turn.id)) return;
-        activeTurn = startedTurn = p.turn.id; threadBusy = true; status('Codex 正在回复…');
+        activeTurn = p.turn.id; threadBusy = true; status(replyStatus());
     }
     else if (msg.method === 'turn/completed') {
         if (completed.has(p.turn.id) || (activeTurn && activeTurn !== p.turn.id)) return;
         completed.add(p.turn.id);
         if (completed.size > 64) completed.delete(completed.values().next().value);
         activeTurn = startedTurn = null; threadBusy = false;
+        clearTimeout(followTimer);
         flushItems();
         el('approvals').replaceChildren();
         if (resumed) releaseThread(p.threadId);
         status(p.turn.error?.message || (p.turn.status === 'interrupted' ? '已停止生成' : '本轮已结束'));
     } else if (msg.method === 'thread/status/changed') {
+        current.status = p.status;
+        const wasBusy = threadBusy;
         threadBusy = Boolean(activeTurn) || p.status?.type === 'active';
+        if (!resumed && !loading && !sending && !archived && threadBusy && !wasBusy) followThread(current.id, view);
+        if (!resumed && !archived && !threadBusy && wasBusy && !loading) {
+            const generation = view;
+            void loadTurns(current,false,generation,true).catch(e => { if (!closed && generation === view) status(errorText(e)); });
+            status('本轮已结束 · 可继续此对话');
+        }
     } else if (msg.method === 'thread/name/updated') {
         current.name = p.threadName; el('title').textContent = current.name || current.preview || '已有对话';
         rememberCurrent(); return;
@@ -338,10 +380,12 @@ function receive(msg) {
     controls();
 }
 async function initialize(label) {
-    el('host').textContent = label || '';
+    el('host').textContent = [label, privateStdio ? '兼容连接' : ''].filter(Boolean).join(' · ');
+    el('host').title = privateStdio ? '此面板发起的回复需要保持连接。原应用发起的任务可在退出后继续。' : (label || '');
     try {
         await rpc('initialize',{clientInfo:{name:'remotedesk',title:'RemoteDesk',version:'1'},capabilities:{}});
         await transport({method:'initialized',params:{}});
+        if (closed) return;
         connected = true; status('已连接 · 选择历史对话或开始新对话'); controls();
         await Promise.all([listThreads(), getModels().catch(e => { if (!closed) status('模型列表暂不可用，可用远端默认模型。'+errorText(e)); })]);
     } catch (e) { stopClient('无法连接远端 Codex · '+errorText(e)); }
@@ -358,6 +402,17 @@ el('archived').onchange = () => { void listThreads(); };
 el('moreThreads').onclick = () => { void listThreads(true); };
 el('older').onclick = () => { if (current) loadTurns(current,true,view).catch(e => status(errorText(e))); };
 el('historyToggle').onclick = () => showHistory(el('history').hidden);
+el('reviewRequest').onclick = async () => {
+    if (!current || el('reviewRequest').disabled || el('reviewRequest').hidden) return;
+    const id = current.id, generation = view;
+    joining = id; controls();
+    try {
+        await rpc('thread/resume',{threadId:id,excludeTurns:true});
+        if (generation === view) resumed = true;
+        else if (current?.id !== id && !closed) await rpc('thread/unsubscribe',{threadId:id});
+    } catch (e) { if (!closed && generation === view) status('请在原 Codex 窗口处理本次确认 · '+errorText(e)); }
+    finally { if (generation === view) { joining = null; controls(); } }
+};
 el('stop').onclick = async () => {
     if (!current || !activeTurn || el('stop').disabled) return;
     requestInFlight = true; controls(); status('正在停止生成…');
@@ -366,30 +421,30 @@ el('stop').onclick = async () => {
     finally { requestInFlight=false; controls(); }
 };
 el('disconnect').onclick = async () => {
-    if (activeTurn && !confirm('断开可能会中止正在生成的回复。现在断开？')) return;
+    if (privateStdio && startedTurn && !confirm('此回复由兼容连接发起。现在断开可能中断这条回复，仍要断开吗？')) return;
+    stopClient(privateStdio ? '已断开 · 可以在原应用继续对话' : '已断开 · 已提交的任务在远端继续');
     try { await closeTransport(); } catch { /* The SSH transport may already have closed. */ }
-    finally { stopClient('已断开 · 对话保存在远端'); }
 };
-window.codexReceive = receive;
 window.codexClosed = stopClient;
+let wire;
+function connectWire(label, accept, pong) {
+    wire = new CodexWire(accept, stdio => { privateStdio = stdio; void initialize(label); }, receive, data => {
+        Promise.resolve().then(() => pong(data)).catch(e => stopClient(errorText(e)));
+    }, () => stopClient('已离开远端 Codex 后台服务'));
+}
 if (window.RemoteCodex) {
     transport = msg => { if (!window.RemoteCodex.send(JSON.stringify(msg))) throw new Error('SSH 未就绪或发送队列已满。'); };
     closeTransport = () => window.RemoteCodex.close();
-    window.codexConnected = initialize;
-    const decoder = new TextDecoder('utf-8',{fatal:true});
-    let fragments = [], size = 0, lastChunk = -1;
+    window.codexConnected = (label, accept) => connectWire(label, accept, data => {
+        if (!window.RemoteCodex.pong(data)) throw new Error('无法发送 Codex 心跳。');
+    });
+    let lastChunk = -1;
     window.codexOutput = (base64, sequence) => {
         try {
             if (sequence <= lastChunk) return;
+            if (lastChunk >= 0 && sequence !== lastChunk + 1) throw new Error('Codex 消息接收不完整，请重新连接。');
             lastChunk = sequence;
-            const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-            const parts = decoder.decode(bytes,{stream:true}).split('\n');
-            for (let i = 0; i < parts.length; i++) {
-                const part = parts[i]; size += part.length;
-                if (size > 8 * 1024 * 1024) throw new Error('远端单条消息过大。');
-                if (part) fragments.push(part);
-                if (i < parts.length-1) { receive(JSON.parse(fragments.join(''))); fragments = []; size = 0; }
-            }
+            wire.push(base64);
         } catch (e) { stopClient(errorText(e)); window.RemoteCodex.close(); }
         finally { window.RemoteCodex.ack(sequence); }
     };
@@ -397,7 +452,7 @@ if (window.RemoteCodex) {
 } else {
     const token = location.hash.slice(1);
     const post = async (name, data) => {
-        const response = await fetch('/api/'+name,{method:'POST',cache:'no-store',credentials:'omit',
+        const response = await fetch('/api/'+name,{method:'POST',cache:'no-store',credentials:'omit',keepalive:name === 'close',
             headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(data)});
         if (!response.ok) {
             const detail = await response.json().catch(() => ({}));
@@ -410,8 +465,17 @@ if (window.RemoteCodex) {
     closeTransport = () => post('close',{});
     (async () => {
         try {
-            const info = await post('open',{}); void initialize(info.label);
-            while (!closed) { const batch=await post('events',{}); for (const msg of batch.messages || []) receive(msg); if (batch.closed) stopClient(batch.error); }
-        } catch (e) { stopClient(errorText(e)); }
+            const info = await post('open',{});
+            connectWire(info.label, info.accept, data => post('pong',data));
+            window.addEventListener('pagehide', e => { if (!e.persisted && !closed) void closeTransport().catch(() => {}); });
+            while (!closed) {
+                const batch = await post('events',{});
+                for (const bytes of batch.wire || []) wire.push(bytes);
+                if (batch.closed) stopClient(batch.error);
+            }
+        } catch (e) {
+            stopClient(errorText(e));
+            if (wire) void closeTransport().catch(() => {});
+        }
     })();
 }

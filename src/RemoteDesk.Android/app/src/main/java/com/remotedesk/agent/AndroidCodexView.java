@@ -15,7 +15,11 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Iterator;
 import org.json.JSONArray;
@@ -28,9 +32,12 @@ final class AndroidCodexView {
     private final Activity activity;
     private final Callbacks callbacks;
     private final JSONObject methods;
+    private final SecureRandom random = new SecureRandom();
     private boolean pageReady, initialized;
     private String label;
     private volatile boolean closed;
+    private boolean receivedTransport;
+    private volatile boolean stdio;
 
     interface Callbacks {
         boolean send(byte[] bytes);
@@ -78,7 +85,7 @@ final class AndroidCodexView {
                 if (url.startsWith(ORIGIN)) {
                     String file = url.substring(ORIGIN.length());
                     String mime = switch (file) { case "index.html" -> "text/html"; case "style.css" -> "text/css";
-                        case "app.js" -> "application/javascript"; default -> null; };
+                        case "app.js", "wire.js" -> "application/javascript"; default -> null; };
                     if (mime != null) try { return new WebResourceResponse(mime, "utf-8", activity.getAssets().open("codex/" + file)); }
                     catch (IOException ignored) { }
                 }
@@ -106,18 +113,58 @@ final class AndroidCodexView {
     private void initialize() {
         if (!closed && pageReady && label != null && !initialized) {
             initialized = true;
-            web.evaluateJavascript("codexConnected(" + JSONObject.quote(label) + ")", null);
+            byte[] nonce = new byte[16];
+            random.nextBytes(nonce);
+            String key = Base64.getEncoder().encodeToString(nonce);
+            String accept;
+            try {
+                byte[] challenge = (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII);
+                accept = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1").digest(challenge));
+            } catch (NoSuchAlgorithmException unavailable) { throw new IllegalStateException(unavailable); }
+            String handshake = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+            web.evaluateJavascript("codexConnected(" + JSONObject.quote(label) + "," + JSONObject.quote(accept) + ")", ignored -> {
+                if (!closed && !callbacks.send(handshake.getBytes(StandardCharsets.US_ASCII)))
+                    callbacks.close("Codex 后台连接已断开，请重新打开。");
+            });
         }
     }
 
+    private boolean sendFrame(int opcode, byte[] data) {
+        int size = data.length;
+        int extra = size < 126 ? 0 : size <= 65535 ? 2 : 8;
+        ByteBuffer frame = ByteBuffer.allocate(6 + extra + size);
+        frame.put((byte)(0x80 | opcode));
+        frame.put((byte)(0x80 | (extra == 0 ? size : extra == 2 ? 126 : 127)));
+        if (extra == 2) frame.putShort((short)size);
+        if (extra == 8) frame.putLong(size);
+        byte[] mask = new byte[4];
+        random.nextBytes(mask);
+        frame.put(mask);
+        for (int i = 0; i < size; i++) frame.put((byte)(data[i] ^ mask[i % 4]));
+        return callbacks.send(frame.array());
+    }
+
     void output(String encoded, int sequence) {
-        if (!closed && initialized) web.evaluateJavascript("codexOutput('" + encoded + "'," + sequence + ")", null);
+        if (closed || !initialized) return;
+        if (!receivedTransport && !encoded.isEmpty()) {
+            stdio = Base64.getDecoder().decode(encoded.substring(0, Math.min(4, encoded.length())))[0] == 'R';
+            receivedTransport = true;
+        }
+        web.evaluateJavascript("codexOutput('" + encoded + "'," + sequence + ")", null);
     }
 
     private final class Bridge {
         @JavascriptInterface public void ready() { activity.runOnUiThread(() -> { if (!closed) { pageReady = true; initialize(); } }); }
         @JavascriptInterface public void ack(int sequence) { activity.runOnUiThread(() -> { if (!closed) callbacks.ack(sequence); }); }
         @JavascriptInterface public void close() { activity.runOnUiThread(() -> { if (!closed) callbacks.close("Codex 会话已断开。"); }); }
+        @JavascriptInterface public boolean pong(String value) {
+            if (closed || stdio || value == null || value.length() > 168) return false;
+            try {
+                byte[] data = Base64.getDecoder().decode(value);
+                return data.length <= 125 && sendFrame(10, data);
+            } catch (IllegalArgumentException invalid) { return false; }
+        }
         @JavascriptInterface public boolean send(String value) {
             if (closed || value == null || value.length() > 262144) return false;
             try {
@@ -132,8 +179,10 @@ final class AndroidCodexView {
                         if (!found) return false;
                     }
                 } else if (!msg.has("id") || msg.has("result") == msg.has("error")) return false;
-                byte[] bytes = (msg.toString() + "\n").getBytes(StandardCharsets.UTF_8);
-                return bytes.length <= 262145 && callbacks.send(bytes);
+                byte[] bytes = msg.toString().getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > 262144) return false;
+                if (!stdio) return sendFrame(1, bytes);
+                return callbacks.send(ByteBuffer.allocate(bytes.length + 1).put(bytes).put((byte)'\n').array());
             } catch (JSONException invalid) { return false; }
         }
     }

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
-<title>远端 Codex · RemoteDesk</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><script src="app.js" defer></script></head>
+<title>远端 Codex · RemoteDesk</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><script src="wire.js" defer></script><script src="app.js" defer></script></head>
 <body>
 <header><button id="historyToggle" aria-expanded="true" aria-controls="history">历史对话</button><strong>远端 Codex</strong><span id="host"></span><button id="disconnect">断开</button></header>
 <main>
@@ -10,6 +10,7 @@
 <div id="transcript" tabindex="0"><button id="older" hidden>加载更早的消息</button><div id="messages"></div></div>
 <form id="compose"><div id="status" role="status">正在连接远端 Codex…</div>
 <button type="button" id="fork" hidden>保留原对话，在新分支中发送</button>
+<button type="button" id="reviewRequest" hidden>查看待确认的操作</button>
 <div id="approvals" aria-live="polite"></div>
 <label id="cwdRow">远端项目目录 <input id="cwd" placeholder="留空使用 SSH 登录目录" autocomplete="off" spellcheck="false"></label>
 <label class="sr" for="prompt">发给远端 Codex 的消息</label><textarea id="prompt" rows="2" placeholder="给远端 Codex 发消息" maxlength="32000"></textarea>
