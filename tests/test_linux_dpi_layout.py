@@ -115,7 +115,13 @@ class RealServerDpiLayoutTests(unittest.TestCase):
                             self.assertGreater(ui.relay_list.yview()[0], 0)
                     title = next(item for item in self.descendants(self.root) if isinstance(item, app.tk.Label)
                                  and item.cget("text") == "RemoteDesk")
-                    self.assertLessEqual(title.winfo_rootx() + title.winfo_width(), self.root.winfo_width())
+                    # The compact header removes its decorative title. Tk keeps
+                    # stale bounds for unmapped widgets until the next grid().
+                    if title.winfo_ismapped():
+                        self.assertLessEqual(title.winfo_rootx() + title.winfo_width(), self.root.winfo_width())
+                    header = title.master
+                    for action in ("remote_codex_sessions", "account_package", "exit_app"):
+                        self.assert_control_fits(header.children[action], self.root)
                 ui.main_notebook.select(2)
                 for tree, samples in ((ui.relay_list, {"platform": "Windows", "status": "使用中（可接管）"}),
                                       (ui.device_panel.tree, {"state": "已保存 · 可自动探测"})):
