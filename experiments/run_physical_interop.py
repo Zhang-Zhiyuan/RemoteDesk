@@ -141,6 +141,7 @@ def main():
     parser.add_argument("--linux", required=True, help="key-authenticated user@address")
     parser.add_argument("--linux-address", help="Linux desktop address for direct sessions when SSH uses a separate alias")
     parser.add_argument("--linux-python", default="python3", help="Remote Python interpreter with the GUI test dependencies")
+    parser.add_argument("--linux-path", help="Prepend the installed Linux node's private tools (xdotool, xclip, FFmpeg) to PATH for the isolated fixture")
     parser.add_argument("--windows-ip", required=True); parser.add_argument("--output", required=True)
     parser.add_argument("--relay-server", help="Use native product relay transport in every selected direction, never LAN fallback")
     parser.add_argument("--relay-ssh-pin")
@@ -195,6 +196,8 @@ def main():
     ssh_options = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5"]
     ssh = ["ssh", *ssh_options, args.linux]
     linux_python = shlex.quote(args.linux_python)
+    if args.linux_path:
+        linux_python = "env PATH=" + shlex.quote(args.linux_path) + ':"$PATH" ' + linux_python
     adb = [args.adb, "-s", args.serial]
     linux_ip = args.linux_address or args.linux.split("@")[-1]
     password = secrets.token_urlsafe(24)
@@ -443,7 +446,10 @@ def main():
             def phone_target():
                 raw = require_foreground_phone_target(json.loads(run(adb + ["exec-out", "run-as", package, "cat", "files/interaction-probe.json"])))
                 for key in ("button", "editor"):
-                    b = raw[key + "Bounds"]; raw[key] = [(b[0]+b[2])/2/(raw["screenWidth"]-1), (b[1]+b[3])/2/(raw["screenHeight"]-1)]
+                    b = raw[key + "Bounds"]
+                    if not (0 <= b[0] < b[2] <= raw["screenWidth"] and 0 <= b[1] < b[3] <= raw["screenHeight"]):
+                        raise RuntimeError(f"Android {key} target is not fully on screen")
+                    raw[key] = [(b[0]+b[2])/2/(raw["screenWidth"]-1), (b[1]+b[3])/2/(raw["screenHeight"]-1)]
                 return raw
             for _ in range(20):
                 try:

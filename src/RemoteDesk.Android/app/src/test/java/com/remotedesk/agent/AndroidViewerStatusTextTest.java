@@ -9,6 +9,13 @@ import java.net.SocketTimeoutException;
 import org.junit.Test;
 
 public final class AndroidViewerStatusTextTest {
+    @Test public void relayPairingTimeoutHasItsOwnBudgetAndLocalMessage() {
+        org.junit.Assert.assertTrue(AndroidRelay.VIEWER_PAIR_TIMEOUT_MS > 12_000);
+        AndroidRelay.PairTimeout timeout = new AndroidRelay.PairTimeout();
+        timeout.initCause(new SocketTimeoutException("sensitive transport details"));
+        assertEquals("中继已连接，但目标设备未及时建立通道。请刷新设备列表后重试。",
+            AndroidViewerStatusText.connectionFailure(new IOException(timeout)));
+    }
     @Test public void terminalFailureNoLongerClaimsEncryptionOrWaitingForFrames() {
         assertEquals("连接未建立 · 请返回选择其他设备", AndroidViewerStatusText.terminalConnectionDetail(false));
     }

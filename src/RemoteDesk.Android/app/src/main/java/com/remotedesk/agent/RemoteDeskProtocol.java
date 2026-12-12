@@ -32,8 +32,9 @@ final class RemoteDeskProtocol {
     static final int CAPABILITY_CLIPBOARD_PASTE_SHORTCUT = 1 << 23;
     static final int CAPABILITY_FILE_TRANSFER_RECEIPT = 1 << 24;
     static final int CAPABILITY_FILE_RECEIVE_LOCATION = 1 << 27;
-    static final int CAPABILITY_PRIVACY_SCREEN = 1 << 30;
     static final int CAPABILITY_CLIPBOARD_SNAPSHOT_V1 = 1 << 28;
+    static final int CAPABILITY_PRIVACY_SCREEN = 1 << 30;
+    static final int CAPABILITY_RELIABLE_VIDEO_FEEDBACK = 1 << 31;
 
     static final int VIDEO_CODEC_JPEG = 1;
     static final int VIDEO_CODEC_H264_ANNEX_B = 1 << 1;
@@ -61,6 +62,8 @@ final class RemoteDeskProtocol {
     static final int MESSAGE_PING = 4;
     static final int MESSAGE_PONG = 5;
     static final int MESSAGE_VIDEO_FRAME = 6;
+    static final int MESSAGE_TRACKED_VIDEO_FRAME = 14;
+    static final int MESSAGE_RELIABLE_VIDEO_FEEDBACK = 15;
 
     static final int FRAME_ENCODING_JPEG = 1;
     static final int FRAME_ENCODING_H264_ANNEX_B = 2;

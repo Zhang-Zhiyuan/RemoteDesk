@@ -227,6 +227,9 @@ def viewer(config, output):
     events = queue.Queue()
     relay_options = app.relay.RelayOptions.from_dict(config["relay"]) if "relay" in config else None
     client = app.ViewerConnection(config["host"], config["port"], config["password"], events, 1, relay_options=relay_options)
+    # This target checks video and input only. A Windows host can be on a
+    # real interactive desktop, so never sync its clipboard into the fixture.
+    client.stop_auto_clipboard()
     client.set_display_size(1280, 820)
     report = {"complete": False, "frames": 0, "changes": 0, "status": [], "inputQueued": False,
               "scope": "physical Linux product ViewerConnection and lossless Tk rendering on owned Xvfb",

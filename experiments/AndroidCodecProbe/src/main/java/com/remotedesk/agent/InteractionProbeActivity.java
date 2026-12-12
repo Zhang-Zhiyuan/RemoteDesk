@@ -38,25 +38,34 @@ public final class InteractionProbeActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xfff3f6fb);
-        root.setPadding(48, 180, 48, 80);
+        // Keep the actual touch targets inside the usable area on small,
+        // edge-to-edge displays. A fixed editor center can hit system navigation.
+        int inset = Math.round(12 * getResources().getDisplayMetrics().density);
+        root.setPadding(inset, inset, inset, inset);
+        root.setOnApplyWindowInsetsListener((view, bars) -> {
+            view.setPadding(inset + bars.getSystemWindowInsetLeft(), inset + bars.getSystemWindowInsetTop(),
+                inset + bars.getSystemWindowInsetRight(), inset + bars.getSystemWindowInsetBottom());
+            return bars;
+        });
         TextView title = new TextView(this);
         title.setText("RemoteDesk physical input test\nOnly synthetic test data");
-        title.setTextSize(24);
+        title.setTextSize(16);
+        title.setMaxLines(2);
         title.setTextColor(0xff152030);
         root.addView(title);
         button = new Button(this);
         button.setText("Remote click target: 0");
-        root.addView(button, new LinearLayout.LayoutParams(-1, 220));
+        root.addView(button, new LinearLayout.LayoutParams(-1, 0, 1));
         editor = new EditText(this);
         editor.setSingleLine(true);
         editor.setShowSoftInputOnFocus(false);
         editor.setHint("Remote text input target");
-        root.addView(editor, new LinearLayout.LayoutParams(-1, 220));
+        root.addView(editor, new LinearLayout.LayoutParams(-1, 0, 1));
         TextView animation = new TextView(this);
         animation.setTextColor(0xffffffff);
         animation.setTextSize(24);
         animation.setBackgroundColor(0xff2563eb);
-        root.addView(animation, new LinearLayout.LayoutParams(-1, 360));
+        root.addView(animation, new LinearLayout.LayoutParams(-1, 0, 1));
         masked = preservesMask(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
             && preservesMask(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
             && preservesMask(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);

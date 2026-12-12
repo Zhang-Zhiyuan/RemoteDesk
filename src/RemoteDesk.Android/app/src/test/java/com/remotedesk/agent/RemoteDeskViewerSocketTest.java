@@ -10,6 +10,18 @@ import java.util.Collections;
 import org.junit.Test;
 
 public final class RemoteDeskViewerSocketTest {
+    @Test public void feedbackSurvivesTheRelayMaskAndRequiresBothPeers() throws Exception {
+        int flag = RemoteDeskProtocol.CAPABILITY_RELIABLE_VIDEO_FEEDBACK;
+        int local = RemoteDeskViewerActivity.advertisedViewerCapabilities(Collections.emptyList());
+        int relay = RemoteDeskViewerActivity.relayViewerCapabilities(local);
+        assertEquals(0x80000000, flag);
+        assertTrue(RemoteDeskViewerActivity.reliableVideoNegotiated(local, flag));
+        assertTrue(RemoteDeskViewerActivity.reliableVideoNegotiated(relay, flag));
+        assertTrue(!RemoteDeskViewerActivity.reliableVideoNegotiated(local, ~flag));
+        assertTrue(!RemoteDeskViewerActivity.reliableVideoNegotiated(~flag, flag));
+        assertEquals(0x80, RemoteDeskTransport.encodeViewerCapabilities(flag)[4] & 0xff);
+    }
+
     @Test
     public void viewerAdvertisesAuthenticatedUdpBaselineWithoutH264Decoder() {
         int capabilities = RemoteDeskViewerActivity.advertisedViewerCapabilities(

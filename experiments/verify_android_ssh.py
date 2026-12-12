@@ -67,10 +67,22 @@ try:
         if a.phase=='key-race-before':
             check('reproduced_late_key_read_overrides_explicit_password_mode',result['privateKeySelected'])
         else:
-            check('late_key_read_cannot_override_explicit_password_mode',not result['privateKeySelected'] and '目标 SSH 密码' in result['passwordHint'])
+            check('late_key_read_cannot_override_explicit_password_mode',not result['privateKeySelected'] and result['passwordHint']=='SSH 密码（不保存）')
             command('selectKey','ssh-key-slow');wait(lambda s:'正在读取' in s['status'])
             shell('input','keyevent','KEYCODE_HOME');time.sleep(4)
             result=state();check('background_invalidates_inflight_private_key_read',not result['privateKeySelected'])
+    elif a.phase=='key-mode-switch':
+        # Use the probe's own SAF document. No connection or real secret is needed.
+        wait(lambda s:s['pageReady']);command('key','更多设置 ▸');command('selectKey','ssh-key')
+        selected=wait(lambda s:s['privateKeySelected'])
+        shell('am','broadcast','-n',package+'/com.remotedesk.agent.DpiProbeReceiver',
+              '--es','action','focus','--es','runId','passphrase','--es','text',selected['passwordHint'])
+        time.sleep(.5)
+        shell('input','text','MockPhrase')
+        wait(lambda s:s['passwordLength']==10)
+        command('key','改用密码登录')
+        result=wait(lambda s:not s['privateKeySelected'] and s['passwordHint']=='SSH 密码（不保存）')
+        check('key_passphrase_not_reused_as_ssh_password',result['passwordLength']==0 and not result['connection'])
     elif a.phase=='renderer-error':
         wait(lambda s:s['pageReady']);command('stopRenderer')
         s=wait(lambda s:'显示进程已退出' in s['status'] and not s['pageReady'])

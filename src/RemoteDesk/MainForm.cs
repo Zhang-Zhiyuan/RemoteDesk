@@ -87,7 +87,6 @@ public sealed partial class MainForm : Form
     private TextBox _viewerPasswordBox = null!;
     private ComboBox _discoveredHostsBox = null!;
     private ComboBox _viewerCaptureTargetBox = null!;
-    private ComboBox _viewerVideoModeBox = null!;
     private Button _discoverHostsButton = null!;
     private Button _diagnoseConnectionButton = null!;
     private Button _sendClipboardButton = null!;
@@ -109,11 +108,14 @@ public sealed partial class MainForm : Form
     private ToolStripMenuItem _deleteSavedDeviceMenuItem = null!;
     private TabPage _relayPage = null!;
     private Label _relayServerSummaryLabel = null!;
+    private Button _relaySettingsToggle = null!;
+    private TableLayoutPanel _relaySettings = null!;
+    private bool _relaySettingsExpanded;
+    private bool? _relayWasConfigured;
     private CheckBox _relayRegisterHostBox = null!;
     private CheckBox _relayOptimizeNetworkBox = null!;
     private Label _relayRouteStatusLabel = null!;
     private TextBox _relayViewerPasswordBox = null!;
-    private ComboBox _relayVideoModeBox = null!;
     private Button _relayConfigureButton = null!;
     private Button _relayLoginButton = null!;
     private Button _relayRefreshButton = null!;
@@ -284,13 +286,18 @@ public sealed partial class MainForm : Form
         ApplyDpiMetrics(GetInitialSystemDpi());
         long interfaceBuiltAt = Stopwatch.GetTimestamp();
         ConfigureToolTips();
-        _hostServer.RemoteControlChanged += () => OnUi(UpdateRemoteControlNotice);
+        _hostServer.RemoteControlChanged += () =>
+        {
+            Interlocked.Increment(ref _sshAccessEpoch);
+            OnUi(UpdateRemoteControlNotice);
+        };
         if (_layoutPreview)
         {
             ResumeLayout(performLayout: true);
             return;
         }
         InitializeTray();
+        _hostServer.ReviewSshPairing = ReviewWindowsPairingAsync;
         WireEvents();
         long chromeConfiguredAt = Stopwatch.GetTimestamp();
         RefreshLocalIps();
@@ -1025,6 +1032,7 @@ public sealed partial class MainForm : Form
                 await _refreshPermissionStatus();
         };
         actions.Controls.Add(permissionsButton);
+        actions.Controls.Add(CreateWindowsSshLoginButton());
         actions.Controls.Add(refreshIpButton);
         actions.Controls.Add(minimizeToTrayButton);
         actions.Controls.Add(exportLogButton);
@@ -1129,14 +1137,6 @@ public sealed partial class MainForm : Form
             Enabled = false
         };
         StyleInput(_viewerCaptureTargetBox);
-        _viewerVideoModeBox = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            Width = 150,
-            DropDownWidth = 220
-        };
-        PopulateViewerVideoModes();
-        StyleInput(_viewerVideoModeBox);
         _discoverHostsButton = CreateSecondaryButton("查找设备");
         _diagnoseConnectionButton = CreateSecondaryButton("诊断连接");
         _diagnoseConnectionButton.MinimumSize = Size.Empty;
@@ -1197,7 +1197,7 @@ public sealed partial class MainForm : Form
         _directSshButton = CreateSecondaryButton("SSH · 选择系统…");
         _directSshButton.Click += (_, _) => OpenDirectSsh();
         toolbar.Controls.Add(_directSshButton);
-        const string toolsDescription = "远程屏幕、画面模式、仅观看、剪贴板、文件传输和版本更新";
+        const string toolsDescription = "远程屏幕、仅观看、剪贴板、文件传输和版本更新";
         var toolsToggle = CreateSecondaryButton("展开会话工具 ▾");
         toolsToggle.Name = "viewerToolsToggle";
         toolsToggle.AccessibleDescription = toolsDescription;
@@ -1207,7 +1207,6 @@ public sealed partial class MainForm : Form
         Control[] sessionTools =
         [
             CreateNonWrappingToolbarField("远程屏幕", _viewerCaptureTargetBox),
-            CreateNonWrappingToolbarField("画面模式", _viewerVideoModeBox),
             _viewerInputPauseButton, _sendClipboardButton, _readClipboardButton,
             _sendFileButton, _pasteFilesButton, _pullRemoteFilesButton, _openReceivedFilesButton,
             _transferTasksButton, _remoteUpdateButton
@@ -1431,14 +1430,6 @@ public sealed partial class MainForm : Form
         ResponsiveWindowLayout.ConfigureWrappedCheckBox(_relayOptimizeNetworkBox);
         _relayViewerPasswordBox = CreatePasswordInput();
         _relayViewerPasswordBox.PlaceholderText = "所选远端电脑的设备密钥";
-        _relayVideoModeBox = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            Width = 240,
-            DropDownWidth = 300
-        };
-        PopulateViewerVideoModes(_relayVideoModeBox);
-
         _relayLoginButton = CreatePrimaryButton("登录服务器");
         _relayLogoutButton = CreateSecondaryButton("退出服务器");
         _relayConfigureButton = CreateSecondaryButton("部署 / 更新服务器");
@@ -1446,7 +1437,7 @@ public sealed partial class MainForm : Form
         _fleetCheck = CreateSecondaryButton("更新在线设备");
         _fleetCheck.Click += async (_, _) => await CheckFleetAsync();
         _relayReportAddressButton = CreateSecondaryButton("立即上报本机 IP");
-        _relayAddressButton = CreateSecondaryButton("查看 / 使用 IP");
+        _relayAddressButton = CreateSecondaryButton("查看直连地址");
         _relayConnectButton = CreatePrimaryButton("连接所选设备");
         var configurationActions = new FlowLayoutPanel
         {
@@ -1459,22 +1450,40 @@ public sealed partial class MainForm : Form
         configurationActions.Controls.Add(_relayLoginButton);
         configurationActions.Controls.Add(_relayConfigureButton);
         configurationActions.Controls.Add(_relayLogoutButton);
-        configurationActions.Controls.Add(_relayRefreshButton);
-        configurationActions.Controls.Add(_fleetCheck);
-        configurationActions.Controls.Add(_relayReportAddressButton);
-
-        var configuration = CreateSection(
-            "私有公网中继",
-            "跨局域网时两端主动连接公网服务器；画面与控制仍使用端到端加密",
-            sizeToContent: true);
+        _relaySettingsToggle = CreateSecondaryButton("中继设置 ▾");
+        _relaySettingsToggle.Name = "relaySettingsToggle";
+        _relaySettingsToggle.AccessibleDescription = "登录或部署服务器、发布本机、设置网络、SSH 和软件更新";
+        _relaySettingsToggle.Click += (_, _) => ShowRelaySettings(!_relaySettingsExpanded);
+        var configuration = CreateSection("中继连接", sizeToContent: true, headerAction: _relaySettingsToggle);
+        configuration.Parent!.Margin = new Padding(0);
         AddSettingRow(configuration, 0, "服务器", _relayServerSummaryLabel);
-        AddSettingRow(configuration, 1, "本机上线", _relayRegisterHostBox);
+        _relaySettings = new BufferedTableLayoutPanel
+        {
+            Name = "relaySettings",
+            Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2, Margin = new Padding(0, 4, 0, 8),
+            Padding = new Padding(0, 6, 0, 6), BackColor = SurfaceMutedColor
+        };
+        _relaySettings.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
+        _relaySettings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        configuration.Layout += (_, _) =>
+        {
+            float width = configuration.ColumnStyles[0].Width;
+            if (_relaySettings.ColumnStyles[0].Width != width)
+                _relaySettings.ColumnStyles[0].Width = width;
+        };
+        AddSettingRow(_relaySettings, 0, "服务器管理", configurationActions);
+        AddSettingRow(_relaySettings, 1, "本机上线", _relayRegisterHostBox);
+        AddSettingRow(_relaySettings, 2, "本机地址", _relayReportAddressButton);
+        AddSettingRow(_relaySettings, 3, "网络", networkOptions);
+        AddSettingRow(_relaySettings, 4, "本机 SSH", CreateSshHostSettings());
+        AddSettingRow(_relaySettings, 5, "软件更新", _fleetAutoUpdate);
+        AddSettingRow(_relaySettings, 6, "批量更新", _fleetCheck);
+        configuration.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        configuration.Controls.Add(_relaySettings, 0, 1);
+        configuration.SetColumnSpan(_relaySettings, 2);
         AddSettingRow(configuration, 2, "目标设备密钥", _relayViewerPasswordBox);
-        AddSettingRow(configuration, 3, "画面模式", _relayVideoModeBox);
-        AddSettingRow(configuration, 4, "网络", networkOptions);
-        AddSettingRow(configuration, 5, "管理", configurationActions);
-        AddSettingRow(configuration, 6, "本机 SSH", CreateSshHostSettings());
-        AddSettingRow(configuration, 7, "软件更新", _fleetAutoUpdate);
+        ShowRelaySettings(false);
         ConfigureWrappedActionRow(configurationActions);
 
         _relayDevicesList = new ListView
@@ -1489,12 +1498,7 @@ public sealed partial class MainForm : Form
             BackColor = SurfaceBackColor,
             ForeColor = TextColor
         };
-        _relayDevicesList.Columns.Add("设备名称", 230);
-        _relayDevicesList.Columns.Add("平台", 100);
-        _relayDevicesList.Columns.Add("版本", 125);
-        _relayDevicesList.Columns.Add("状态", 130);
-        _relayDevicesList.Columns.Add("最后响应", 100);
-        _relayDevicesList.Columns.Add("直连 IP / 端口", 270);
+        ConfigureRelayColumns(_relayDevicesList);
         _relayStatusLabel = CreateStatusLine(
             "配置服务器后会显示当前在线的 RemoteDesk 设备。");
         _relayStatusLabel.Dock = DockStyle.Fill;
@@ -1505,7 +1509,7 @@ public sealed partial class MainForm : Form
             AutoSize = true,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = true,
-            Margin = new Padding(0, 10, 0, 0)
+            Margin = new Padding(0)
         };
         deviceActions.Controls.Add(_relayConnectButton);
         deviceActions.Controls.Add(_relayAddressButton);
@@ -1516,7 +1520,8 @@ public sealed partial class MainForm : Form
 
         var online = CreateSection(
             "在线设备",
-            "桌面连接会替换已有桌面会话；SSH 终端独立连接，不挤占桌面");
+            "桌面连接使用 H.264，优先硬件加速。连接后将替换原桌面会话。",
+            headerAction: _relayRefreshButton);
         if (online.Parent is TableLayoutPanel onlineShell)
         {
             onlineShell.AutoSize = false;
@@ -1546,6 +1551,13 @@ public sealed partial class MainForm : Form
         page.Controls.Add(root);
         ResponsiveWindowLayout.ConfigureScrollablePage(page, root);
         return page;
+    }
+
+    private void ShowRelaySettings(bool expanded)
+    {
+        _relaySettingsExpanded = expanded;
+        _relaySettings.Visible = expanded;
+        _relaySettingsToggle.Text = expanded ? "收起设置 ▴" : "中继设置 ▾";
     }
 
     private ContextMenuStrip CreateViewerStatusMenu()
@@ -1667,10 +1679,7 @@ public sealed partial class MainForm : Form
             "Windows 自动迁移端口 40565/40567。");
         SetToolTip(_viewerPasswordBox, "填写与被控端相同的设备密钥。");
         SetToolTip(_viewerCaptureTargetBox, "连接后可切换远程屏幕。");
-        SetToolTip(
-            _viewerVideoModeBox,
-            ViewerVideoModeDescription);
-        SetToolTip(_relayVideoModeBox, ViewerVideoModeDescription);
+        SetToolTip(_relayConnectButton, ViewerVideoModeDescription);
         SetToolTip(_viewerStatusLabel, "右键可复制当前状态，或打开本机文件接收目录。");
         SetToolTip(_openReceivedFilesButton, "打开本机 RemoteDesk 文件接收目录，连接断开时也可使用。");
         SetToolTip(_transferTasksButton, "查看发送、取回文件的进度和保存回执；取消单个任务不会断开远程桌面。");
@@ -1822,9 +1831,6 @@ public sealed partial class MainForm : Form
                     dpi);
                 _viewerCaptureTargetBox.Width = ResponsiveWindowLayout.ScaleLogical(
                     narrow ? 190 : compact ? 230 : 280,
-                    dpi);
-                _viewerVideoModeBox.Width = ResponsiveWindowLayout.ScaleLogical(
-                    narrow ? 126 : compact ? 140 : 156,
                     dpi);
                 _discoverHostsButton.MinimumSize = new Size(
                     ResponsiveWindowLayout.ScaleLogical(narrow ? 84 : 92, dpi),
@@ -2026,21 +2032,8 @@ public sealed partial class MainForm : Form
         return ResponsiveWindowLayout.MeasureFlowLayout(toolbar, availableWidth).Height;
     }
 
-    private void PopulateViewerVideoModes()
-    {
-        PopulateViewerVideoModes(_viewerVideoModeBox);
-    }
-
     internal const string ViewerVideoModeDescription =
         "使用 H.264，优先硬件加速；锁屏或硬件暂不可用时自动恢复 H.264，不切换 JPEG。";
-
-    internal static void PopulateViewerVideoModes(
-        ComboBox videoModeBox)
-    {
-        videoModeBox.Items.Clear();
-        videoModeBox.Items.Add(new ViewerVideoModeItem(ViewerVideoMode.Automatic, "H.264（硬件优先）"));
-        videoModeBox.SelectedIndex = 0;
-    }
 
     internal static void ConfigureResponsiveViewerWorkspace(
         TableLayoutPanel workspace,
@@ -2187,17 +2180,6 @@ public sealed partial class MainForm : Form
             if (_viewerCaptureTargetBox.DropDownWidth != width)
             {
                 _viewerCaptureTargetBox.DropDownWidth = width;
-            }
-        }
-
-        if (_viewerVideoModeBox is not null)
-        {
-            int width = ResponsiveWindowLayout.ScaleLogical(
-                280,
-                dpi);
-            if (_viewerVideoModeBox.DropDownWidth != width)
-            {
-                _viewerVideoModeBox.DropDownWidth = width;
             }
         }
 
@@ -2443,22 +2425,8 @@ public sealed partial class MainForm : Form
 
             UpdateDiscoveryPresence();
         };
-        _viewerVideoModeBox.SelectedIndexChanged += (_, _) =>
-        {
-            if (!_applyingSettings)
-            {
-                SaveSettingsFromUi();
-            }
-        };
         _relayViewerPasswordBox.Leave += (_, _) =>
             SaveSettingsFromUi();
-        _relayVideoModeBox.SelectedIndexChanged += (_, _) =>
-        {
-            if (!_applyingSettings)
-            {
-                SaveSettingsFromUi();
-            }
-        };
         _relayRegisterHostBox.CheckedChanged += async (_, _) =>
         {
             if (_applyingSettings)
@@ -3284,7 +3252,6 @@ public sealed partial class MainForm : Form
         _discoveredHostsBox.KeyDown += ViewerShortcutKeyDown;
         _discoveredHostsList.KeyDown += ViewerShortcutKeyDown;
         _viewerCaptureTargetBox.KeyDown += ViewerShortcutKeyDown;
-        _viewerVideoModeBox.KeyDown += ViewerShortcutKeyDown;
     }
 
     private async void ViewerShortcutKeyDown(object? sender, KeyEventArgs args)
@@ -4394,8 +4361,7 @@ public sealed partial class MainForm : Form
                 route.ServerAddress,
                 route.Port,
                 deviceKey!,
-                GetSelectedViewerVideoMode(
-                    _relayVideoModeBox),
+                ViewerVideoMode.Automatic,
                 route);
             if (_viewerWindow is null ||
                 _viewerWindow.IsDisposed)
@@ -4537,10 +4503,18 @@ public sealed partial class MainForm : Form
             return;
         }
 
-        if (!IsRelayConfigured())
+        // Open the login controls on first use and logout. Routine refreshes
+        // must not collapse the settings while the user is editing them.
+        bool configured = IsRelayConfigured();
+        if (_relayWasConfigured != configured)
+        {
+            _relayWasConfigured = configured;
+            ShowRelaySettings(!configured);
+        }
+        if (!configured)
         {
             _relayServerSummaryLabel.Text =
-                "尚未登录（已有服务器点“登录服务器”，首次部署点“部署 / 更新服务器”）";
+                "尚未登录。请在中继设置中登录已有服务器，或首次部署。";
             _relayServerSummaryLabel.ForeColor = MutedTextColor;
             UpdateRelayActionState();
             return;
@@ -4620,7 +4594,7 @@ public sealed partial class MainForm : Form
                 ViewerConnectionSnapshot BeginDirectConnection()
                 {
                     var current = new ViewerConnectionSnapshot(_viewerHostBox.Text.Trim(), (int)_viewerPortBox.Value,
-                        _viewerPasswordBox.Text, GetSelectedViewerVideoMode()) { ExpectedDeviceId = expectedId };
+                        _viewerPasswordBox.Text, ViewerVideoMode.Automatic) { ExpectedDeviceId = expectedId };
                     _pendingViewerConnection = new PendingViewerConnection(current);
                     _viewerReconnectQualification.BeginManualConnection(current);
                     return current;
@@ -5379,7 +5353,7 @@ public sealed partial class MainForm : Form
             string report = ConnectionDiagnostics.BuildReport(
                 address,
                 port,
-                GetSelectedViewerVideoMode(),
+                ViewerVideoMode.Automatic,
                 FfmpegH264Decoder.AvailablePath,
                 NetworkUtils.GetLocalAddresses(),
                 hosts,
@@ -5396,7 +5370,7 @@ public sealed partial class MainForm : Form
             string report = ConnectionDiagnostics.BuildReport(
                 address,
                 port,
-                GetSelectedViewerVideoMode(),
+                ViewerVideoMode.Automatic,
                 FfmpegH264Decoder.AvailablePath,
                 NetworkUtils.GetLocalAddresses(),
                 Array.Empty<DiscoveredHost>(),
@@ -6712,7 +6686,6 @@ public sealed partial class MainForm : Form
             _viewerHostBox.Text = _settings.Viewer.Host ?? string.Empty;
             _viewerPortBox.Value = ClampToRange(_settings.Viewer.Port, _viewerPortBox);
             _viewerAutoPortBox.Checked = _settings.Viewer.AutoDetectPort;
-            SetSelectedViewerVideoMode(_settings.Viewer.VideoMode);
             _viewerPasswordBox.Text = string.IsNullOrWhiteSpace(viewerPassword) ? DefaultAccessPassword : viewerPassword;
             _relayRegisterHostBox.Checked =
                 _settings.Relay.RegisterThisDevice;
@@ -6722,9 +6695,6 @@ public sealed partial class MainForm : Form
             _allowPrivacyScreenBox.Checked = _settings.Host.AllowPrivacyScreen;
             _ = _hostServer.SetPrivacyScreenAllowedAsync(_settings.Host.AllowPrivacyScreen);
             _relayViewerPasswordBox.Text = ""; // Filled only for the selected device, never a global fallback.
-            SetSelectedViewerVideoMode(
-                _relayVideoModeBox,
-                _settings.Relay.VideoMode);
             UpdateRelayServerSummary();
             UpdateDiscoveredHosts(_lastDiscoveredHosts, silent: true);
         }
@@ -6795,8 +6765,8 @@ public sealed partial class MainForm : Form
             _settings.Viewer.Host = _viewerHostBox.Text.Trim();
             _settings.Viewer.Port = (int)_viewerPortBox.Value;
             _settings.Viewer.AutoDetectPort = _viewerAutoPortBox.Checked;
-            _settings.Viewer.VideoMode = GetSelectedViewerVideoMode();
-            _settings.Viewer.PreferH264 = _settings.Viewer.VideoMode != ViewerVideoMode.StableJpeg;
+            _settings.Viewer.VideoMode = ViewerVideoMode.Automatic;
+            _settings.Viewer.PreferH264 = true;
             _settings.Viewer.ProtectedPassword = AppSettingsService.ProtectSecret(_viewerPasswordBox.Text);
             if (_viewerCaptureTargetBox.SelectedItem is CaptureTargetInfo captureTarget)
             {
@@ -6806,8 +6776,7 @@ public sealed partial class MainForm : Form
             _settings.Relay.RegisterThisDevice =
                 _relayRegisterHostBox.Checked;
             _settings.Relay.OptimizeNetworkRoute = _relayOptimizeNetworkBox.Checked;
-            _settings.Relay.VideoMode =
-                GetSelectedViewerVideoMode(_relayVideoModeBox);
+            _settings.Relay.VideoMode = ViewerVideoMode.Automatic;
             // Legacy global relay keys are retained for old settings compatibility,
             // but new keys are saved per authenticated device after connection.
 
@@ -6852,48 +6821,6 @@ public sealed partial class MainForm : Form
         var item = new ListViewItem();
         UpdateRelayDeviceListItem(item, device, localDeviceId);
         return item;
-    }
-
-    private ViewerVideoMode GetSelectedViewerVideoMode()
-    {
-        return GetSelectedViewerVideoMode(_viewerVideoModeBox);
-    }
-
-    private static ViewerVideoMode GetSelectedViewerVideoMode(
-        ComboBox videoModeBox)
-    {
-        return videoModeBox.SelectedItem is ViewerVideoModeItem item
-            ? item.Mode
-            : ViewerVideoMode.Automatic;
-    }
-
-    private void SetSelectedViewerVideoMode(ViewerVideoMode videoMode)
-    {
-        SetSelectedViewerVideoMode(
-            _viewerVideoModeBox,
-            videoMode);
-    }
-
-    private static void SetSelectedViewerVideoMode(
-        ComboBox videoModeBox,
-        ViewerVideoMode videoMode)
-    {
-        if (!Enum.IsDefined(videoMode))
-        {
-            videoMode = ViewerVideoMode.Automatic;
-        }
-
-        for (int index = 0; index < videoModeBox.Items.Count; index++)
-        {
-            if (videoModeBox.Items[index] is ViewerVideoModeItem item &&
-                item.Mode == videoMode)
-            {
-                videoModeBox.SelectedIndex = index;
-                return;
-            }
-        }
-
-        videoModeBox.SelectedIndex = 0;
     }
 
     private void SelectLocalCaptureTarget(string? targetId)
@@ -7116,7 +7043,7 @@ public sealed partial class MainForm : Form
         _viewerToggleButton.Text = "连接";
         _viewerToggleButton.Enabled = true;
         ApplyButtonStyle(_viewerToggleButton, PrimaryColor, Color.White, PrimaryColor);
-        SetToolTip(_viewerToggleButton, "连接到当前 IP/主机名，必要时会尝试相同设备密钥远程启动。");
+        SetToolTip(_viewerToggleButton, "连接到当前 IP/主机名，必要时会尝试相同设备密钥远程启动。" + ViewerVideoModeDescription);
     }
 
     private void UpdateRelayActionState()
@@ -7152,8 +7079,6 @@ public sealed partial class MainForm : Form
             !_viewerClient.IsConnected &&
             !_viewerActionInProgress &&
             !_relayOperationInProgress;
-        _relayVideoModeBox.Enabled =
-            _relayViewerPasswordBox.Enabled;
         _relayDevicesList.Enabled =
             !_viewerActionInProgress;
         UpdateSshActionState();
@@ -7220,7 +7145,6 @@ public sealed partial class MainForm : Form
         _discoveredHostsList.Enabled = enabled;
         _discoverHostsButton.Enabled = enabled;
         _diagnoseConnectionButton.Enabled = enabled;
-        _viewerVideoModeBox.Enabled = enabled;
         UpdateSavedDeviceActionState();
         UpdateRelayActionState();
     }
@@ -8516,7 +8440,11 @@ public sealed partial class MainForm : Form
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             titleLabel.Dock = DockStyle.Fill;
             titleLabel.TextAlign = ContentAlignment.MiddleLeft;
+            headerAction.Margin = Padding.Empty;
+            headerAction.Padding = new Padding(9, 3, 9, 3);
+            headerAction.MinimumSize = new Size(84, 30);
             header.Controls.Add(headerAction, 1, 0);
+            if (header.RowCount == 2) header.SetRowSpan(headerAction, 2);
         }
         if (!string.IsNullOrWhiteSpace(subtitle))
         {
@@ -8880,16 +8808,6 @@ public sealed partial class MainForm : Form
                 ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw,
                 true);
-        }
-    }
-
-    private sealed class ViewerVideoModeItem(ViewerVideoMode mode, string label)
-    {
-        public ViewerVideoMode Mode { get; } = mode;
-
-        public override string ToString()
-        {
-            return label;
         }
     }
 

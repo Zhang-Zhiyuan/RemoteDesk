@@ -96,6 +96,49 @@ public sealed class SshAliasUiTests
     });
 
     [Fact]
+    public void WindowsCodexLaunchShowsUsernameAndPublicKeyHelpBeforeAliasAndRejectsPubAsIdentity() => OnSta(() =>
+    {
+        using var dialog = MainForm.CreateSshAliasDialog("Windows", SystemFonts.MessageBoxFont!, "fixture", null, "rd-test",
+            out var user, out var gate, out var identity, out var alias, nativeWindows: true, launchAction: "打开 Codex 会话");
+        var advanced = Assert.IsType<TableLayoutPanel>(alias.Parent);
+        Assert.Equal("sshAdvancedSettings", advanced.Name);
+        Assert.Same(advanced, gate.Parent);
+        Assert.NotSame(advanced, user.Parent);
+        Assert.Contains("Windows 用户名", user.AccessibleName);
+        Assert.Single(dialog.Controls.Find("windowsSshHelp", true));
+        var toggle = Assert.IsType<CheckBox>(dialog.Controls.Find("sshMoreSettings", true).Single());
+        Assert.False(toggle.Checked);
+        Assert.Equal("打开 Codex 会话", Assert.IsType<Button>(dialog.AcceptButton).Text);
+        user.Text = "fixture";
+        identity.Text = @"C:\fixture\key.PUB";
+        var click = typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        click.Invoke(dialog.AcceptButton, [EventArgs.Empty]);
+        Assert.Equal(DialogResult.None, dialog.DialogResult);
+        Assert.True(toggle.Checked);
+        Assert.Contains("公钥", dialog.Controls.Find("sshValidation", true).Single().Text);
+        identity.Clear();
+        click.Invoke(dialog.AcceptButton, [EventArgs.Empty]);
+        Assert.Equal(DialogResult.OK, dialog.DialogResult);
+    });
+
+    [Fact]
+    public void OnlyWindowsLoginOffersWindowsAuthorization() => OnSta(() =>
+    {
+        using var linux = MainForm.CreateSshConnectionDialog("WSL", SystemFonts.MessageBoxFont!, "", out _, out _);
+        Assert.Empty(linux.Controls.Find("windowsSshHelp", true));
+        using var win = MainForm.CreateSshConnectionDialog("Windows", SystemFonts.MessageBoxFont!, "", null,
+            out var user, out var deviceKey, out _, nativeWindows: true);
+        Assert.Same(user.Parent, deviceKey.Parent);
+        Assert.Single(win.Controls.Find("windowsSshHelp", true));
+        Assert.Empty(user.Text);
+        using var host = MainForm.CreateWindowsSshLoginDialog(SystemFonts.MessageBoxFont!);
+        var account = Assert.IsType<TextBox>(host.Controls.Find("windowsSshAccount", true).Single());
+        Assert.True(account.ReadOnly);
+        Assert.Equal(WindowsSshLogin.Username, account.Text);
+        Assert.Empty(host.Controls.Find("windowsSshPublicKey", true).Single().Text);
+    });
+
+    [Fact]
     public void InvalidAliasDoesNotAcceptDialogAndValidAliasUsesExistingInputs() => OnSta(() =>
     {
         using var dialog = MainForm.CreateSshAliasDialog("Owned device", SystemFonts.MessageBoxFont!, "gate-only", null, "50*",

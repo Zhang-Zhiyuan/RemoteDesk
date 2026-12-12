@@ -21,7 +21,10 @@ internal static class FeatureAuditProbe
         string incoming = Path.Combine(output, "incoming");
         Directory.CreateDirectory(incoming);
         int isolatedClipboardCalls = 0;
-        using var client = new RemoteViewerClient(() => incoming, _ => {
+        bool ownedLoopback = !relayAudit && config.TryGetProperty("ownedLoopback", out var loopback) &&
+            loopback.GetBoolean() && config.GetProperty("ownedInputFixture").GetBoolean() &&
+            config.GetProperty("host").GetString() == "127.0.0.1";
+        using var client = new RemoteViewerClient(ownedLoopback, () => incoming, _ => {
             Interlocked.Increment(ref isolatedClipboardCalls);
             return Task.CompletedTask;
         });
@@ -218,7 +221,7 @@ internal static class FeatureAuditProbe
             await client.RequestVideoKeyFrameAsync();
             await Until(() => h264 >= beforeRecovery + 5);
             Check("H.264 continues after a keyframe request", true, new { h264 });
-            using (var replacement = new RemoteViewerClient(() => incoming, _ => Task.CompletedTask))
+            using (var replacement = new RemoteViewerClient(ownedLoopback, () => incoming, _ => Task.CompletedTask))
             {
                 int replacementFrames = 0;
                 replacement.FrameReceived += _ => Interlocked.Increment(ref replacementFrames);

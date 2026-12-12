@@ -5,6 +5,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.text.method.TransformationMethod;
 import android.view.Gravity;
@@ -94,7 +95,7 @@ final class AndroidUiTheme {
 
     static void styleInput(Context context, EditText input) {
         input.setTextColor(TEXT);
-        input.setHintTextColor(Color.rgb(148, 163, 184));
+        input.setHintTextColor(MUTED);
         input.setTextSize(15.0f);
         // TextView.setSingleLine replaces the transformation method, including
         // PasswordTransformationMethod. Styling must not reveal a password.
@@ -111,30 +112,22 @@ final class AndroidUiTheme {
     static void styleButton(Context context, Button button, ButtonRole role) {
         int normal;
         int pressed;
-        int disabled;
         int text;
-        int disabledText;
         switch (role) {
             case PRIMARY:
                 normal = PRIMARY;
                 pressed = PRIMARY_PRESSED;
-                disabled = Color.rgb(147, 197, 253);
                 text = Color.WHITE;
-                disabledText = Color.rgb(248, 250, 252);
                 break;
             case DANGER:
                 normal = DANGER_SOFT;
                 pressed = Color.rgb(254, 226, 226);
-                disabled = Color.rgb(248, 250, 252);
                 text = DANGER;
-                disabledText = Color.rgb(203, 213, 225);
                 break;
             default:
-                normal = Color.rgb(232, 238, 247);
-                pressed = Color.rgb(219, 228, 239);
-                disabled = Color.rgb(248, 250, 252);
+                normal = SURFACE_MUTED;
+                pressed = PRIMARY_SOFT_PRESSED;
                 text = TEXT;
-                disabledText = Color.rgb(148, 163, 184);
                 break;
         }
 
@@ -143,18 +136,30 @@ final class AndroidUiTheme {
             new int[] { android.R.attr.state_pressed },
             new int[] {}
         };
+        int border = role == ButtonRole.SECONDARY ? BORDER : normal;
+        StateListDrawable background = new StateListDrawable();
+        background.addState(states[0], shape(context, SURFACE_MUTED, 12, BORDER, 1));
+        background.addState(states[1], shape(context, pressed, 12, pressed, 1));
+        background.addState(new int[] { android.R.attr.state_focused },
+            shape(context, normal, 12, role == ButtonRole.PRIMARY ? TEXT : PRIMARY, 2));
+        background.addState(states[2], shape(context, normal, 12, border, 1));
+        // Keep a visible gap between adjacent actions without shrinking the hit target.
+        button.setBackgroundTintList(null);
+        button.setStateListAnimator(null);
+        button.setBackground(new InsetDrawable(background, dp(context, 2), dp(context, 3),
+            dp(context, 2), dp(context, 3)));
         button.setAllCaps(false);
+        button.setSingleLine(false);
+        button.setMaxLines(Integer.MAX_VALUE);
+        button.setEllipsize(null);
         button.setTextSize(14.0f);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        button.setMinHeight(dp(context, 48));
-        button.setMinimumHeight(dp(context, 48));
-        button.setPadding(dp(context, 16), 0, dp(context, 16), 0);
-        button.setBackgroundTintList(new ColorStateList(
-            states,
-            new int[] { disabled, pressed, normal }));
+        button.setMinHeight(dp(context, 52));
+        button.setMinimumHeight(dp(context, 52));
+        button.setPadding(dp(context, 10), dp(context, 9), dp(context, 10), dp(context, 9));
         button.setTextColor(new ColorStateList(
             states,
-            new int[] { disabledText, text, text }));
+            new int[] { MUTED, text, text }));
         button.setElevation(0.0f);
     }
 
@@ -165,7 +170,10 @@ final class AndroidUiTheme {
         button.setMaxLines(Integer.MAX_VALUE);
         button.setEllipsize(null);
         button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        button.setPadding(dp(context, 16), dp(context, 12), dp(context, 16), dp(context, 12));
+        button.setPadding(dp(context, 10), dp(context, 12), dp(context, 8), dp(context, 12));
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            button.setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_BALANCED);
+        }
         CharSequence label = button.getText();
         int detail = android.text.TextUtils.indexOf(label, '\n') + 1;
         if (detail > 0 && detail < label.length()) {
@@ -267,7 +275,10 @@ final class AndroidUiTheme {
 
     static void styleViewerToolbarButton(Context context, Button button) {
         int[][] states = new int[][] {
+            new int[] { -android.R.attr.state_enabled },
             new int[] { android.R.attr.state_pressed },
+            new int[] { android.R.attr.state_focused },
+            new int[] { android.R.attr.state_selected },
             new int[] {}
         };
         button.setAllCaps(false);
@@ -278,8 +289,10 @@ final class AndroidUiTheme {
         button.setPadding(dp(context, 14), 0, dp(context, 14), 0);
         button.setBackgroundTintList(new ColorStateList(
             states,
-            new int[] { 0xFF334155, HEADER_SURFACE }));
-        button.setTextColor(Color.WHITE);
+            new int[] { HEADER_SURFACE, 0xFF334155, 0xFF315A88, 0xFF235DA0, 0xFF18283E }));
+        button.setTextColor(new ColorStateList(new int[][] { {-android.R.attr.state_enabled}, {} },
+            new int[] { HEADER_MUTED, Color.WHITE }));
+        button.setStateListAnimator(null);
         button.setElevation(0.0f);
     }
 

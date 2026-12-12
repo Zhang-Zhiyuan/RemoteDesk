@@ -17,6 +17,7 @@ public sealed partial class MainForm
         RelayOnlineDevice? device = _relayDevicesList.Items.Cast<ListViewItem>()
             .Select(item => item.Tag as RelayOnlineDevice).FirstOrDefault(item => item?.DeviceId == id);
         if (device is null) { SetRelayStatus("设备已离线或目录未能刷新，请稍后重试。", MutedTextColor); return; }
+        if (!CanFillDirectEndpoint(id, generation)) return;
         if (device.DirectAddresses.Count == 0)
         {
             MessageBox.Show(this, "设备尚未上报 IP。请更新中继服务器和被控端，或点击对方的“立即上报本机 IP”。\n\n仍可使用中继连接，不需要知道对方 IP。",
@@ -26,14 +27,24 @@ public sealed partial class MainForm
         using var dialog = CreateRelayAddressesDialog(device, _settings.Relay.DeviceId, Font, out ListBox list);
         if (dialog.ShowDialog(this) != DialogResult.OK || list.SelectedIndex < 0 ||
             dialog.AcceptButton is not Button { Enabled: true }) return;
+        // Both the directory refresh and the modal dialog pump UI events. Never
+        // combine the chosen host's address with another row's current key.
+        if (!CanFillDirectEndpoint(id, generation)) return;
+        string deviceKey = _relayViewerPasswordBox.Text;
         _selectedHistoryDevice = GetRecentDevices().FirstOrDefault(saved => RemoteDeviceIdentity.Same(saved.DeviceId, id));
         _viewerHostBox.Text = device.DirectAddresses[list.SelectedIndex];
         _viewerPortBox.Value = device.DirectPort;
         _viewerAutoPortBox.Checked = false;
-        _viewerPasswordBox.Text = _relayViewerPasswordBox.Text;
+        _viewerPasswordBox.Text = deviceKey;
         _tabs.SelectedIndex = 1;
         SetViewerStatus("已填入最新地址和端口。确认设备后点击连接；地址不可达时可回到中继连接。", MutedTextColor);
     }
+
+    private bool CanFillDirectEndpoint(string id, long generation) =>
+        !_isClosing && !IsDisposed && generation == _relayConfigurationGeneration &&
+        !_viewerActionInProgress && !_viewerClient.IsConnected && !IsViewerReconnecting() &&
+        GetSelectedRelayDevice()?.DeviceId == id && IsRelayConfigured() &&
+        _relayKeySelection == RelayDeviceKeys.Scope(CreateRelayOptions(id)) + ":" + id;
 
     internal static Form CreateRelayAddressesDialog(RelayOnlineDevice device, string localDeviceId, Font font, out ListBox addresses)
     {

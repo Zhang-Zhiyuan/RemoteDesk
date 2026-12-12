@@ -1364,8 +1364,7 @@ public final class RemoteDeskViewerActivity extends Activity {
                 // Check the actual DNS-selected peer before writing authentication bytes.
                 AndroidSelfConnectionGuard.requireRemote(connectedSocket, BuildConfig.ALLOW_LOOPBACK_FIXTURES);
             }
-            else AndroidRelay.exchange(connectedSocket,
-                AndroidRelay.request(relayOptions, "viewer").put("deviceId", relayOptions.deviceId));
+            else AndroidRelay.pairViewer(connectedSocket, relayOptions);
             if (!running.get()) throw new IOException("连接已取消。");
             RemoteDeskTransport.SecureSession connectedSession =
                 RemoteDeskTransport.authenticateClient(
@@ -1684,13 +1683,27 @@ public final class RemoteDeskViewerActivity extends Activity {
             return;
         }
 
-        if (message.messageType == RemoteDeskProtocol.MESSAGE_VIDEO_FRAME) {
+        boolean tracked = message.messageType == RemoteDeskProtocol.MESSAGE_TRACKED_VIDEO_FRAME;
+        if (tracked || message.messageType == RemoteDeskProtocol.MESSAGE_VIDEO_FRAME) {
+            RemoteDeskTransport.FrameMessage frame;
+            if (tracked) {
+                if (!reliableVideoNegotiated(owner.lastAdvertisedViewerCapabilities.get(), owner.remoteCapabilities.get())) {
+                    throw new IOException("Unnegotiated reliable video frame.");
+                }
+                frame = owner.videoFeedback.decode(message.payload);
+                // ACK receipt, not rendering. During UDP handover even a frame
+                // we no longer display must release the peer's TCP send window.
+                if (!owner.receipts.offer(new VideoReceipt(owner.videoFeedback.receipt()))) {
+                    throw new IOException("Viewer feedback worker stopped.");
+                }
+            } else {
+                frame = null;
+            }
             AndroidLowLatencyVideoTransport.Viewer activeUdp = owner.lowLatencyVideo;
             if (activeUdp != null && activeUdp.isVideoActive()) {
                 return;
             }
-            RemoteDeskTransport.FrameMessage frame =
-                RemoteDeskTransport.decodeVideoFrame(message.payload);
+            if (!tracked) frame = RemoteDeskTransport.decodeVideoFrame(message.payload);
             long presentation = recordReceivedViewerFrame(owner, frame);
             if (frame.encoding == RemoteDeskProtocol.FRAME_ENCODING_JPEG) {
                 offerJpegFrame(owner, frame, presentation);
@@ -1710,6 +1723,39 @@ public final class RemoteDeskViewerActivity extends Activity {
             prepareH264Surface(owner, frame, presentation);
             decoder.offer(frame);
         }
+    }
+
+    static boolean reliableVideoNegotiated(int local, int remote) {
+        return (local & remote & RemoteDeskProtocol.CAPABILITY_RELIABLE_VIDEO_FEEDBACK) != 0;
+    }
+
+    private static final class VideoReceipt {
+        final byte[] payload;
+        final long receivedAt = System.nanoTime();
+        VideoReceipt(byte[] payload) { this.payload = payload; }
+    }
+
+    private void sendVideoReceipt(ViewerConnectionOwner owner, VideoReceipt receipt) {
+        if (!isCurrentConnectionOwner(owner)) return;
+        try {
+            synchronized (owner.writeLock) {
+                if (owner.closed.get()) return;
+                int delay = (int) Math.min(500, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - receipt.receivedAt));
+                receipt.payload[24] = (byte)delay;
+                receipt.payload[25] = (byte)(delay >>> 8);
+                RemoteDeskTransport.writeMessage(owner.output, RemoteDeskProtocol.MESSAGE_RELIABLE_VIDEO_FEEDBACK,
+                    receipt.payload, owner.session, owner.writeLock);
+            }
+        } catch (IOException | GeneralSecurityException error) {
+            failVideoReceipt(owner, error);
+        }
+    }
+
+    private void failVideoReceipt(ViewerConnectionOwner owner, Throwable error) {
+        if (!isCurrentConnectionOwner(owner)) return;
+        AndroidSessionLog.error("Viewer video receipt failed.", error);
+        // Unblock the current read and let normal connection cleanup/retry run.
+        closeQuietly(owner.socket);
     }
 
     private void offerJpegFrame(
@@ -2736,6 +2782,7 @@ public final class RemoteDeskViewerActivity extends Activity {
             // Closing the owner mailbox is immediate. An already-running
             // BitmapFactory call may finish later, so all published results
             // remain fenced by the exact owner identity and generation.
+            owner.receipts.close();
             owner.jpegDecodeMailbox.close();
             owner.inputQueue.close();
             cancelFuture(owner.pingFuture);
@@ -3010,6 +3057,7 @@ public final class RemoteDeskViewerActivity extends Activity {
     static int advertisedViewerCapabilities(
         List<AndroidH264DecoderDiagnostics.DecoderCandidate> decoderCandidates) {
         return AndroidH264DecoderPolicy.advertisedViewerCapabilities(decoderCandidates) |
+            RemoteDeskProtocol.CAPABILITY_RELIABLE_VIDEO_FEEDBACK |
             RemoteDeskProtocol.CAPABILITY_FILE_CHECKSUM |
             RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_CANCEL |
             RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_RECEIPT |
@@ -3134,6 +3182,11 @@ public final class RemoteDeskViewerActivity extends Activity {
         final Object inputRoutingLock = new Object();
         final ExecutorService inputExecutor = Executors.newSingleThreadExecutor();
         final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
+        final AndroidReliableVideoFeedback videoFeedback = new AndroidReliableVideoFeedback();
+        // Cumulative receipts supersede unsent ones. Reuse this session's
+        // control worker, with no per-frame thread or unbounded queue.
+        final LatestWorkerMailbox<VideoReceipt> receipts = new LatestWorkerMailbox<>(controlExecutor,
+            value -> sendVideoReceipt(this, value), ignored -> { }, error -> failVideoReceipt(this, error));
         final ScheduledExecutorService heartbeatExecutor =
             Executors.newScheduledThreadPool(2);
         final AtomicBoolean closed = new AtomicBoolean();

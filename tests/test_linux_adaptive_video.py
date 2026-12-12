@@ -61,6 +61,13 @@ class AdaptiveVideoTests(unittest.TestCase):
                        (1, 10, 102, 0), (20, 10, 102, 20), (1, 30, .1, 11)] * 10:
             self.assertFalse(controller.observe(*sample))
 
+    def test_sparse_receiver_feedback_alone_does_not_resize_a_native_stream(self):
+        for size in ((3840, 2160), (1920, 1080), (1280, 720)):
+            controller = host.AdaptiveH264ResolutionController(*size, 30)
+            for _ in range(20):
+                self.assertFalse(controller.observe(1.5, .65, .1, .12, receiver_queue_delayed=True))
+            self.assertEqual(size, controller.output_size)
+
     def test_receiver_confirmed_capacity_promotes_at_reading_cadence_with_only_one_additional_trial(self):
         controller = host.AdaptiveH264ResolutionController(3840, 2160, 30, max_bitrate_bps=50_000_000)
         self.reduce(controller)

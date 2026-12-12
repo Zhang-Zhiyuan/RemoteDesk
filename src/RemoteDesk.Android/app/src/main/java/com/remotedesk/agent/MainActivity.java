@@ -283,9 +283,9 @@ public final class MainActivity extends Activity {
         activeSessions.setVisibility(View.GONE);
         addColumnView(connectionColumn, activeSessions);
         directTab = new Button(this);
-        directTab.setText("IP 直连");
+        directTab.setText(R.string.connection_tab_direct);
         relayTab = new Button(this);
-        relayTab.setText("公网中继");
+        relayTab.setText(R.string.connection_tab_relay);
         AndroidUiTheme.styleNavigationTab(this, directTab);
         AndroidUiTheme.styleNavigationTab(this, relayTab);
         directTab.setOnClickListener(v -> selectRoute(false, true));
@@ -345,7 +345,7 @@ public final class MainActivity extends Activity {
             hostColumn,
             AndroidUiTheme.createSectionSubtitle(
                 this,
-                "让其它设备查看并操作此手机。启动成功后自动返回桌面。"));
+                "允许其他设备查看和操作此手机。启动后自动返回桌面。"));
         addLabeledField(hostColumn, "本机设备密钥", passwordEdit);
         CheckBox compatibleHost = new CheckBox(this);
         compatibleHost.setText("免重复录屏授权（无障碍兼容模式）");
@@ -387,7 +387,7 @@ public final class MainActivity extends Activity {
         addColumnView(hostColumn, AndroidUiTheme.createSectionSubtitle(this,
             "Android 11 及以上可用。开启无障碍后不再弹录屏授权，锁屏后仍可连接，约 3 FPS；系统保护的内容除外。关闭此项使用 H.264 流畅模式。"));
         Button unlockPinButton = new Button(this);
-        unlockPinButton.setText("设置 / 清除自动解锁 PIN");
+        unlockPinButton.setText(R.string.manage_unlock_pin);
         AndroidUiTheme.styleButton(this, unlockPinButton, AndroidUiTheme.ButtonRole.SECONDARY);
         unlockPinButton.setOnClickListener(view -> configureUnlockPin());
         addColumnView(hostColumn, unlockPinButton);
@@ -559,29 +559,20 @@ public final class MainActivity extends Activity {
         AndroidMainHeaderLayout header = new AndroidMainHeaderLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(16), dp(12), dp(16), dp(12));
+        header.setPadding(dp(12), dp(8), dp(12), dp(8));
         header.setBackground(AndroidUiTheme.shape(
             this,
             AndroidUiTheme.HEADER,
-            20,
+            16,
             AndroidUiTheme.HEADER,
             0));
         header.setElevation(dp(2));
 
-        TextView mark = new TextView(this);
-        mark.setText(R.string.brand_mark);
-        mark.setTextColor(Color.WHITE);
-        mark.setTextSize(15.0f);
-        mark.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        mark.setGravity(Gravity.CENTER);
-        mark.setBackground(AndroidUiTheme.shape(
-            this,
-            AndroidUiTheme.PRIMARY,
-            14,
-            AndroidUiTheme.PRIMARY,
-            0));
+        android.widget.ImageView mark = new android.widget.ImageView(this);
+        mark.setImageResource(R.drawable.ic_launcher_foreground);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(dp(40), dp(40));
-        markParams.setMarginEnd(dp(12));
+        markParams.setMarginEnd(dp(8));
         header.addView(mark, markParams);
 
         LinearLayout copy = new LinearLayout(this);
@@ -614,7 +605,7 @@ public final class MainActivity extends Activity {
             0,
             ViewGroup.LayoutParams.WRAP_CONTENT,
             1.0f));
-        header.setCompactContent(mark, subtitle);
+        header.setCompactContent(mark, title, subtitle);
         return header;
     }
 
@@ -881,7 +872,7 @@ public final class MainActivity extends Activity {
         for (AndroidSshKeepAliveService.Entry entry : AndroidSshKeepAliveService.connectedSessions()) {
             String sessionId = entry.id;
             Button open = new Button(this);
-            open.setText("继续 " + entry.name);
+            open.setText(getString(R.string.resume_session_named, entry.name));
             AndroidUiTheme.styleButton(this, open, AndroidUiTheme.ButtonRole.SECONDARY);
             open.setMaxLines(2);
             open.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -1095,9 +1086,8 @@ public final class MainActivity extends Activity {
         content.setPadding(dp(24), dp(8), dp(24), dp(8));
         content.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         TextView notice = new TextView(this);
-        notice.setText((AndroidPasswordStore.hasUnlockPin(this) ? "已加密保存 PIN，不会回显。\n" : "尚未保存 PIN。\n") +
-            "可选：仅保存在这台手机的 Android Keystore 加密存储中。通过 RemoteDesk 设备密钥验证的人可以用它解锁手机。\n" +
-            "只支持数字 PIN，失败后不自动重试；更改手机 PIN 后也请更新这里。重启后的首次解锁仍需在手机上完成。留空不修改已保存的 PIN。");
+        notice.setText(getString(R.string.unlock_pin_notice, getString(AndroidPasswordStore.hasUnlockPin(this)
+            ? R.string.unlock_pin_saved : R.string.unlock_pin_missing)));
         content.addView(notice);
         EditText pin = new EditText(this);
         EditText confirm = new EditText(this);

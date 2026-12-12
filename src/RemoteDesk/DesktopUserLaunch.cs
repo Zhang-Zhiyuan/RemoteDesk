@@ -64,6 +64,13 @@ internal static class DesktopUserLaunch
     internal static string[] EditorArguments(string alias) => SshAliasConfig.IsValidAlias(alias)
         ? ["--new-window", "--remote", "ssh-remote+" + alias] : throw new ArgumentException("SSH 别名无效。");
 
+    internal static void CreateSshKey()
+    {
+        var tool = Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-keygen.exe");
+        if (!File.Exists(tool)) throw new IOException("请先安装 Windows OpenSSH 客户端。");
+        Open(tool, "-t ed25519");
+    }
+
     internal static void OpenEditor(string alias) => StartEditor(string.Join(" ", EditorArguments(alias)));
 
     internal static void PairSshKey(string helper, Guid profile) =>

@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import selectors
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -138,6 +139,10 @@ def socket_endpoint_ip(endpoint):
 
 def local_ip_addresses(*, active_only=False):
     """Read all Linux interface addresses, without DNS, commands, or network I/O."""
+    # Relay diagnostics also run on Windows. Its ctypes loader does not
+    # support CDLL(None), and the sockaddr structures below are Linux-only.
+    if not sys.platform.startswith("linux"):
+        raise OSError(errno.ENOSYS, "Linux getifaddrs is unavailable")
     libc = ctypes.CDLL(None, use_errno=True)
     libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_Ifaddrs))]
     libc.getifaddrs.restype = ctypes.c_int
@@ -414,8 +419,11 @@ class Scanner:
         return sock
     def scan(self, target=None, nodes=(), *, discovery_ports=DISCOVERY_PORTS, host_ports=HOST_PORTS, seconds=1.5):
         if self.cancelled.is_set(): return []
-        destinations, own = interfaces(); explicit = set()
-        if socket.has_ipv6: destinations.update(ipv6_discovery_targets())
+        # An explicit address needs the local-address guard below, but never
+        # the broadcast list or the extra 'ip addr' subprocess.
+        destinations, own = (set(), set()) if target else interfaces()
+        explicit = set()
+        if not target and socket.has_ipv6: destinations.update(ipv6_discovery_targets())
         own = {normalized_ip(address) for address in own}
         if not self.allow_self_connection_for_testing:
             own.update(local_ip_addresses())
@@ -431,12 +439,12 @@ class Scanner:
                     if not address.is_unspecified and not address.is_multicast:
                         destinations.add(node.host)
                 except ValueError: pass
-        result = {}; rejected_self_endpoints = set(); started = time.monotonic()
+        result = {}; rejected_self_endpoints = set()
         try:
             udp = self._socket(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)); udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); udp.settimeout(.12)
             udp.bind(("0.0.0.0", 0)); rounds = 0
             udp6 = None
-            if socket.has_ipv6:
+            if socket.has_ipv6 and any(":" in address for address in destinations):
                 try:
                     udp6 = self._socket(socket.socket(socket.AF_INET6, socket.SOCK_DGRAM))
                     udp6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
@@ -447,6 +455,9 @@ class Scanner:
             selector = selectors.DefaultSelector()
             selector.register(udp, selectors.EVENT_READ)
             if udp6 is not None: selector.register(udp6, selectors.EVENT_READ)
+            # Slow socket initialization must not consume the whole discovery
+            # window and skip the first request before the TCP fallback.
+            started = time.monotonic()
             while not self.cancelled.is_set() and time.monotonic()-started < seconds:
                 if rounds == 0 or (rounds == 1 and time.monotonic()-started >= .6):
                     for host in list(destinations)[:40]:

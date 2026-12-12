@@ -37,12 +37,13 @@ public final class AndroidSshTerminalActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private AndroidRelay.Options target;
     private AndroidDirectSshTarget direct;
+    private AndroidSshLogin login;
     private String deviceName, savedKey = "";
     private LinearLayout root, terminalPanel;
     private LinearLayout loginPanel, advanced;
-    private TextView status;
+    private TextView status, keyHelp;
     private EditText username, password, deviceKey;
-    private Button connect, ctrl, moreSettings, devicesButton;
+    private Button connect, ctrl, moreSettings, devicesButton, chooseKey, usePassword;
     private WebView terminal;
     private AndroidCodexView codexView;
     private volatile AndroidSshConnection connection;
@@ -54,6 +55,7 @@ public final class AndroidSshTerminalActivity extends Activity {
     private volatile int inputGeneration;
     private byte[] selectedPrivateKey;
     private int selectionGeneration;
+    private boolean readingKey;
     private boolean identityBusy;
     private volatile boolean foreground;
     private boolean sshConnected;
@@ -67,14 +69,17 @@ public final class AndroidSshTerminalActivity extends Activity {
         context.startActivity(recallIntent(context, options, name));
     }
 
-    static void launch(Context context, AndroidRelay.Options options, String name, String parent) {
-        context.startActivity(recallIntent(context, options, name).putExtra("parentDeviceId", parent));
+    static void launch(Context context, AndroidRelay.Options options, String name, String parent, String platform) {
+        Intent intent = recallIntent(context, options, name).putExtra("sshPlatform", platform);
+        if (parent != null) intent.putExtra("parentDeviceId", parent);
+        context.startActivity(intent);
     }
 
-    static Intent directIntent(Context context, AndroidDirectSshTarget endpoint) {
+    static Intent directIntent(Context context, AndroidDirectSshTarget endpoint, boolean wsl) {
         return new Intent(context, AndroidSshTerminalActivity.class)
             .setData(new android.net.Uri.Builder().scheme("remotedesk-ssh").authority("direct").appendPath(endpoint.alias()).build())
             .addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
+            .putExtra("directWsl", wsl)
             .putExtra("directHost", endpoint.host).putExtra("directPort", endpoint.port);
     }
 
@@ -104,12 +109,16 @@ public final class AndroidSshTerminalActivity extends Activity {
         try {
             if (getIntent().hasExtra("directHost")) {
                 direct = new AndroidDirectSshTarget(getIntent().getStringExtra("directHost"), getIntent().getIntExtra("directPort", 0));
-                deviceName = direct.address();
+                login = AndroidSshLogin.target(null, getIntent().getBooleanExtra("directWsl", false));
+                deviceName = (login == AndroidSshLogin.WSL ? "WSL · " : "") + direct.address();
             } else {
                 AndroidRelay.Options options = AndroidRelaySettings.load(this);
                 if (options == null || !options.tlsCertificateSha256.equals(getIntent().getStringExtra("relayPin")))
                     throw new IOException("服务器登录已变化，请从在线列表重新打开 SSH。");
                 target = options.target(getIntent().getStringExtra("deviceId"));
+                String parent = getIntent().getStringExtra("parentDeviceId");
+                login = AndroidSshLogin.target(getIntent().getStringExtra("sshPlatform"),
+                    parent != null && !parent.equalsIgnoreCase(target.deviceId));
                 deviceName = getIntent().getStringExtra("deviceName");
                 if (deviceName == null) deviceName = target.deviceId;
                 if (deviceName.length() > 120) deviceName = deviceName.substring(0, 120);
@@ -143,12 +152,15 @@ public final class AndroidSshTerminalActivity extends Activity {
         // Keep the full text available through a native, scrollable detail dialog.
         status.setMaxLines(2); status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         status.setMinHeight(AndroidDisplay.dp(this, 48));
+        status.setPaddingRelative(AndroidDisplay.dp(this, 6), 0, AndroidDisplay.dp(this, 8), 0);
         status.setGravity(android.view.Gravity.CENTER_VERTICAL);
         status.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("SSH 状态")
             .setMessage(status.getText()).setPositiveButton("关闭", null).show());
         LinearLayout header = new LinearLayout(this);
         header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(AndroidUiTheme.SURFACE);
         devicesButton = button("返回设备", v -> returnToDevices());
+        AndroidUiTheme.styleInlineAction(this, devicesButton, true);
         header.addView(devicesButton);
         header.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(header);
@@ -156,35 +168,59 @@ public final class AndroidSshTerminalActivity extends Activity {
         ScrollView loginScroll = new ScrollView(this);
         LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL);
         int pad = AndroidDisplay.dp(this, 12); form.setPadding(pad, pad, pad, pad);
-        form.addView(label(direct == null ? "使用目标电脑的系统账号登录。" : "直连目标电脑上的 SSH 服务。"));
+        form.addView(AndroidUiTheme.createSectionSubtitle(this, getString(login.guidance)));
         advanced = new LinearLayout(this); advanced.setOrientation(LinearLayout.VERTICAL);
         advanced.setVisibility(View.GONE);
-        deviceKey = field("设备密钥", true); deviceKey.setText(savedKey);
-        deviceKey.setContentDescription("目标设备密钥；已保存密钥可在此更改，仅用于本次 SSH 连接");
-        if (direct == null) {
-            if (savedKey.isEmpty()) form.addView(deviceKey);
-            else { form.addView(label("已复用保存的设备密钥。")); advanced.addView(deviceKey); }
-        }
-        username = field("目标电脑的系统账号", false); form.addView(username);
+        username = field(getString(login.usernameHint), false); addLoginField(form, username);
         username.setText(getSharedPreferences("ssh_target_accounts", MODE_PRIVATE).getString(hostAlias(), ""));
-        password = field("目标 SSH 密码（不保存）", true); form.addView(password);
-        moreSettings = button("更多设置 ▸", v -> setAdvanced(advanced.getVisibility() != View.VISIBLE));
-        setAdvanced(false);
-        form.addView(moreSettings); form.addView(advanced);
-        advanced.addView(label("以下均为可选项；密码登录无需配置私钥、端口或命令行别名。"));
-        advanced.addView(button("选择 SSH 私钥（可选）", v -> {
+        password = field(getString(R.string.ssh_password_hint), true); addLoginField(form, password);
+        chooseKey = button(getString(R.string.ssh_key_button), v -> {
             Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             try { startActivityForResult(picker, 7101); }
             catch (android.content.ActivityNotFoundException ex) { status.setText("系统没有可用的文件选择器，请使用密码登录或启用文件应用。"); }
-        }));
-        advanced.addView(button("改用密码登录", v -> { clearPrivateKey(); password.setHint("目标 SSH 密码（不保存）"); password.setContentDescription("目标 SSH 密码（不保存）"); status.setText(R.string.ssh_password_mode); }));
+        });
+        form.addView(chooseKey);
+        usePassword = button("改用密码登录", v -> {
+            clearPrivateKey();
+            status.setText(R.string.ssh_password_mode);
+        });
+        AndroidUiTheme.styleInlineAction(this, usePassword, true);
+        usePassword.setVisibility(View.GONE);
+        form.addView(usePassword);
+        keyHelp = AndroidUiTheme.createSectionSubtitle(this, getString(R.string.ssh_login_key_help));
+        form.addView(keyHelp);
+        // The system picker can stop our Activity and clears transient credentials.
+        // Ask for an unsaved relay device key after choosing the SSH authentication method.
+        deviceKey = field("设备密钥", true); deviceKey.setText(savedKey);
+        deviceKey.setContentDescription("目标设备密钥；已保存密钥可在此更改，仅用于本次 SSH 连接");
+        if (direct == null) {
+            if (savedKey.isEmpty()) {
+                form.addView(AndroidUiTheme.createSectionSubtitle(this, "中继还需验证目标设备的 RemoteDesk 设备密钥。"));
+                addLoginField(form, deviceKey);
+            }
+            else {
+                form.addView(AndroidUiTheme.createSectionSubtitle(this, "已复用保存的设备密钥。"));
+                addLoginField(advanced, deviceKey);
+            }
+        }
+        moreSettings = button("更多设置 ▸", v -> setAdvanced(advanced.getVisibility() != View.VISIBLE));
+        AndroidUiTheme.styleInlineAction(this, moreSettings, true);
+        setAdvanced(false);
+        form.addView(moreSettings); form.addView(advanced);
         advanced.addView(button("查看 / 管理主机身份", v -> showHostIdentity()));
         loginScroll.addView(form); loginPanel.addView(loginScroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        LinearLayout loginActions = new LinearLayout(this); loginActions.setPadding(pad, 0, pad, pad);
-        connect = button("连接终端", v -> startConnection(false)); connect.setEnabled(false);
-        loginActions.addView(connect, new LinearLayout.LayoutParams(0, -2, 1));
-        loginActions.addView(button("Codex 会话", v -> startConnection(true)), new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout loginActions = new LinearLayout(this);
+        loginActions.setPadding(pad / 2, pad / 2, pad / 2, pad / 2);
+        loginActions.setBackgroundColor(AndroidUiTheme.SURFACE);
+        connect = button("连接终端", v -> startConnection(false));
+        AndroidUiTheme.styleButton(this, connect, AndroidUiTheme.ButtonRole.PRIMARY);
+        connect.setEnabled(false);
+        Button codex = button("Codex 会话", v -> startConnection(true));
+        for (Button action : new Button[]{ connect, codex }) {
+            action.setPadding(pad / 3, action.getPaddingTop(), pad / 3, action.getPaddingBottom());
+            loginActions.addView(action, new LinearLayout.LayoutParams(0, -1, 1));
+        }
         loginPanel.addView(loginActions); root.addView(loginPanel, new LinearLayout.LayoutParams(-1, 0, 1));
         terminalPanel = new LinearLayout(this); terminalPanel.setOrientation(LinearLayout.VERTICAL);
         terminalPanel.setVisibility(View.GONE);
@@ -220,7 +256,7 @@ public final class AndroidSshTerminalActivity extends Activity {
                     String command = new String[]{"codex", "claude", DeveloperLogin.CODEX, DeveloperLogin.CLAUDE}[index];
                     String encoded = android.util.Base64.encodeToString(command.getBytes(java.nio.charset.StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
                     terminal.evaluateJavascript("sshPaste(" + JSONObject.quote(encoded) + ")", null);
-                    status.setText("命令已填入。确认处于 shell 提示符后按回车。");
+                    status.setText(R.string.ssh_command_ready);
                 }).setNegativeButton("关闭", null).show();
         }));
         horizontal.addView(keys); terminalPanel.addView(horizontal);
@@ -282,6 +318,7 @@ public final class AndroidSshTerminalActivity extends Activity {
 
     private void startConnection(boolean asCodex) {
         if (connection != null || (!asCodex && !pageReady) || identityBusy) return;
+        if (readingKey) { status.setText(R.string.ssh_key_reading); return; }
         if (direct == null) try {
             AndroidRelay.Options saved = AndroidRelaySettings.load(this);
             if (saved == null || !saved.tlsCertificateSha256.equals(target.tlsCertificateSha256))
@@ -296,15 +333,21 @@ public final class AndroidSshTerminalActivity extends Activity {
         }
         String user = username.getText().toString().trim();
         String key = deviceKey.length() == 0 ? savedKey : deviceKey.getText().toString();
-        if (user.isEmpty() || user.length() > 128 || user.matches(".*[\\p{Cntrl}].*") ||
-                (selectedPrivateKey == null && password.length() == 0) || password.length() > 4096 || (direct == null && key.isEmpty()) || key.length() > 4096) {
-            if (direct == null) status.setText(R.string.ssh_credentials_required);
-            else status.setText("请填写目标系统账号和 SSH 密码，或选择 SSH 私钥。");
-            return;
+        switch (AndroidSshLogin.validate(user, password.length(), selectedPrivateKey != null, direct == null, key.length())) {
+            case USERNAME: loginError(username, R.string.ssh_user_required); return;
+            case PASSWORD: loginError(password, R.string.ssh_password_required); return;
+            case CREDENTIAL_LENGTH: loginError(password, R.string.ssh_secret_too_long); return;
+            case DEVICE_KEY:
+                if (deviceKey.getParent() == advanced) setAdvanced(true);
+                loginError(deviceKey, R.string.ssh_device_key_required);
+                return;
+            case NONE: break;
         }
         byte[] secret = password.getText().toString().getBytes(StandardCharsets.UTF_8);
         String sessionId = java.util.UUID.randomUUID().toString();
-        Intent recall = direct == null ? recallIntent(this, target, deviceName) : directIntent(this, direct);
+        Intent recall = direct == null ? recallIntent(this, target, deviceName)
+            .putExtra("sshPlatform", getIntent().getStringExtra("sshPlatform")) :
+            directIntent(this, direct, login == AndroidSshLogin.WSL);
         if (direct == null && getIntent().hasExtra("parentDeviceId")) recall.putExtra("parentDeviceId", getIntent().getStringExtra("parentDeviceId"));
         String sessionName = (asCodex ? "Codex" : "SSH") + " · " + deviceName;
         if (!AndroidSshKeepAliveService.keep(this, sessionId, sessionName, recall,
@@ -398,7 +441,7 @@ public final class AndroidSshTerminalActivity extends Activity {
         owner[0] = next;
         connection = next;
         byte[] privateKey = selectedPrivateKey; selectedPrivateKey = null;
-        password.setHint("目标 SSH 密码（不保存）"); password.setContentDescription("目标 SSH 密码（不保存）");
+        updateKeyMode();
         if (direct == null) next.start(target, key, user, secret, privateKey);
         else next.startDirect(direct, user, secret, privateKey);
     }
@@ -430,7 +473,8 @@ public final class AndroidSshTerminalActivity extends Activity {
     private void setAdvanced(boolean expanded) {
         advanced.setVisibility(expanded ? View.VISIBLE : View.GONE);
         moreSettings.setText(expanded ? "收起更多设置 ▾" : "更多设置 ▸");
-        moreSettings.setContentDescription((expanded ? "收起" : "展开") + "私钥与主机身份设置");
+        moreSettings.setContentDescription((expanded ? "收起" : "展开") +
+            (deviceKey.getParent() == advanced ? "设备密钥与主机身份设置" : "主机身份设置"));
     }
 
     private void returnToDevices() {
@@ -460,8 +504,12 @@ public final class AndroidSshTerminalActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request != 7101 || result != RESULT_OK || data == null || data.getData() == null) return;
-        final int generation = ++selectionGeneration;
+        clearPrivateKey();
+        final int generation = selectionGeneration;
         final android.net.Uri uri = data.getData();
+        readingKey = true;
+        password.setText("");
+        updateKeyMode();
         status.setText(R.string.ssh_key_reading);
         AndroidRelay.thread("SshSelectedKey", () -> {
             byte[] bytes = null;
@@ -469,24 +517,51 @@ public final class AndroidSshTerminalActivity extends Activity {
                 if (stream == null) throw new IOException("不可读取");
                 bytes = AndroidSshProtocol.readPrivateKey(stream);
             } catch (Exception ignored) { }
-            final byte[] selected = bytes;
+            boolean publicKey = bytes != null && AndroidSshProtocol.isPublicKeyDocument(bytes);
+            if (publicKey) Arrays.fill(bytes, (byte) 0);
+            final byte[] selected = publicKey ? null : bytes;
             ui.post(() -> {
                 if (destroyed || generation != selectionGeneration || connection != null) {
                     if (selected != null) Arrays.fill(selected, (byte) 0); return;
                 }
-                if (selected == null) { status.setText(R.string.ssh_key_read_failed); return; }
-                clearPrivateKey(); selectedPrivateKey = selected;
-                password.setText(""); password.setHint("私钥口令（无口令可留空）"); password.setContentDescription("所选 SSH 私钥口令（不保存，无口令可留空）");
-                status.setText(R.string.ssh_key_selected);
+                readingKey = false;
+                selectedPrivateKey = selected;
+                updateKeyMode();
+                status.setText(publicKey ? R.string.ssh_public_key_selected :
+                    selected == null ? R.string.ssh_key_read_failed : R.string.ssh_key_selected);
             });
         }).start();
     }
 
     private void clearPrivateKey() {
         ++selectionGeneration; // Includes an explicit switch back to password while a provider is still reading.
-        if (selectedPrivateKey != null) Arrays.fill(selectedPrivateKey, (byte) 0);
-        selectedPrivateKey = null;
-        if (password != null) { password.setHint("目标 SSH 密码（不保存）"); password.setContentDescription("目标 SSH 密码（不保存）"); }
+        readingKey = false;
+        if (selectedPrivateKey != null) {
+            Arrays.fill(selectedPrivateKey, (byte) 0);
+            selectedPrivateKey = null;
+            // Never reuse a local key passphrase as an SSH password.
+            password.setText("");
+        }
+        updateKeyMode();
+    }
+
+    private void updateKeyMode() {
+        if (keyHelp == null) return;
+        boolean usingKey = selectedPrivateKey != null;
+        chooseKey.setEnabled(!readingKey);
+        chooseKey.setText(usingKey ? R.string.ssh_change_key : R.string.ssh_key_button);
+        usePassword.setVisibility(usingKey || readingKey ? View.VISIBLE : View.GONE);
+        keyHelp.setText(usingKey ? R.string.ssh_key_passphrase_help : R.string.ssh_login_key_help);
+        password.setEnabled(!readingKey);
+        password.setError(null);
+        password.setHint(usingKey ? R.string.ssh_key_hint : R.string.ssh_password_hint);
+        password.setContentDescription(password.getHint());
+    }
+
+    private void loginError(EditText field, int message) {
+        status.setText(message);
+        field.setError(getString(message));
+        field.requestFocus();
     }
 
     private void showHostIdentity() {
@@ -594,6 +669,7 @@ public final class AndroidSshTerminalActivity extends Activity {
         super.onStop();
         if (password != null) password.setText("");
         if (deviceKey != null) deviceKey.setText("");
+        if (selectedPrivateKey != null || readingKey) status.setText(R.string.ssh_key_cleared);
         clearPrivateKey();
         // Established SSH is owned by the visible foreground service, not by
         // page visibility. Explicit disconnect, task removal or destruction ends it.
@@ -610,6 +686,11 @@ public final class AndroidSshTerminalActivity extends Activity {
         ui.removeCallbacksAndMessages(null); super.onDestroy();
     }
     private TextView label(String text) { TextView v = new TextView(this); v.setText(text); v.setTextColor(AndroidUiTheme.TEXT); v.setTextSize(15); return v; }
+    private void addLoginField(LinearLayout section, EditText field) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = AndroidDisplay.dp(this, 8);
+        section.addView(field, params);
+    }
     private EditText field(String hint, boolean secret) {
         EditText field = new EditText(this); field.setHint(hint); field.setContentDescription(hint);
         field.setSingleLine(true); field.setInputType(InputType.TYPE_CLASS_TEXT |

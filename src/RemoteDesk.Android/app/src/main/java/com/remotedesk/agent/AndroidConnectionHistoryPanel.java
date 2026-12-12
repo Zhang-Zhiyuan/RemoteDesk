@@ -79,6 +79,17 @@ final class AndroidConnectionHistoryPanel extends LinearLayout implements AutoCl
             AndroidUiTheme.styleInlineAction(activity, add, true);
             add.setOnClickListener(view -> add());
             header.addView(add);
+            // Include the count and the actual localized add label when deciding whether
+            // they fit. Otherwise large fonts can strand just the count on the next line.
+            header.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                float titleWidth = android.text.Layout.getDesiredWidth(heading.getText(), heading.getPaint());
+                boolean stack = titleWidth + add.getMeasuredWidth() > right - left;
+                int orientation = stack ? VERTICAL : HORIZONTAL;
+                if (orientation == header.getOrientation()) return;
+                header.setOrientation(orientation);
+                heading.setLayoutParams(new LayoutParams(stack ? LayoutParams.MATCH_PARENT : 0,
+                    LayoutParams.WRAP_CONTENT, stack ? 0 : 1));
+            });
         }
         addView(header);
         if (nodes.isEmpty()) {
@@ -133,7 +144,9 @@ final class AndroidConnectionHistoryPanel extends LinearLayout implements AutoCl
             fields[i].setSingleLine(true); fields[i].setHint(hints[i]); fields[i].setSaveEnabled(false);
             fields[i].setContentDescription(hints[i]);
             AndroidUiTheme.styleInput(activity, fields[i]);
-            content.addView(fields[i], new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            LayoutParams params = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+            if (i > 0) params.topMargin = dp(8);
+            content.addView(fields[i], params);
         }
         // Keep the rule visible after typing, and let it wrap with large system
         // fonts instead of clipping it inside a single-line input hint.

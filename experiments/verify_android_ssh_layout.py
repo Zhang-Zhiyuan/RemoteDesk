@@ -54,7 +54,7 @@ try:
         details=dpi('snapshot');capture('status-details')
         check('full_long_status_remains_available_in_dialog',len(details['windows']) > 1 and any(v.get('text')==s['status'] for w in details['windows'] for v in w['views']))
         tap('关闭')
-        for label in ('目标电脑的系统账号','目标 SSH 密码（不保存）'):
+        for label in ('目标电脑的系统账号','SSH 密码（不保存）'):
             detail=dpi('focus',label);time.sleep(.8);detail=dpi('snapshot');capture('ime-'+('username' if '账号' in label else 'password'))
             edit=next(v for w in detail['windows'] for v in w['views'] if v.get('hint')==label)
             check(label+' reachable with real IME',edit['onScreen'] and edit['contentHeight']>=edit['textHeight'] and 'mInputShown=true' in shell('dumpsys','input_method'))
@@ -62,6 +62,10 @@ try:
         detail=dpi('reveal','连接终端');capture('connect-reachable')
         button=next(v for w in detail['windows'] for v in w['views'] if v.get('text')=='连接终端')
         check('connect_button_fully_reachable_after_scroll',button['onScreen'] and button['contentHeight']>=button['textHeight'])
+        codex=next(v for w in detail['windows'] for v in w['views'] if v.get('text')=='Codex 会话')
+        check('login_actions_aligned_and_legible',
+              codex['onScreen'] and codex['contentHeight']>=codex['textHeight'] and
+              not codex['ellipsis'] and not button['ellipsis'] and codex['bounds'][1::2]==button['bounds'][1::2])
         dpi('reveal','更多设置 ▸');tap('更多设置 ▸')
         detail=dpi('reveal','查看 / 管理主机身份');capture('advanced-settings')
         button=next(v for w in detail['windows'] for v in w['views'] if v.get('text')=='连接终端')

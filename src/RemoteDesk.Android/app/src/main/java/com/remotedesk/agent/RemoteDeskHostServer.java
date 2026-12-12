@@ -968,8 +968,10 @@ final class RemoteDeskHostServer {
                         socket);
                 }
             }
-        } catch (Exception ignored) {
-            AndroidSessionLog.error("Input/control loop stopped.", ignored);
+        } catch (RemoteDeskTransport.EndOfMessageStream closed) {
+            AndroidSessionLog.info("Viewer connection closed between messages.");
+        } catch (Exception error) {
+            AndroidSessionLog.error("Input/control loop stopped.", error);
         } finally {
             state.tryStop();
             closeQuietly(socket);

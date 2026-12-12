@@ -110,6 +110,22 @@ final class AndroidSshProtocol {
             MessageDigest.getInstance("SHA-256").digest(hostKey));
     }
 
+    // Recognize common public documents before authentication. Never convert
+    // the user's private key bytes into a String or depend on a provider's file name.
+    static boolean isPublicKeyDocument(byte[] bytes) {
+        int start = 0;
+        while (start < bytes.length && Character.isWhitespace(bytes[start])) start++;
+        for (String prefix : new String[] {"ssh-rsa ", "ssh-ed25519 ", "ssh-dss ", "ecdsa-sha2-",
+                "sk-ssh-", "sk-ecdsa-", "-----BEGIN PUBLIC KEY-----", "-----BEGIN RSA PUBLIC KEY-----",
+                "---- BEGIN SSH2 PUBLIC KEY ----"}) {
+            if (bytes.length - start < prefix.length()) continue;
+            int i = 0;
+            while (i < prefix.length() && bytes[start + i] == prefix.charAt(i)) i++;
+            if (i == prefix.length()) return true;
+        }
+        return false;
+    }
+
     static byte[] readPrivateKey(InputStream input) throws IOException {
         byte[] buffer = new byte[131073];
         try {

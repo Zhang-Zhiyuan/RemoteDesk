@@ -87,6 +87,7 @@ internal sealed partial class RemoteHostServer : IDisposable
     }
 
     public bool HasActiveRemoteControl => _remoteControlActivity.IsActive;
+    internal WindowsSshPairing.Review? ReviewSshPairing { get; set; }
     internal bool HasConnectedClients { get { lock (_clientStateLock) return _activeClients.Count != 0; } }
     public Task DisconnectRemoteControlAsync() => _remoteControlActivity.DisconnectAsync();
 
@@ -978,6 +979,12 @@ internal sealed partial class RemoteHostServer : IDisposable
                 SecureSession session = authentication.Session!;
                 using (session)
                 {
+                    if (authentication.IsSshPairing)
+                    {
+                        await WindowsSshPairing.ServeAsync(stream, session, RemoteDeviceIdentity.LocalId,
+                            ReviewSshPairing, serverCancellationToken);
+                        return;
+                    }
                     using var clientCancellation =
                         CancellationTokenSource.CreateLinkedTokenSource(
                             serverCancellationToken);
@@ -1540,7 +1547,8 @@ internal sealed partial class RemoteHostServer : IDisposable
         CaptureTargetTopologyTaskEnded,
         InputTaskEnded,
         InboundWatchdogTaskEnded,
-        InboundReadTimedOut
+        InboundReadTimedOut,
+        SessionCancelled
     }
 
     internal static async Task<ClientSessionEndReason>
@@ -1579,7 +1587,8 @@ internal sealed partial class RemoteHostServer : IDisposable
             Task captureTask,
             Task? captureTargetTopologyTask,
             Task inputTask,
-            Task inboundWatchdogTask)
+            Task inboundWatchdogTask,
+            CancellationToken sessionToken = default)
     {
         ArgumentNullException.ThrowIfNull(captureTask);
         ArgumentNullException.ThrowIfNull(inputTask);
@@ -1597,6 +1606,11 @@ internal sealed partial class RemoteHostServer : IDisposable
                     inputTask,
                     inboundWatchdogTask)
                 .ConfigureAwait(false);
+        // When the host is stopped or another viewer takes over, any linked
+        // worker can observe cancellation first. Do not report that worker as
+        // the cause of a failure. Preserve independent faults and timeouts.
+        if (completed.IsCanceled && sessionToken.IsCancellationRequested)
+            return ClientSessionEndReason.SessionCancelled;
         if (ReferenceEquals(completed, inboundWatchdogTask))
         {
             return inboundWatchdogTask.Status ==
@@ -1680,7 +1694,8 @@ internal sealed partial class RemoteHostServer : IDisposable
                     captureTask,
                     captureTargetTopologyTask,
                     inputTask,
-                    inboundWatchdogTask)
+                    inboundWatchdogTask,
+                    clientCancellation.Token)
                 .ConfigureAwait(false);
         clientCancellation.Cancel();
         try

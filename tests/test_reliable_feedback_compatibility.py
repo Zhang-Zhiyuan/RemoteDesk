@@ -1,6 +1,7 @@
 """Existing Linux endpoints must preserve the signed high capability bit."""
 import sys
 import struct
+import math
 import unittest
 from pathlib import Path
 
@@ -67,6 +68,58 @@ class ReliableFeedbackCompatibilityTests(unittest.TestCase):
         self.assertIsNone(window.reserve(50_000, 1180))
         self.assertEqual((0, True), window.take_delivery_sample(1181))
         self.assertEqual((0, False), window.take_delivery_sample(1181))
+
+    def test_slow_overlapping_receipts_limit_bursts_then_recover_without_a_restart(self):
+        window = host.ReliableVideoSendWindow()
+        # 1 s per transmitted frame, 400 ms round trip outside the bottleneck.
+        self.assertEqual(1, window.reserve(15000, 0))
+        self.assertEqual(2, window.reserve(15000, 33))
+        window.acknowledge(self.receipt(1, 15000), 1400)
+        self.assertEqual(3, window.reserve(15000, 1400))
+        window.acknowledge(self.receipt(2, 30000), 2400)
+        self.assertEqual(0, window.limited_receipts_left)
+        self.assertEqual(4, window.reserve(15000, 2400))
+        window.acknowledge(self.receipt(3, 45000), 3400)
+        self.assertTrue(window.limited_receipts_left)
+        self.assertEqual(5, window.reserve(1000, 3400))
+        self.assertIsNone(window.reserve(1000, 3550))  # Small frames still respect the count cap.
+        window.acknowledge(self.receipt(5, 61000), 3600)
+        for seq in range(6, 9):
+            at = 3600 + (seq - 5) * 33
+            self.assertEqual(seq, window.reserve(1000, at))
+            window.acknowledge(self.receipt(seq, 61000 + (seq - 5) * 1000), at + 5)
+        self.assertEqual(0, window.limited_receipts_left)
+
+    def test_paced_weak_link_avoids_stale_frames_and_preserves_fast_links(self):
+        def simulate(delay, frame_time, adaptive):
+            window = host.ReliableVideoSendWindow()
+            if not adaptive:
+                window.SLOW_RTT_MS = float("inf")  # Original window, without the extra limiter.
+            pending = []
+            ages = []
+            free_at = 0.0
+            for tick in range(3600):  # 120 s of 30 Hz independent frames, no wall-clock sleeps.
+                now = tick * 1000 / 30
+                while pending and pending[0][0] <= now:
+                    ack, sent, receipt = pending.pop(0)
+                    window.acknowledge(receipt, ack)
+                    if ack >= 20000:
+                        ages.append(ack - sent - delay / 2)
+                seq = window.reserve(15000, now)
+                if seq is not None:
+                    free_at = max(now, free_at) + frame_time
+                    pending.append((free_at + delay, now, self.receipt(seq, seq * 15000)))
+            return len(ages), sorted(ages)[math.ceil(.95 * len(ages)) - 1]
+
+        for delay, frame_time in ((370, 1000), (400, 1000), (445, 1000), (400, 1600)):
+            with self.subTest(delay=delay, frame_time=frame_time):
+                old_count, old_p95 = simulate(delay, frame_time, False)
+                count, p95 = simulate(delay, frame_time, True)
+                self.assertLess(p95, .9 * old_p95)
+                self.assertGreaterEqual(count, .95 * old_count)
+        for delay in (5, 400, 1200):
+            with self.subTest(fast_link_delay=delay):
+                self.assertEqual(simulate(delay, 3, False), simulate(delay, 3, True))
 
 
 if __name__ == "__main__":

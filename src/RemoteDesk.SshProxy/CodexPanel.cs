@@ -237,7 +237,7 @@ internal static class CodexPanel
     {
         127 => "SSH 已连接，但此系统账号找不到 Codex。请安装 Codex CLI 或 VS Code 的 Codex 扩展。",
         78 => "远端 Codex 后台服务未就绪。请在目标账号的普通终端运行 codex app-server daemon start，并确认该版本支持 app-server proxy。",
-        255 => "SSH 连接或登录失败。请在此设备的 SSH 终端核对主机指纹、账号和端口后重试。",
+        255 => "SSH 连接或登录失败。请先用终端核对账号、端口和主机指纹。Windows 没有登录密码时，请到目标电脑「被控端 → SSH 登录」查看用户名并授权公钥。",
         _ => "远端 Codex 已退出。请确认目标系统账号已安装 Codex 并已登录。"
     };
 

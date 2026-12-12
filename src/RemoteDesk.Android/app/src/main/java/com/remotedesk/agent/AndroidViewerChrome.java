@@ -180,7 +180,7 @@ final class AndroidViewerChrome {
         privacy.setText(state == null ? "隐私屏…" : state.label());
         privacy.setContentDescription(privacy.getText() + "，长按可恢复本地显示或刷新状态");
         privacy.setEnabled(supported && (state == null || state.command != 2));
-        mark(privacy, state != null && state.status != null && state.status.enabled);
+        privacy.setSelected(state != null && state.status != null && state.status.enabled);
     }
 
     void keyboard(boolean open) {
@@ -188,12 +188,12 @@ final class AndroidViewerChrome {
         if (!open) compactKeys = false;
         if (open) { mouseOpen = false; mousePanel.setVisibility(View.GONE); }
         keyboardPanel.setVisibility(open ? View.VISIBLE : View.GONE);
-        mark(keyboard, open); mark(mouse, mouseOpen); adapt(compact);
+        keyboard.setSelected(open); mouse.setSelected(mouseOpen); adapt(compact);
     }
 
     void setMouseOpen(boolean open) {
         if (open && keyboardOpen) actions.keyboard(false);
-        mouseOpen = open; mousePanel.setVisibility(open ? View.VISIBLE : View.GONE); mark(mouse, open);
+        mouseOpen = open; mousePanel.setVisibility(open ? View.VISIBLE : View.GONE); mouse.setSelected(open);
     }
 
     void controls(boolean enabled) {
@@ -217,7 +217,7 @@ final class AndroidViewerChrome {
         watchOnly.setText(readOnly ? "远端仅观看" : paused ? "仅观看：开" : "仅观看：关");
         watchOnly.setContentDescription(readOnly ? "远端未开放输入，可以缩放浏览" :
             paused ? "已暂停输入，点击恢复控制" : "点击暂停对远端的输入");
-        mark(watchOnly, paused || readOnly);
+        watchOnly.setSelected(paused || readOnly);
         modeInitialized = false;
         mode(previousTrackpad, previousLocked);
     }
@@ -243,7 +243,10 @@ final class AndroidViewerChrome {
         compactSwitch.setVisibility(smallHeight ? View.VISIBLE : View.GONE);
         compactClose.setVisibility(smallHeight && compactKeys ? View.VISIBLE : View.GONE);
         String toggleLabel = compactKeys ? "文字" : "按键";
-        if (!toggleLabel.contentEquals(compactSwitch.getText())) compactSwitch.setText(toggleLabel);
+        if (!toggleLabel.contentEquals(compactSwitch.getText())) {
+            compactSwitch.setText(toggleLabel);
+            compactSwitch.setContentDescription(toggleLabel);
+        }
         layoutKeyboardRow(shortcutStrip, smallHeight);
         layoutKeyboardRow(entryRow, smallHeight);
     }
@@ -258,7 +261,13 @@ final class AndroidViewerChrome {
     }
 
     void phoneNavigation(String platform) {
-        androidRemote = AndroidViewerNavigation.isAndroid(platform);
+        boolean isPhone = AndroidViewerNavigation.isAndroid(platform);
+        if (androidRemote != isPhone) {
+            androidRemote = isPhone;
+            // DeviceInfo and input permissions may arrive in either order.
+            modeInitialized = false;
+            mode(previousTrackpad, previousLocked);
+        }
         for (Button navigation : new Button[] {phoneBack, phoneHome, phoneRecents})
             navigation.setEnabled(androidRemote && composer.isEnabled());
         adapt(compact);
@@ -269,7 +278,9 @@ final class AndroidViewerChrome {
         modeInitialized = true; previousTrackpad = trackpad; previousLocked = locked;
         mode.setText(trackpad ? "触控板" : "直接触摸");
         mode.setContentDescription(trackpad ? "当前触控板模式，点击切换直接触摸" : "当前直接触摸模式，点击切换触控板");
-        drag.setText(locked ? "结束拖动" : "拖动锁定"); mark(drag, locked);
+        drag.setText(locked ? "结束拖动" : "拖动锁定");
+        drag.setContentDescription(drag.getText());
+        drag.setSelected(locked);
         hint.setText(remoteReadOnly ? (androidRemote ? "仅可观看 · 如需控制，请检查被控手机的无障碍权限" : "远端未开放输入 · 可双指缩放浏览") :
             inputPaused ? "已暂停输入 · 可缩放浏览，已确认文件继续发送" : locked ? "拖动已锁定 · 移动手指定位 · 点结束拖动释放" :
             trackpad ? "滑动移鼠标 · 轻触点击 · 双指滚动" : "轻触定位并点击 · 单指拖动 · 双指滚动");
@@ -307,10 +318,6 @@ final class AndroidViewerChrome {
         view.setFillViewport(true);
         view.setHorizontalScrollBarEnabled(false); view.addView(content);
         return view;
-    }
-    private void mark(Button button, boolean selected) {
-        button.setSelected(selected);
-        button.setBackgroundTintList(android.content.res.ColorStateList.valueOf(selected ? 0xff235da0 : 0xff18283e));
     }
     private int dp(float value) { return AndroidDisplay.dp(activity, value); }
 }

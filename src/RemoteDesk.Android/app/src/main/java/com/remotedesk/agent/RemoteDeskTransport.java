@@ -29,6 +29,7 @@ final class RemoteDeskTransport {
     private static final int NONCE_LENGTH = 32;
     private static final int PROOF_LENGTH = 32;
     private static final int AES_TAG_LENGTH = 16;
+    static final int ENCRYPTED_RECORD_OVERHEAD = ENCRYPTED_HEADER_LENGTH + HEADER_LENGTH + AES_TAG_LENGTH;
     private static final int FRAME_HEADER_LENGTH = 24;
     private static final int VIDEO_FRAME_HEADER_LENGTH = 32;
     private static final int INPUT_PAYLOAD_LENGTH = 14;
@@ -212,6 +213,10 @@ final class RemoteDeskTransport {
         return writeEncrypted(output, plain, session, writeLock);
     }
 
+    static final class EndOfMessageStream extends EOFException {
+        EndOfMessageStream() { super("RemoteDesk connection closed."); }
+    }
+
     static ProtocolMessage readMessage(InputStream input, SecureSession session)
         throws IOException, GeneralSecurityException {
         return readMessage(input, session, null);
@@ -219,7 +224,7 @@ final class RemoteDeskTransport {
 
     static ProtocolMessage readMessage(InputStream input, SecureSession session,
         AndroidMessageReceiveProgress progress) throws IOException, GeneralSecurityException {
-        byte[] header = readExact(input, ENCRYPTED_HEADER_LENGTH);
+        byte[] header = readExact(input, ENCRYPTED_HEADER_LENGTH, () -> { }, null, true);
         int encryptedLength = readInt32LittleEndian(header, 0);
         if (encryptedLength < HEADER_LENGTH + AES_TAG_LENGTH || encryptedLength > MAX_ENCRYPTED_BYTES) {
             throw new IOException("RemoteDesk encrypted message length is invalid.");
@@ -895,18 +900,30 @@ final class RemoteDeskTransport {
     }
 
     static FrameMessage decodeVideoFrame(byte[] payload) throws IOException {
-        if (payload.length < VIDEO_FRAME_HEADER_LENGTH) {
-            throw new IOException("RemoteDesk video frame is incomplete.");
+        return decodeVideoFrame(payload, false);
+    }
+
+    static FrameMessage decodeVideoFrame(byte[] payload, boolean tracked) throws IOException {
+        // Read through the sequence prefix in place. Only the decoder's final access unit
+        // needs its own byte array, even when a tracked frame is several MiB.
+        int offset = tracked ? AndroidReliableVideoFeedback.SEQUENCE_BYTES : 0;
+        int dataOffset = offset + VIDEO_FRAME_HEADER_LENGTH;
+        if (payload.length <= dataOffset || payload.length > MAX_FRAME_PAYLOAD_BYTES) {
+            throw new IOException("RemoteDesk video frame length is invalid.");
         }
 
-        int encoding = readInt32LittleEndian(payload, 0);
-        int width = readInt32LittleEndian(payload, 4);
-        int height = readInt32LittleEndian(payload, 8);
-        int flags = readInt32LittleEndian(payload, 12);
-        double captureMillis = readDoubleLittleEndian(payload, 16);
-        double encodeMillis = readDoubleLittleEndian(payload, 24);
-        int encodedLength = payload.length - VIDEO_FRAME_HEADER_LENGTH;
+        int encoding = readInt32LittleEndian(payload, offset);
+        int width = readInt32LittleEndian(payload, offset + 4);
+        int height = readInt32LittleEndian(payload, offset + 8);
+        int flags = readInt32LittleEndian(payload, offset + 12);
+        double captureMillis = readDoubleLittleEndian(payload, offset + 16);
+        double encodeMillis = readDoubleLittleEndian(payload, offset + 24);
+        int encodedLength = payload.length - dataOffset;
         validateFrame(width, height, encoding, flags, encodedLength);
+        if (tracked && (encoding != RemoteDeskProtocol.FRAME_ENCODING_H264_ANNEX_B ||
+                (flags & RemoteDeskProtocol.FRAME_FLAG_KEY_FRAME) == 0)) {
+            throw new IOException("Tracked video requires an independent H.264 frame.");
+        }
         return new FrameMessage(
             encoding,
             width,
@@ -914,7 +931,7 @@ final class RemoteDeskTransport {
             flags,
             captureMillis,
             encodeMillis,
-            Arrays.copyOfRange(payload, VIDEO_FRAME_HEADER_LENGTH, payload.length));
+            Arrays.copyOfRange(payload, dataOffset, payload.length));
     }
 
     private static double writeEncrypted(
@@ -957,6 +974,8 @@ final class RemoteDeskTransport {
             case RemoteDeskProtocol.MESSAGE_PING:
             case RemoteDeskProtocol.MESSAGE_PONG:
             case RemoteDeskProtocol.MESSAGE_VIDEO_FRAME:
+            case RemoteDeskProtocol.MESSAGE_TRACKED_VIDEO_FRAME:
+            case RemoteDeskProtocol.MESSAGE_RELIABLE_VIDEO_FEEDBACK:
                 return true;
             default:
                 return false;
@@ -967,7 +986,10 @@ final class RemoteDeskTransport {
         switch (messageType) {
             case RemoteDeskProtocol.MESSAGE_FRAME:
             case RemoteDeskProtocol.MESSAGE_VIDEO_FRAME:
+            case RemoteDeskProtocol.MESSAGE_TRACKED_VIDEO_FRAME:
                 return MAX_FRAME_PAYLOAD_BYTES;
+            case RemoteDeskProtocol.MESSAGE_RELIABLE_VIDEO_FEEDBACK:
+                return AndroidReliableVideoFeedback.RECEIPT_BYTES;
             case RemoteDeskProtocol.MESSAGE_INPUT:
                 return INPUT_PAYLOAD_LENGTH;
             case RemoteDeskProtocol.MESSAGE_CONTROL:
@@ -1015,12 +1037,19 @@ final class RemoteDeskTransport {
 
     private static byte[] readExact(InputStream input, int length,
         BeforeAuthenticationRead beforeRead, AndroidMessageReceiveProgress progress) throws IOException {
+        return readExact(input, length, beforeRead, progress, false);
+    }
+
+    private static byte[] readExact(InputStream input, int length,
+        BeforeAuthenticationRead beforeRead, AndroidMessageReceiveProgress progress,
+        boolean atMessageBoundary) throws IOException {
         byte[] buffer = new byte[length];
         int offset = 0;
         while (offset < length) {
             beforeRead.run();
             int read = input.read(buffer, offset, length - offset);
             if (read < 0) {
+                if (atMessageBoundary && offset == 0) throw new EndOfMessageStream();
                 throw new EOFException("RemoteDesk connection closed.");
             }
 
@@ -1120,12 +1149,16 @@ final class RemoteDeskTransport {
     }
 
     private static double readDoubleLittleEndian(byte[] buffer, int offset) {
+        return Double.longBitsToDouble(readInt64LittleEndian(buffer, offset));
+    }
+
+    static long readInt64LittleEndian(byte[] buffer, int offset) {
         long bits = 0;
         for (int index = 0; index < 8; index++) {
             bits |= ((long) buffer[offset + index] & 0xFFL) << (8 * index);
         }
 
-        return Double.longBitsToDouble(bits);
+        return bits;
     }
 
     private static byte[] ascii(String text) {

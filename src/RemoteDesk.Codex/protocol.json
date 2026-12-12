@@ -9,6 +9,6 @@
   "thread/resume": ["threadId", "excludeTurns"],
   "thread/unsubscribe": ["threadId"],
   "thread/fork": ["threadId", "excludeTurns"],
-  "turn/start": ["threadId", "input", "model", "effort"],
+  "turn/start": ["threadId", "input", "model", "effort", "serviceTierForTurn"],
   "turn/interrupt": ["threadId", "turnId"]
 }

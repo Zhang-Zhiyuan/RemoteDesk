@@ -158,6 +158,43 @@ public sealed class RelayTunnelIntegrationTests
             viewer.Close();
             local.Close();
 
+            // Run the Windows pairing exchange over the same TLS directory and
+            // relay as an ordinary desktop connection. Only temporary test files
+            // are involved, never the Windows account's actual SSH configuration.
+            var publicKey = await WindowsSshClientIdentity.PrepareInDirectoryAsync(
+                Path.Combine(testDirectory, "controller"), null, timeout.Token);
+            var fixture = new WindowsSshLogin(Path.Combine(testDirectory, "fixture-host", "fixture_keys"), false);
+            string? code = null;
+            var pairing = WindowsSshPairing.RequestAsync(new WindowsSshPairing.Target("fixture", 0, deviceId, options),
+                "owned-fixture", publicKey, text => code = text, timeout.Token);
+            using (var host = await localListener.AcceptTcpClientAsync(timeout.Token))
+            {
+                var stream = host.GetStream();
+                var auth = await Protocol.AuthenticateServerDetailedAsync(stream, "owned-fixture", timeout.Token);
+                Assert.True(auth.IsSshPairing);
+                using var session = auth.Session!;
+                string? reviewedCode = null;
+                await WindowsSshPairing.ServeAsync(stream, session, deviceId, (request, _) =>
+                {
+                    reviewedCode = request.Code;
+                    Assert.Equal(publicKey.Text, request.Key.Text);
+                    Assert.Empty(fixture.List());
+                    return Task.FromResult<WindowsSshPairing.Commit?>(_ =>
+                    {
+                        fixture.Change(request.Key, remove: false);
+                        return Task.FromResult(new WindowsSshPairing.Reply("paired", "fixture_user", 2222));
+                    });
+                }, timeout.Token);
+                var paired = await pairing;
+                Assert.Equal("fixture_user", paired.Username);
+                Assert.Equal(2222, paired.Port);
+                Assert.NotNull(code);
+                Assert.Equal(code, reviewedCode);
+                Assert.Equal(publicKey.Text, Assert.Single(fixture.List()).Text);
+                fixture.Change(publicKey, remove: true);
+                Assert.Empty(fixture.List());
+            }
+
             var releaseProtocolHost =
                 new TaskCompletionSource(
                     TaskCreationOptions.RunContinuationsAsynchronously);

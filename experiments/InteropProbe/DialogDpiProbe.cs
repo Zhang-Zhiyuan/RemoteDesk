@@ -122,12 +122,23 @@ internal static class DialogDpiProbe
             if (factory.Name == "file-tasks")
             {
                 var list = SyntheticDpi.Descendants(form).OfType<ListView>().Single();
+                // Resize a full-width column, then cross the compact breakpoint.
+                // At 460px the file name intentionally fills the remaining space.
+                form.ClientSize = new Size(1080, 560);
+                SyntheticDpi.Pump();
                 list.Columns[1].Width = 900;
                 SyntheticDpi.Apply(form, 240);
+                form.ClientSize = new Size(2350, 720);
+                SyntheticDpi.Pump();
                 int enlarged = list.Columns[1].Width;
+                form.ClientSize = new Size(1100, 720);
+                SyntheticDpi.Pump();
+                bool compact = list.Columns[1].Width < enlarged && list.Columns[0].Width > 0;
                 SyntheticDpi.Apply(form, 96);
-                bool preserved = enlarged == 2250 && list.Columns[1].Width == 900;
-                cases.Add(new { dialog = factory.Name, userResizedColumnRoundTrip = true, enlarged,
+                form.ClientSize = new Size(1080, 560);
+                SyntheticDpi.Pump();
+                bool preserved = enlarged == 2250 && compact && list.Columns[1].Width == 900;
+                cases.Add(new { dialog = factory.Name, userResizedColumnRoundTrip = true, enlarged, compact,
                     restored = list.Columns[1].Width, passed = preserved });
                 if (!preserved) failures.Add("Task column manual width was lost or accumulated rounding across DPI changes");
             }

@@ -53,13 +53,17 @@ function loadPanel(narrow = false) {
     return {ctx, sent, element, media};
 }
 
-test('Android Back consumes only the mobile history overlay and preserves the draft', () => {
+test('Android Back dismisses history then expanded thread details and preserves the draft', () => {
     const {ctx, sent, element, media} = loadPanel(true);
     element('prompt').value = 'draft';
+    element('threadInfo').open = true;
     assert.equal(element('chat').inert, true);
     assert.equal(ctx.window.codexBack(), true);
     assert.equal(element('historyBackdrop').hidden, true);
     assert.equal(element('chat').inert, false);
+    assert.equal(element('threadInfo').open, true);
+    assert.equal(ctx.window.codexBack(), true);
+    assert.equal(element('threadInfo').open, false);
     assert.equal(ctx.window.codexBack(), false);
     element('historyToggle').onclick();
     assert.equal(element('historyBackdrop').onclick(), true);
@@ -91,6 +95,196 @@ test('viewing an original client thread and leaving never sends an approval or a
         receive({id:12,method:"item/commandExecution/requestApproval",params:{threadId:"ide"}});
         receive({id:13,method:"item/fileChange/requestApproval",params:{threadId:"different"}});
         await el("disconnect").onclick();
+    })()`,ctx);
+    assert.deepEqual(sent,[]);
+});
+
+test('sending in another thread preserves the new-chat draft, directory, model and effort', async () => {
+    const {ctx, element} = loadPanel();
+    await vm.runInContext(`(async () => {
+        connected = true;
+        el('effort').add = () => {};
+        models.set('alpha',{supportedReasoningEfforts:[{reasoningEffort:'high'}]});
+        el('prompt').value = 'pending draft';
+        el('cwd').value = '/home/test/new';
+        el('model').value = 'alpha';
+        el('effort').value = 'high';
+        preferencesChanged = true;
+        const original = {id:'existing',status:{type:'idle'}};
+        newView(original,false);
+        el('prompt').value = 'elsewhere'; controls();
+        rpc = async method => method === 'turn/start' ? {turn:{id:'submitted',status:'completed'}} : {thread:original};
+        await sendTurn();
+        if (el('prompt').value) throw Error('Message not sent');
+        newView(null,false);
+    })()`,ctx);
+    assert.deepEqual(['prompt','cwd','model','effort'].map(id => element(id).value),
+        ['pending draft','/home/test/new','alpha','high']);
+});
+
+test('polling an active thread preserves the older cursor and does not unpin the reader', async () => {
+    const {ctx,element} = loadPanel();
+    const cursors = await vm.runInContext(`(async () => {
+        document.createDocumentFragment = () => ({});
+        const box = el('transcript');
+        Object.assign(box,{scrollTop:0,scrollHeight:500,clientHeight:100});
+        el('messages').append = () => {};
+        el('messages').prepend = () => { box.scrollHeight += 500; box.scrollTop += 500; };
+        current = {id:'ide'};
+        const cursors = [];
+        rpc = async (method, params) => {
+            cursors.push(params.cursor);
+            return {data:[],nextCursor:params.cursor ? 'second' : 'first'};
+        };
+        await loadTurns(current,false,view);
+        box.scrollTop = 20;
+        await loadTurns(current,true,view);
+        await loadTurns(current,false,view,true);
+        await loadTurns(current,true,view);
+        return cursors;
+    })()`,ctx);
+    assert.deepEqual(Array.from(cursors),[null,'first',null,'second']);
+    assert.equal(element('transcript').scrollTop,1020);
+    assert.equal(element('jump').hidden,false);
+    element('jump').onclick();
+    assert.equal(element('jump').hidden,true);
+});
+
+test('a busy thread discovered just before send is followed, and the draft is not submitted', async () => {
+    const {ctx,element} = loadPanel();
+    const methods = await vm.runInContext(`(async () => {
+        connected = true; current = {id:'ide'};
+        el('prompt').value = 'my draft'; controls();
+        const calls = [];
+        rpc = async method => {
+            calls.push(method);
+            return {thread:{status:{type:'active',activeFlags:['waitingOnApproval']}}};
+        };
+        followThread = id => calls.push('following ' + id);
+        await sendTurn();
+        return calls;
+    })()`,ctx);
+    assert.deepEqual(Array.from(methods),['thread/read','following ide']);
+    assert.equal(element('prompt').value,'my draft');
+    assert.equal(element('send').disabled,true);
+    assert.equal(element('reviewRequest').hidden,false);
+});
+
+test('forking after reviewing an approval never submits to the original thread', async () => {
+    for (const forkId of ['ide','branch']) {
+        const {ctx,element,sent} = loadPanel();
+        ctx.forkId = forkId;
+        const methods = await vm.runInContext(`(async () => {
+            connected = resumed = threadBusy = true;
+            current = {id:'ide',status:{type:'active'}};
+            el('prompt').value = 'fork only'; controls();
+            const calls = [];
+            rpc = async (method,params) => {
+                calls.push(method+' '+params.threadId);
+                return {thread:{id:forkId}};
+            };
+            await sendTurn(true);
+            return calls;
+        })()`,ctx);
+        assert.deepEqual(Array.from(methods),forkId === 'ide' ? ['thread/fork ide'] :
+            ['thread/fork ide','thread/unsubscribe ide','turn/start branch']);
+        assert.equal(element('prompt').value,forkId === 'ide' ? 'fork only' : '');
+        assert.deepEqual(sent,[]);
+    }
+});
+
+test('speed stays local to this conversation and model, including new turns and resumed turns', async () => {
+    const {ctx,element} = loadPanel();
+    ctx.confirm = () => true;
+    const requests = await vm.runInContext(`(async () => {
+        connected = true;
+        const calls = [], thread = {id:'fresh',model:'alpha',status:{type:'idle'}};
+        models.set('alpha',{serviceTiers:[{id:'priority'}]});
+        models.set('other',{serviceTiers:[{id:'priority'}]});
+        rpc = async (method, params) => {
+            calls.push({method,params});
+            return {thread,turn:{id:'ok',status:'completed'}};
+        };
+        el('model').value = 'alpha'; el('model').onchange();
+        const send = async () => {
+            el('prompt').value = 'sample'; controls(); await sendTurn();
+            releaseThread(current.id);
+        };
+        el('speed').value = 'priority'; changeSpeed();
+        await send(); await send();
+        newView(thread,false);
+        await send();
+        el('speed').value = 'default'; changeSpeed();
+        await send();
+        el('speed').value = ''; changeSpeed();
+        await send();
+        el('speed').value = 'priority'; changeSpeed();
+        el('model').value = 'other'; el('model').onchange();
+        await send();
+        el('speed').value = 'priority'; changeSpeed();
+        newView({id:'different',model:'other'},false);
+        return calls;
+    })()`,ctx);
+    assert.deepEqual(Array.from(requests).filter(r=>r.method==='turn/start').map(r=>r.params.serviceTierForTurn),
+        ['priority','priority','priority','default',undefined,undefined]);
+    assert.ok(requests.some(r=>r.method==='thread/start'));
+    assert.ok(requests.some(r=>r.method==='thread/resume'));
+    for (const {method,params} of requests) {
+        assert.equal('serviceTier' in params,false);
+        if (method !== 'turn/start') assert.equal('serviceTierForTurn' in params,false);
+    }
+    assert.equal(element('speed').value,'');
+    assert.equal(element('speedRow').hidden,false);
+});
+
+test('unadvertised tiers stay hidden and cancelled cost prompts never enable acceleration', () => {
+    const {ctx,element} = loadPanel();
+    let confirmations = 0;
+    ctx.confirm = message => { assert.match(message,/费用/); confirmations++; return false; };
+    vm.runInContext(`
+        connected = true; controls();
+        models.set('no',{serviceTiers:[{id:'unknown'}]});
+        models.set('yes',{serviceTiers:[{id:'ultrafast'},{id:'priority'}]});
+        el('model').value = 'no'; el('model').onchange();
+    `,ctx);
+    assert.equal(element('speedRow').hidden,true);
+    element('model').value = 'yes'; element('model').onchange();
+    assert.equal(element('speedRow').hidden,false);
+    element('speed').value = 'default'; element('speed').onchange();
+    for (const value of ['priority','ultrafast']) {
+        element('speed').value = value; element('speed').onchange();
+        assert.equal(element('speed').value,'default');
+    }
+    assert.equal(confirmations,2);
+    ctx.confirm = () => true;
+    element('speed').value = 'priority'; element('speed').onchange();
+    assert.equal(element('speed').value,'priority');
+    vm.runInContext('stopClient()',ctx);
+    assert.equal(element('speedRow').hidden,true);
+    assert.equal(element('speed').value,'');
+});
+
+test('only the per-turn speed override is allowed through the shared bridge', () => {
+    const protocol = JSON.parse(fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex/protocol.json'),'utf8'));
+    assert.deepEqual(Object.keys(protocol).filter(key=>protocol[key].includes('serviceTierForTurn')),['turn/start']);
+    assert.equal(Object.values(protocol).flat().includes('serviceTier'),false);
+});
+
+test('resolved approvals become inert even if an old click callback is still queued', async () => {
+    const {ctx,sent} = loadPanel();
+    await vm.runInContext(`(async () => {
+        connected = resumed = threadBusy = true;
+        current = {id:'ide',status:{type:'active'}};
+        document.createElement = () => ({
+            dataset:{},children:[],isConnected:true,
+            append(...children){this.children.push(...children);},
+            remove(){this.isConnected=false;}
+        });
+        el('approvals').append = card => el('approvals').children.push(card);
+        receive({id:20,method:'item/fileChange/requestApproval',params:{threadId:'ide'}});
+        const allow = el('approvals').children[0].children[3].onclick;
+        receive({method:'serverRequest/resolved',params:{threadId:'ide',requestId:20}});
+        await allow();
     })()`,ctx);
     assert.deepEqual(sent,[]);
 });

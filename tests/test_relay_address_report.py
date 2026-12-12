@@ -44,6 +44,12 @@ class RelayAddressReportTests(unittest.TestCase):
                 mock.patch.object(devices, "local_ip_addresses", side_effect=OSError("network changed")):
             self.assertEqual([], client.local_direct_addresses())
 
+    def test_non_linux_relay_probes_can_register_without_native_address_reporting(self):
+        with mock.patch.object(devices.sys, "platform", "win32"), \
+                mock.patch.object(devices.ctypes, "CDLL", side_effect=AssertionError("Linux ABI only")), \
+                mock.patch.object(client.socket, "if_nameindex", return_value=[], create=True):
+            self.assertEqual([], client.local_direct_addresses())
+
     def test_display_never_treats_nat_source_as_host_port(self):
         self.assertIn("仍可中转", client.direct_address_display(dict(publicAddress="198.51.100.9", publicPort=1234)))
         self.assertEqual("192.0.2.3:40565", client.direct_address_display(dict(directAddresses=["192.0.2.3"], directPort=40565)))

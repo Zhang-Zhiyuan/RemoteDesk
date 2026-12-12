@@ -1,8 +1,31 @@
 <resources>
+    <string name="ssh_password_hint">SSH 密码（不保存）</string>
+    <string name="ssh_key_hint">私钥口令</string>
+    <string name="ssh_login_system">使用目标电脑的系统用户名。Windows Hello PIN 不能用于 SSH 登录。</string>
+    <string name="ssh_login_windows">在目标电脑「被控端 → SSH 登录」查看 Windows 用户名并授权公钥。Windows Hello PIN 不能用于 SSH。</string>
+    <string name="ssh_login_wsl">使用这个 WSL 发行版内的 Linux 账号。它与 Windows 账号分开管理。</string>
+    <string name="ssh_login_linux">使用目标 Linux 主机的系统账号登录。</string>
+    <string name="ssh_user_system">目标电脑的系统账号</string>
+    <string name="ssh_user_windows">Windows 用户名</string>
+    <string name="ssh_user_wsl">WSL 用户名</string>
+    <string name="ssh_user_linux">Linux 用户名</string>
+    <string name="ssh_direct_wsl_hint">填入 WSL 的 IP，或 Windows 地址与已映射的 WSL 端口。下一步使用发行版内的 Linux 账号。</string>
+    <string name="ssh_direct_system_hint">连接目标电脑的 SSH 服务，默认端口 22。</string>
+    <string name="ssh_login_key_help">没有系统密码？选择已有的 SSH 私钥。对应公钥须已获目标账号授权。</string>
+    <string name="ssh_key_button">选择 SSH 私钥（可选）</string>
+    <string name="ssh_change_key">更换 SSH 私钥</string>
+    <string name="ssh_user_required">请填写目标系统的有效用户名，最多 128 个字符。</string>
+    <string name="ssh_password_required">请填写目标账号密码，或选择已授权的 SSH 私钥。</string>
+    <string name="ssh_secret_too_long">密码或私钥口令最多 4096 个字符。</string>
+    <string name="ssh_device_key_required">请填写目标设备的 RemoteDesk 设备密钥。</string>
+    <string name="ssh_public_key_selected">选中的是公钥。请选择对应私钥，例如 id_ed25519，不要选择 .pub 文件。</string>
+    <string name="ssh_wsl_target">连接 WSL 发行版</string>
+    <string name="ssh_command_ready">命令已填入。确认处于 shell 提示符后按回车。</string>
     <string name="ssh_password_mode">将使用目标 SSH 账号密码登录。</string>
-    <string name="ssh_credentials_required">请填写有效的设备密钥、目标 SSH 用户名及密码，或选择 SSH 私钥。</string>
     <string name="ssh_key_reading">正在读取所选 SSH 私钥……</string>
     <string name="ssh_key_read_failed">私钥读取失败或文件超过 128 KiB；仍未连接 SSH。</string>
-    <string name="ssh_key_selected">已选择 SSH 私钥，仅用于本次连接，不复制到持久存储。请输入对应的目标 SSH 用户名。</string>
+    <string name="ssh_key_selected">已选择 SSH 私钥，仅用于本次连接。</string>
+    <string name="ssh_key_passphrase_help">加密私钥需要填写私钥口令。未加密的私钥无需口令。</string>
+    <string name="ssh_key_cleared">离开应用后已清除所选私钥。请重新选择。</string>
     <string name="ssh_paste_too_long">一次最多粘贴 8 KiB 文字，请分段粘贴。</string>
 </resources>

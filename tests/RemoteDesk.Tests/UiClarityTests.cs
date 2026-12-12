@@ -46,15 +46,27 @@ public sealed class UiClarityTests
     }
 
     [Fact]
-    public void VideoModeLabelsFitCompactFieldsAndDescribeOnlyAvailableModes()
+    public void AutomaticVideoDescriptionExplainsTheOnlyAvailableMode()
     {
-        using var combo = new ComboBox();
-        MainForm.PopulateViewerVideoModes(combo);
-        Assert.Equal(new[] { "H.264（硬件优先）" }, combo.Items.Cast<object>().Select(x => x.ToString()));
+        Assert.Contains("优先硬件加速", MainForm.ViewerVideoModeDescription);
         Assert.DoesNotContain("仅 H.264", MainForm.ViewerVideoModeDescription);
         Assert.Contains("不切换 JPEG", MainForm.ViewerVideoModeDescription);
         Assert.Contains("锁屏", MainForm.ViewerVideoModeDescription);
         Assert.Contains("自动恢复 H.264", MainForm.ViewerVideoModeDescription);
+    }
+
+    [Fact]
+    public void RelayHeadersFitLargeFontsWithoutLosingManualDeviceNameWidth()
+    {
+        using var list = new ListView { View = View.Details };
+        MainForm.ConfigureRelayColumns(list);
+        _ = list.Handle;
+        list.Columns[0].Width = 800;
+        using var large = new Font("Microsoft YaHei UI", 21);
+        list.Font = large;
+        foreach (ColumnHeader column in list.Columns)
+            Assert.True(column.Width >= TextRenderer.MeasureText(column.Text, large).Width);
+        Assert.Equal(800, list.Columns[0].Width);
     }
 
     [Fact]

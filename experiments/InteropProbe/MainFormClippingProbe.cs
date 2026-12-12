@@ -58,6 +58,29 @@ internal static class MainFormClippingProbe
                         .Contains(connect.RectangleToScreen(connect.ClientRectangle)))
                     issues.Add("Direct connect must be reachable without scrolling at 960×600.");
                 Save(main, Path.Combine(output, "direct-connect.png"));
+                tabs.SelectedIndex = 2; Pump();
+                var relay = tabs.SelectedTab!;
+                var settings = relay.Controls.Find("relaySettings", true).Single();
+                var toggle = (Button)relay.Controls.Find("relaySettingsToggle", true).Single();
+                typeof(MainForm).GetMethod("UpdateRelayServerSummary", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(main, null);
+                Pump();
+                if (!settings.Visible || !Field<Button>(main, "_relayLoginButton").Visible)
+                    issues.Add("First-time users must see relay login without opening settings.");
+                Save(main, Path.Combine(output, "relay-login.png"));
+                toggle.PerformClick(); Pump();
+                var devices = Field<ListView>(main, "_relayDevicesList");
+                var viewport = relay.RectangleToScreen(relay.ClientRectangle);
+                var area = devices.RectangleToScreen(devices.ClientRectangle);
+                if (settings.Visible || Rectangle.Intersect(viewport, area).Height < devices.Font.Height * 3)
+                    issues.Add("Collapsed relay settings must expose the device header and at least two rows at 960×600.");
+                foreach (string field in new[] { "_relayConnectButton", "_relayRefreshButton", "_sshTerminalButton", "_codexPanelButton" })
+                {
+                    var action = Field<Button>(main, field);
+                    if (!action.Visible || !viewport.Contains(action.RectangleToScreen(action.ClientRectangle)))
+                        issues.Add($"Relay action {field} must be reachable without scrolling at 960×600.");
+                }
+                Save(main, Path.Combine(output, "relay-connect.png"));
             }
             SetText(main, "_localIpsBox", "192.0.2.123\r\n2001:db8:1234:5678:abcd:ef12:3456:7890\r\nfd12:3456::1");
             SetText(main, "_hostStatusLabel", "正在监听 192.0.2.123:56565；管理员模式");
@@ -120,6 +143,14 @@ internal static class MainFormClippingProbe
                         issues.Add($"{prefix}: account package action is hidden, clipped or unavailable before connecting");
                     Button? toolsToggle = null;
                     int collapsedHeight = 0;
+                    if (index == 2)
+                    {
+                        var toggle = (Button)page.Controls.Find("relaySettingsToggle", true).Single();
+                        toggle.PerformClick(); Pump();
+                        if (!Field<CheckBox>(main, "_relayRegisterHostBox").Visible)
+                            issues.Add($"{prefix}: relay settings did not expand");
+                        Save(main, Path.Combine(output, prefix + "-settings.png"));
+                    }
                     if (index == 1)
                     {
                         toolsToggle = (Button)page.Controls.Find("viewerToolsToggle", true).Single();
@@ -193,6 +224,14 @@ internal static class MainFormClippingProbe
                             issues.Add($"{prefix}: collapsing tools did not restore the connection layout");
                     }
                     if (page.HorizontalScroll.Visible) issues.Add($"{prefix}: unexpected whole-page horizontal scroll");
+                    if (index == 2)
+                    {
+                        var toggle = (Button)page.Controls.Find("relaySettingsToggle", true).Single();
+                        toggle.PerformClick(); Pump();
+                        if (Field<CheckBox>(main, "_relayRegisterHostBox").Visible ||
+                            !Field<Control>(main, "_relayViewerPasswordBox").Visible)
+                            issues.Add($"{prefix}: relay settings did not collapse cleanly");
+                    }
                     if (index == 1 && directList.ItemHeight < directList.Font.Height * 2 + ResponsiveWindowLayout.ScaleLogical(14, main.DeviceDpi))
                         issues.Add($"{prefix}: two device-name/status lines need font-aware height; item={directList.ItemHeight}, fontHeight={directList.Font.Height}");
                     Save(main, Path.Combine(output, prefix + "-scrolled.png"));

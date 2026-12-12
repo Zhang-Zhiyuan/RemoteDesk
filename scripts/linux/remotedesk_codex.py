@@ -45,8 +45,9 @@ def client_frame(opcode, data):
 
 
 class Panel:
-    def __init__(self, command, label):
+    def __init__(self, command, label, *, system="auto"):
         self.label = label
+        self.system = system
         self.token = secrets.token_urlsafe(32)
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
         self.accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
@@ -97,6 +98,8 @@ class Panel:
                             reason = "远端 Codex 后台服务未就绪。请在目标账号的普通终端运行 codex app-server daemon start，并确认该版本支持 app-server proxy。"
                         elif code == 255:
                             reason = "SSH 连接或登录失败。请在此设备的 SSH 终端核对主机指纹、账号和端口后重试。"
+                            if self.system == "windows":
+                                reason += "Windows 没有登录密码时，请到目标电脑「被控端 → SSH 登录」核对 Windows 用户名并授权本机 SSH 公钥。"
                     except subprocess.TimeoutExpired:
                         pass
                     break
@@ -215,10 +218,10 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200)
 
 
-def serve(command, label, opener=webbrowser.open):
+def serve(command, label, opener=webbrowser.open, *, system="auto"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.authority = f"127.0.0.1:{server.server_port}"
-        panel = server.panel = Panel(command, label)
+        panel = server.panel = Panel(command, label, system=system)
         try:
             if not opener("http://" + server.authority + "/#" + panel.token):
                 raise OSError("无法打开本机浏览器。")
@@ -255,7 +258,7 @@ def main(args):
     else:
         raise ValueError("请选择 RemoteDesk 中的 SSH 目标。")
     options = ["-T", "-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=20"]
-    serve([route[0], *options, *route[1:], remote_command(system)], label)
+    serve([route[0], *options, *route[1:], remote_command(system)], label, system=system)
 
 
 if __name__ == "__main__":

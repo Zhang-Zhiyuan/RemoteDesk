@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
     <application>
         <provider android:name=".RemoteDeskFileProvider"
+            android:exported="false"
             android:authorities="${applicationId}.files" tools:replace="android:authorities" />
         <!-- Development-only synthetic GPU test, never present in release APKs. -->
         <activity android:name=".UpscaleProbeActivity" android:exported="true"

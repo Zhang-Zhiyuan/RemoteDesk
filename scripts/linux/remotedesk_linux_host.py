@@ -3287,6 +3287,8 @@ class ReliableVideoSendWindow:
     """Bound independent H.264 frames in flight until the actual viewer acknowledges receipt."""
     MAX_BYTES = 8 * 1024 * 1024
     QUEUE_BUDGET_MS = 60
+    SLOW_RTT_MS = 1000
+    SLOW_RECEIPT_GAP_MS = 500
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -3299,6 +3301,7 @@ class ReliableVideoSendWindow:
         self.delivery_floor = float("inf")
         self.delivery_samples = 0
         self.last_aged_drop = -float("inf")
+        self.slow_receipts = self.limited_receipts_left = 0
 
     def take_delivery_sample(self, now: float) -> tuple[float, bool]:
         with self.lock:
@@ -3315,7 +3318,8 @@ class ReliableVideoSendWindow:
                 self.credit = min(self.MAX_BYTES, 2 * size)
             if self.pending:
                 aged = now - self.pending[0].sent_at > self.min_rtt + self.QUEUE_BUDGET_MS
-                if (len(self.pending) >= 128 or (self.min_rtt == float("inf") and len(self.pending) >= 2)
+                if (len(self.pending) >= 128
+                        or ((self.min_rtt == float("inf") or self.limited_receipts_left) and len(self.pending) >= 2)
                         or aged
                         or now < self.next_send or size > self.credit or self.sent - self.acked >= self.credit
                         or self.sent - self.acked + size > self.MAX_BYTES):
@@ -3325,6 +3329,7 @@ class ReliableVideoSendWindow:
                     return None
             elif now - self.last_ack > max(1000, self.min_rtt * 3):
                 self.credit = min(self.credit, size * 2)
+                self.slow_receipts = self.limited_receipts_left = 0
             self.sequence += 1
             self.sent += size
             self.pending.append(PendingVideoFrame(self.sequence, self.sent, now, size, not self.pending))
@@ -3368,6 +3373,19 @@ class ReliableVideoSendWindow:
             elif now - self.last_reduction >= max(100, self.min_rtt):
                 self.credit = min(self.MAX_BYTES, max(size, self.credit * .7))
                 self.last_reduction = now
+            # A long route alone isn't a slow link. Count only successive
+            # receipts for overlapping frames, never an idle or batched ACK.
+            slow = (congested and not frame.started_empty and index == 0
+                    and rtt >= self.SLOW_RTT_MS and now - self.last_ack >= self.SLOW_RECEIPT_GAP_MS)
+            self.slow_receipts = self.slow_receipts + 1 if slow else 0
+            if slow and (self.slow_receipts >= 2 or self.limited_receipts_left):
+                self.limited_receipts_left = 4
+            elif self.limited_receipts_left:
+                self.limited_receipts_left -= 1
+            if self.limited_receipts_left:
+                # Keep a two-frame pipeline, paced about 2/3 of a measured
+                # round trip apart. Don't hold stale pictures or re-encode.
+                self.credit = min(self.credit, 1.5 * size)
             self.acked, self.last_ack = total, now
             for _ in range(index + 1):
                 self.pending.popleft()

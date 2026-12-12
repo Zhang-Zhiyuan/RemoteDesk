@@ -78,7 +78,7 @@ internal sealed class FileTransferTasksWindow : Form
                 _logicalColumnWidths[e.ColumnIndex] = _tasks.Columns[e.ColumnIndex].Width * 96d / _tasks.DeviceDpi;
         };
         _details = new TextBox { Dock = DockStyle.Top, Multiline = true, ReadOnly = true,
-            ScrollBars = ScrollBars.Both, WordWrap = false, Height = 115,
+            ScrollBars = ScrollBars.Vertical, WordWrap = true, Height = 115,
             AccessibleName = "所选传输任务的完整文件名、实际保存位置和状态" };
         _progress = new ProgressBar { Dock = DockStyle.Top, Height = 18, Maximum = 100,
             AccessibleName = "所选任务传输进度" };
@@ -155,11 +155,14 @@ internal sealed class FileTransferTasksWindow : Form
             _compactColumns = compact;
             if (compact)
             {
-                widths[0] = 0;
+                // A compact row must still distinguish an upload from a pull,
+                // even when both have the same file name.
+                widths[0] = Measure("方向");
                 widths[2] = Measure("100%");
                 widths[3] = Math.Min(Measure("等待回执"), available / 2);
-                if (widths[2] + widths[3] + Measure("文件") > available) widths[2] = 0;
-                widths[1] = Math.Max(0, available - widths[2] - widths[3]);
+                int nameMinimum = Measure("文件 / 任务");
+                if (widths[0] + widths[2] + widths[3] + nameMinimum > available) widths[2] = 0;
+                widths[1] = Math.Max(nameMinimum, available - widths[0] - widths[2] - widths[3]);
             }
             for (int i = 0; i < widths.Length; i++)
                 if (_tasks.Columns[i].Width != widths[i]) _tasks.Columns[i].Width = widths[i];

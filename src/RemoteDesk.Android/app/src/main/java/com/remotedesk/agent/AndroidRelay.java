@@ -37,6 +37,9 @@ final class AndroidRelay {
     static final int PORT = 56567;
     static final int MAX_JSON = 65536;
     static final int TIMEOUT_MS = 12000;
+    // The server gives the host 12s to join. Allow for both network legs
+    // without changing TLS, directory or device authentication timeouts.
+    static final int VIEWER_PAIR_TIMEOUT_MS = 15_000;
     static final int LOOPBACK_BUFFER_BYTES = 16 * 1024;
     static final int COPY_BUFFER_BYTES = 16 * 1024;
     private static final java.util.concurrent.ScheduledThreadPoolExecutor DIRECTORY_DEADLINES = directoryDeadlines();
@@ -298,8 +301,26 @@ final class AndroidRelay {
 
     static void connectViewer(SSLSocket socket, Options options) throws Exception {
         connect(socket, options);
-        JSONObject request = request(options, "viewer").put("deviceId", options.deviceId);
-        exchange(socket, request);
+        pairViewer(socket, options);
+    }
+
+    static final class PairTimeout extends java.net.SocketTimeoutException {
+        PairTimeout() { super("中继已连接，但目标设备未及时建立通道。请刷新设备列表后重试。"); }
+    }
+
+    static void pairViewer(Socket socket, Options options) throws Exception {
+        int previousTimeout = socket.getSoTimeout();
+        socket.setSoTimeout(VIEWER_PAIR_TIMEOUT_MS);
+        try {
+            exchange(socket, request(options, "viewer").put("deviceId", options.deviceId));
+        } catch (java.net.SocketTimeoutException error) {
+            if (error instanceof PairTimeout) throw error;
+            PairTimeout timeout = new PairTimeout();
+            timeout.initCause(error);
+            throw timeout;
+        } finally {
+            if (!socket.isClosed()) socket.setSoTimeout(previousTimeout);
+        }
     }
 
     static JSONObject request(Options options, String role) throws Exception {
@@ -336,6 +357,8 @@ final class AndroidRelay {
         JSONObject result = read(socket.getInputStream());
         if (!Boolean.TRUE.equals(result.opt("ok"))) {
             if (result.optString("error").contains("访问密钥")) throw new IdentityFailure(false, null);
+            if ("viewer".equals(request.optString("role")) &&
+                "目标设备建立中继通道超时。".equals(result.optString("error"))) throw new PairTimeout();
             if ("update-check".equals(request.optString("role"))) throw new IOException("中继未能检查版本，请检查服务器连接和中继版本。");
             if ("update-package".equals(request.optString("role"))) throw new IOException("中继上的安装包已变更或不可用，请重新检查更新。");
             throw new IOException("中转拒绝连接：目标可能已离线，请刷新设备列表。");

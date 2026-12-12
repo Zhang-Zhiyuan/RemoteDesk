@@ -20,9 +20,9 @@ public sealed class WindowsSshListenersTests
         Assert.Equal(2224, WindowsSshListeners.PortForAddress(listeners, IPAddress.Parse("2001:db8::a"), 22));
     }
     [Theory]
-    [InlineData(false, "0.0.0.0", 0, "127.0.0.1")]
+    [InlineData(false, "0.0.0.0", 0, "0.0.0.0")]
     [InlineData(false, "192.0.2.12", 0, "192.0.2.12")]
-    [InlineData(true, "::", 0, "::1")]
+    [InlineData(true, "::", 0, "::")]
     [InlineData(true, "fe80::4", 513, "fe80::4%513")]
     public void ReadsOnlyServiceOwnedListeners(bool v6, string address, int scope, string expected)
     {
@@ -41,6 +41,14 @@ public sealed class WindowsSshListenersTests
         List<IPEndPoint> endpoints = [];
         Assert.True(WindowsSshListeners.ParseTable(table, family, 55, endpoints));
         Assert.Equal(new IPEndPoint(IPAddress.Parse(expected), 63379), Assert.Single(endpoints));
+        if (address is "0.0.0.0" or "::")
+        {
+            var adapter = IPAddress.Parse(v6 ? "2001:db8::4" : "192.0.2.1");
+            Assert.Equal(63379, WindowsSshListeners.PortForAddress(endpoints, adapter, 22));
+            var local = WindowsSshService.ListenerEndpoint(endpoints[0].Address, endpoints[0].Port);
+            Assert.Equal(v6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, local.Address);
+            Assert.Equal(63379, local.Port);
+        }
         endpoints.Clear();
         Assert.False(WindowsSshListeners.ParseTable(table.AsSpan(0, table.Length - 1), family, 55, endpoints));
         Assert.Empty(endpoints);

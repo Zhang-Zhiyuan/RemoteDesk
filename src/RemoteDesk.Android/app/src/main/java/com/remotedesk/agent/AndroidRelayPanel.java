@@ -116,7 +116,6 @@ final class AndroidRelayPanel extends LinearLayout {
             "默认 root。中继端口和内部连接配置自动获取，无需填写密钥或证书。"), layout());
         configuration.addView(advanced, layout());
         publish = new CheckBox(context);
-        publish.setText(R.string.relay_publish_addresses);
         publish.setTextColor(AndroidUiTheme.TEXT);
         publish.setChecked(true);
         configuration.addView(publish, layout());
@@ -192,6 +191,7 @@ final class AndroidRelayPanel extends LinearLayout {
 
     private void updateServerUi() {
         boolean configured = saved != null;
+        publish.setText(configured ? R.string.relay_publish_addresses : R.string.relay_publish_after_login);
         serverSummary.setText(configured ? "服务器：" + saved.serverAddress + " · 已保存登录" : "登录你的中继服务器");
         configuration.setVisibility(configured ? GONE : VISIBLE);
         manageButton.setVisibility(configured ? VISIBLE : GONE);
@@ -624,7 +624,8 @@ final class AndroidRelayPanel extends LinearLayout {
 
     private void openSshSystem(AndroidRelay.Options options, AndroidRelay.Device device, int generation) {
         if (device.sshTargets.isEmpty()) {
-            AndroidSshTerminalActivity.launch(getContext(), options.target(device.deviceId), device.name);
+            AndroidSshTerminalActivity.launch(getContext(), options.target(device.deviceId), device.name,
+                null, device.platform);
             return;
         }
         java.util.List<String> ids = new java.util.ArrayList<>(), labels = new java.util.ArrayList<>();
@@ -636,7 +637,7 @@ final class AndroidRelayPanel extends LinearLayout {
             .setItems(labels.toArray(new String[0]), (dialog, index) -> {
                 if (closed || !active || setupBusy || epoch != generation || saved != options) return;
                 AndroidSshTerminalActivity.launch(getContext(), options.target(ids.get(index)),
-                    device.name + " · " + labels.get(index), device.deviceId);
+                    device.name + " · " + labels.get(index), device.deviceId, device.platform);
             }).setNegativeButton("取消", null).show();
     }
 

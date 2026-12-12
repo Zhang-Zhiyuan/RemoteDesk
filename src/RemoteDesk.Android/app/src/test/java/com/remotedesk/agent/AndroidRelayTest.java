@@ -9,6 +9,38 @@ import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 public final class AndroidRelayTest {
+    @Test public void viewerPairingOnlyExtendsThePairResponseRead() throws Exception {
+        AndroidRelay.Options options = new AndroidRelay.Options("relay.test", 56567, TOKEN, PIN, ID, false);
+        class TestSocket extends java.net.Socket {
+            byte[] reply;
+            int timeout;
+            @Override public void setSoTimeout(int value) { timeout = value; }
+            @Override public int getSoTimeout() { return timeout; }
+            @Override public java.io.OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
+            @Override public java.io.InputStream getInputStream() throws IOException {
+                assertEquals(AndroidRelay.VIEWER_PAIR_TIMEOUT_MS, timeout);
+                if (reply == null) throw new java.net.SocketTimeoutException("lost response");
+                return new java.io.ByteArrayInputStream(reply);
+            }
+            void respond(String json) throws IOException {
+                ByteArrayOutputStream wire = new ByteArrayOutputStream();
+                AndroidRelay.writeJsonPayload(wire, json.getBytes(StandardCharsets.UTF_8));
+                reply = wire.toByteArray();
+            }
+        }
+        try (TestSocket socket = new TestSocket()) {
+            socket.setSoTimeout(10_000);
+            assertThrows(AndroidRelay.PairTimeout.class, () -> AndroidRelay.pairViewer(socket, options));
+            assertEquals(10_000, socket.getSoTimeout());
+            socket.respond("{\"ok\":false,\"error\":\"目标设备建立中继通道超时。\"}");
+            assertThrows(AndroidRelay.PairTimeout.class, () -> AndroidRelay.pairViewer(socket, options));
+            assertEquals(10_000, socket.getSoTimeout());
+            socket.respond("{\"ok\":true,\"type\":\"paired\"}");
+            AndroidRelay.pairViewer(socket, options);
+            assertEquals(10_000, socket.getSoTimeout());
+        }
+    }
+
     @Test public void smallHostQueueIsLimitedToLoopback() throws Exception {
         for (String address : new String[] {"127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"}) {
             assertEquals(16384, AndroidRelay.hostSendBufferBytes(java.net.InetAddress.getByName(address), 131072));

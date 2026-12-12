@@ -96,6 +96,24 @@ public sealed class SessionToolsUiTests
     });
 
     [Fact]
+    public void NarrowTaskDetailsWrapLongPathsWithoutChangingTheCopiedText() => OnSta(() =>
+    {
+        string path = @"C:\Users\Example\Downloads\" + new string('a', 128) + ".txt";
+        var task = Snapshot() with { Destination = path };
+        using var form = Panel(() => [task]);
+        form.RefreshTasks();
+        form.TasksForTests.Items[0].Selected = true;
+        var details = form.DetailsForTests;
+        _ = details.Handle;
+        Assert.True(details.WordWrap);
+        Assert.Equal(ScrollBars.Vertical, details.ScrollBars);
+        int start = details.Text.IndexOf(path, StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        details.Select(start, path.Length);
+        Assert.Equal(path, details.SelectedText);
+    });
+
+    [Fact]
     public void ProgressRefreshPreservesSelectedSavePath() => OnSta(() =>
     {
         var task = Snapshot();

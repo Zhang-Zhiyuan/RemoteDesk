@@ -15,6 +15,24 @@ ID = "01234567-89ab-cdef-0123-456789abcdef"
 TOKEN = "isolated-relay-token-" * 3
 
 
+class CodexSshLoginErrorTests(unittest.TestCase):
+    def test_ssh_failure_explains_windows_key_login_only_for_native_windows(self):
+        import remotedesk_codex as codex
+        for system in ("windows", "linux", "auto"):
+            with self.subTest(system=system):
+                panel = codex.Panel([sys.executable, "-c", "raise SystemExit(255)"], "owned", system=system)
+                try:
+                    panel.events()
+                    self.assertIn("SSH 连接或登录失败", panel.reason)
+                    self.assertEqual(system == "windows", "Windows 用户名" in panel.reason)
+                    self.assertEqual(system == "windows", "SSH 公钥" in panel.reason)
+                finally:
+                    panel.end("test complete")
+                    panel.process.wait(timeout=3)
+                    panel.process.stdin.close()
+                    panel.process.stdout.close()
+
+
 @unittest.skipUnless(os.environ.get("REMOTEDESK_RUN_TK_TESTS") == "1" and
     os.environ.get("REMOTEDESK_ISOLATED_XVFB") == "1", "requires explicitly owned Xvfb")
 class SshUiTests(unittest.TestCase):
@@ -86,6 +104,60 @@ class SshUiTests(unittest.TestCase):
         self.ui._show_relay_directory([device])
         self.assertEqual(guest, self.ui._selected_ssh_system(device)["deviceId"])
 
+    def test_windows_key_guidance_follows_the_selected_terminal_and_codex_target(self):
+        guest = "b060ccda-3207-4000-802d-ec333445448d"
+        device = dict(self.target(["ssh"]), platform="Windows", sshTargets=[dict(id=guest, name="Ubuntu")])
+        self.ui._show_relay_directory([device])
+        with mock.patch.object(app.ssh_terminal, "editor_alias", return_value=None), \
+                mock.patch.object(app.ssh_terminal, "load_login", return_value={"username": "", "identityFile": None}), \
+                mock.patch.object(self.ui, "_ask_ssh_login", return_value=None) as login:
+            for index in (0, 1, 0):
+                self.ui.ssh_system_picker.current(index)
+                self.ui._update_relay_device_actions()
+                hint = self.ui.ssh_login_hint.cget("text")
+                self.assertIn("SSH 公钥", hint)
+                self.assertEqual(index == 0, "$env:USERNAME" in hint)
+                self.assertEqual(index == 1, "WSL" in hint)
+                for codex in (False, True):
+                    if codex:
+                        self.ui._configure_terminal_ssh_alias(open_codex=True)
+                    else:
+                        self.ui._open_relay_ssh()
+                    login.assert_called_once()
+                    self.assertEqual(index == 0, login.call_args.kwargs["windows"])
+                    login.reset_mock()
+
+    def test_direct_windows_hint_and_linux_pair_button_follow_the_picker(self):
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+
+        with mock.patch.object(app.ssh_terminal, "direct_history", return_value=[]), \
+                mock.patch.object(app.ssh_terminal, "open_key_pairing") as pair:
+            for codex in (False, True):
+                self.ui._open_direct_ssh(codex_only=codex)
+                dialog = self.root.grab_current()
+                self.root.update()
+                children = list(descendants(dialog))
+                picker = next(c for c in children if isinstance(c, app.ttk.Combobox))
+                button = next(c for c in children if isinstance(c, app.ttk.Button) and "免密" in c.cget("text"))
+                for system in ("Windows", "WSL", "Linux", "Windows"):
+                    picker.set(system)
+                    picker.event_generate("<<ComboboxSelected>>")
+                    self.root.update()
+                    labels = " ".join(c.cget("text") for c in children if isinstance(c, app.ttk.Label))
+                    self.assertEqual(system == "Windows", "$env:USERNAME" in labels)
+                    self.assertEqual(system == "Windows", "SSH 公钥" in labels)
+                    self.assertEqual(system == "Windows", button.instate(["disabled"]))
+                    if system == "Windows":
+                        button.invoke()
+                    if system == "WSL":
+                        self.assertIn("WSL 映射端口", labels)
+                dialog.destroy()
+            pair.assert_not_called()
+        self.assertEqual([], self.errors)
+
     def test_header_opens_selected_codex_route_and_rechecks_list(self):
         guest = "b060ccda-3207-4000-802d-ec333445448d"
         target = dict(self.target(["ssh"]), platform="Windows", sshTargets=[dict(id=guest, name="Ubuntu")])
@@ -120,6 +192,79 @@ class SshUiTests(unittest.TestCase):
         self.ui.relay_ssh_more_button.invoke()
         self.root.update()
         self.assertEqual("pack", self.ui.relay_ssh_advanced.winfo_manager())
+
+    def test_short_direct_dialog_keeps_actions_accessible_and_enter_uses_focus(self):
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+
+        previous_scale = self.root.tk.call("tk", "scaling")
+        self.addCleanup(self.root.tk.call, "tk", "scaling", previous_scale)
+        self.root.tk.call("tk", "scaling", 192 / 72)
+        self.ui._configure_style()
+        self.ui.viewer_host.set("192.0.2.20")
+        with mock.patch.object(app.ssh_terminal, "direct_history", return_value=[]), \
+                mock.patch.object(app.ssh_terminal, "remember_direct"), \
+                mock.patch.object(app.ssh_terminal, "open_direct") as direct, \
+                mock.patch.object(app.ssh_terminal, "open_codex") as codex:
+            for codex_only, action in ((False, "取消"), (True, "取消"), (False, "用 VS Code 打开"),
+                                       (False, "Codex 会话"), (True, "打开 Codex 会话"), (False, "打开终端")):
+                with self.subTest(codex_only=codex_only, action=action):
+                    self.ui._open_direct_ssh(codex_only=codex_only)
+                    dialog = self.root.grab_current()
+                    dialog.minsize(1, 1)
+                    dialog.geometry("520x390+0+0")
+                    self.root.update()
+                    buttons = {w.cget("text"): w for w in descendants(dialog) if isinstance(w, app.ttk.Button)}
+                    primary = buttons["打开 Codex 会话" if codex_only else "打开终端"]
+                    for widget in (primary, buttons["取消"]):
+                        self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+                        self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
+                                             dialog.winfo_rooty() + dialog.winfo_height())
+                    viewport = next(w for w in descendants(dialog) if isinstance(w, app.tk.Canvas))
+                    for widget in buttons.values():
+                        if widget.master is primary.master:
+                            continue
+                        widget.focus_force()
+                        self.root.update()
+                        self.assertGreaterEqual(widget.winfo_rooty(), viewport.winfo_rooty())
+                        self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
+                                             viewport.winfo_rooty() + viewport.winfo_height())
+                    buttons[action].focus_force()
+                    self.root.update()
+                    buttons[action].event_generate("<Return>")
+                    self.root.update()
+                    self.assertFalse(dialog.winfo_exists())
+                    self.assertEqual(int(action in ("用 VS Code 打开", "打开终端")), direct.call_count)
+                    self.assertEqual(int("Codex" in action), codex.call_count)
+                    if direct.called:
+                        self.assertEqual(action == "用 VS Code 打开", direct.call_args.args[1])
+                    direct.reset_mock()
+                    codex.reset_mock()
+        self.assertEqual([], self.errors)
+
+    def test_relay_alias_and_login_respect_enter_on_cancel(self):
+        def press_cancel():
+            dialog = self.root.grab_current()
+            if not dialog:
+                self.root.after(10, press_cancel)
+                return
+            try:
+                cancel = next(b for frame in dialog.winfo_children() for b in frame.winfo_children()
+                              if isinstance(b, app.ttk.Button) and b.cget("text") == "取消")
+                cancel.focus_force()
+                self.root.update()
+                cancel.event_generate("<Return>")
+            finally:
+                if dialog.winfo_exists():
+                    self.errors.append("Cancel did not dismiss the dialog")
+                    dialog.cancel()
+        self.root.after(80, press_cancel)
+        self.assertIsNone(self.ui._ask_terminal_alias(initial="owned"))
+        self.root.after(80, press_cancel)
+        self.assertIsNone(self.ui._ask_ssh_login("owned"))
+        self.assertEqual([], self.errors)
 
     def test_ssh_only_registration_and_desktop_toggle_reuse_connector(self):
         with mock.patch.object(relay, "RelayHostConnector") as factory:
@@ -256,7 +401,7 @@ class SshUiTests(unittest.TestCase):
         with mock.patch.object(self.ui, "_ask_ssh_login", return_value=("changed", "/tmp/owned key")) as dialog, \
                 mock.patch.object(app.ssh_terminal, "TerminalSession") as factory:
             self.ui._open_relay_ssh(configure=True)
-            dialog.assert_called_once_with("remembered", identity_file="")
+            dialog.assert_called_once_with("remembered", identity_file="", device_key=None, windows=False)
             self.assertEqual("/tmp/owned key", factory.call_args.kwargs["identity_file"])
             self.assertEqual("changed", app.ssh_terminal.load_username(self.ui.relay_options))
             records = Path(self.temporary.name) / "remotedesk/ssh/logins.json"
@@ -341,7 +486,7 @@ class SshUiTests(unittest.TestCase):
         with mock.patch.object(self.ui, "_ask_ssh_login", return_value=None) as dialog, \
                 mock.patch.object(app.ssh_terminal, "TerminalSession") as factory:
             self.ui._open_relay_ssh()
-            dialog.assert_called_once_with("remembered", identity_file="/missing/owned/key")
+            dialog.assert_called_once_with("remembered", identity_file="/missing/owned/key", device_key=None, windows=False)
             factory.assert_not_called()
 
     def test_username_save_failure_is_explicit_but_does_not_close_launched_terminal(self):

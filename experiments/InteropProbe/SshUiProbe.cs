@@ -33,6 +33,7 @@ internal static class SshUiProbe
                     SessionToolsInteractionProbe.Verify(output);
                 else if (config.RootElement.TryGetProperty("fileHeaderOnly", out JsonElement fileHeaderOnly) && fileHeaderOnly.GetBoolean())
                     FileTransferHeaderUiProbe.Verify(output, config.RootElement.TryGetProperty("replayLegacyHeaders", out var legacyHeaders) && legacyHeaders.GetBoolean());
+                else if (config.RootElement.TryGetProperty("windowsLoginOnly", out var login) && login.GetBoolean()) VerifyWindowsLogin(output);
                 else if (config.RootElement.TryGetProperty("aliasOnly", out JsonElement aliasOnly) && aliasOnly.GetBoolean()) VerifyAliasUi(output);
                 else Verify(output, !(config.RootElement.TryGetProperty("dialogLayoutOnly", out var layoutOnly) && layoutOnly.GetBoolean()));
             }
@@ -43,6 +44,89 @@ internal static class SshUiProbe
         if (config.RootElement.TryGetProperty("fixturePath", out JsonElement fixturePath))
             VerifyRealSshRelayAsync(output, fixturePath.GetString()!).GetAwaiter().GetResult();
         return 0;
+    }
+
+    private static void VerifyWindowsLogin(string output)
+    {
+        var issues = new List<string>();
+        int cases = 0;
+        foreach (float points in new[] { 9f, 14f })
+        foreach (string kind in new[] { "host", "client", "codex", "terminal", "approval" })
+        {
+            using var font = new Font("Microsoft YaHei UI", points);
+            using var form = kind switch
+            {
+                "host" => MainForm.CreateWindowsSshLoginDialog(font),
+                "client" => MainForm.CreateWindowsSshClientDialog(font, @"C:\Users\Fixture\.ssh\id_ed25519"),
+                "approval" => MainForm.CreateWindowsSshApprovalDialog(font, new WindowsSshPairing.Request(
+                    "Fixture", WindowsSshPublicKey.Parse("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g"), "A12B34CD"), true),
+                "codex" => MainForm.CreateSshAliasDialog("测试电脑 · Windows", font, "synthetic-device-key", null, "rd-pc",
+                    out _, out _, out _, out _, true, "打开 Codex 会话", new WindowsSshPairing.Target("owned.invalid", 56565, null)),
+                _ => MainForm.CreateSshConnectionDialog("测试电脑 · Windows", font, "", null, out _, out _, out _, true,
+                    new WindowsSshPairing.Target("owned.invalid", 56565, null))
+            };
+            form.Show(); SyntheticDpi.Pump();
+            if (kind == "approval")
+            {
+                var check = SyntheticDpi.Descendants(form).OfType<CheckBox>().Single();
+                var allow = SyntheticDpi.Descendants(form).OfType<Button>().Single(b => b.DialogResult == DialogResult.Yes);
+                if (check.Checked || allow.Enabled || form.AcceptButton != null) issues.Add("Approval must default to refusal");
+                check.Checked = true;
+                if (!allow.Enabled) issues.Add("Missing local consent");
+                check.Checked = false;
+                foreach (var label in SyntheticDpi.Descendants(form).OfType<Label>())
+                    label.Text = label.Text.Replace(WindowsSshLogin.Username, "Fixture");
+            }
+            if (kind == "host")
+            {
+                var timer = Stopwatch.StartNew();
+                while (SyntheticDpi.Descendants(form).OfType<Label>().Any(l => l.Text.StartsWith("正在")) && timer.ElapsedMilliseconds < 9000)
+                    SyntheticDpi.Pump();
+                var account = (TextBox)form.Controls.Find("windowsSshAccount", true).Single();
+                if (!account.ReadOnly || account.Text != WindowsSshLogin.Username) issues.Add("Bad local account display");
+                account.Text = "Fixture";
+                ((ListBox)form.Controls.Find("windowsSshManagedKeys", true).Single()).Items.Clear();
+            }
+            if (kind == "codex")
+            {
+                ((TextBox)form.Controls.Find("sshUsername", true).Single()).Text = "Fixture";
+                ((TextBox)form.Controls.Find("sshIdentityFile", true).Single()).Text = @"C:\Users\Fixture\.ssh\id_ed25519.pub";
+                ((Button)form.AcceptButton!).PerformClick();
+                if (form.DialogResult != DialogResult.None || !form.Controls.Find("sshValidation", true).Single().Text.Contains("公钥"))
+                    issues.Add("Client accepted a public file as a private key");
+                ((TextBox)form.Controls.Find("sshIdentityFile", true).Single()).Clear();
+                form.Controls.Find("sshValidation", true).Single().Text = "";
+                ((CheckBox)form.Controls.Find("sshMoreSettings", true).Single()).Checked = false;
+                form.Controls.Find("sshUsername", true).Single().Select();
+            }
+            foreach (int dpi in new[] { 96, 144, 192 })
+            foreach (int width in new[] { 610, 360 })
+            {
+                SyntheticDpi.Apply(form, dpi);
+                form.MinimumSize = Size.Empty;
+                form.ClientSize = new Size(ResponsiveWindowLayout.ScaleLogical(width, dpi),
+                    ResponsiveWindowLayout.ScaleLogical(width == 610 ? 590 : 330, dpi));
+                var body = form.Controls.OfType<TableLayoutPanel>().Single();
+                body.AutoScrollPosition = Point.Empty;
+                SyntheticDpi.Pump();
+                string tag = $"{kind}-{points}-{dpi}-{width}";
+                using var bitmap = new Bitmap(form.Width, form.Height);
+                form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, form.Size));
+                bitmap.Save(Path.Combine(output, tag + ".png"));
+                foreach (var control in SyntheticDpi.Descendants(form).Where(c => c.Visible && c is Button or LinkLabel or TextBox or ListBox or CheckBox))
+                {
+                    if (control.CanSelect) control.Select();
+                    body.ScrollControlIntoView(control); SyntheticDpi.Pump();
+                    var port = body.Contains(control) ? body : (Control)form;
+                    if (!port.RectangleToScreen(port.ClientRectangle).Contains(control.RectangleToScreen(control.ClientRectangle)))
+                        issues.Add($"{tag} cannot reach {control.GetType().Name} {control.Name} child={control.Bounds} port={port.ClientRectangle} display={body.DisplayRectangle}");
+                }
+                cases++;
+            }
+            form.Close(); SyntheticDpi.Pump();
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new { cases, issues }));
+        if (issues.Count > 0) throw new InvalidOperationException("Windows login UI issues");
     }
 
     private static void VerifyAliasUi(string output)

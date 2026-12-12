@@ -3,17 +3,36 @@
 <meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>远端 Codex · RemoteDesk</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><script src="wire.js" defer></script><script src="app.js" defer></script></head>
 <body>
-<header><button id="historyToggle" aria-expanded="true" aria-controls="history">历史对话</button><strong>远端 Codex</strong><span id="host"></span><button id="disconnect">断开</button></header>
+<header><button id="historyToggle" aria-expanded="true" aria-controls="history">历史对话</button><strong>远端 Codex</strong>
+<div class="connection" id="host"><span id="hostName"></span><span id="compat" hidden>兼容连接</span></div>
+<button id="disconnect">断开</button></header>
 <main>
 <button id="historyBackdrop" type="button" tabindex="-1" aria-label="收起历史对话" hidden></button>
-<aside id="history"><div class="rail-head"><h2>历史对话</h2><button id="refresh">刷新</button></div><button class="primary" id="newChat">＋ 新对话</button><label class="archived"><input type="checkbox" id="archived">查看已归档</label><nav id="threads" aria-label="远端对话"></nav><button id="moreThreads" hidden>加载更多对话</button></aside>
-<section id="chat" aria-label="对话"><div class="chat-head"><h1 id="title">新对话</h1><span id="project"></span></div>
-<div id="transcript" tabindex="0"><button id="older" hidden>加载更早的消息</button><div id="messages"></div></div>
-<form id="compose"><div id="status" role="status">正在连接远端 Codex…</div>
+<aside id="history"><div class="rail-head"><h2>历史对话</h2><button id="refresh">刷新</button></div>
+<button class="primary" id="newChat">＋ 新对话</button>
+<label class="archived"><input type="checkbox" id="archived">查看已归档</label>
+<div id="listStatus" role="status"></div>
+<nav id="threads" aria-label="远端对话"></nav><button id="moreThreads" hidden>加载更多对话</button></aside>
+<section id="chat" aria-label="对话">
+<details id="threadInfo" hidden><summary><h1 id="title"></h1><span id="project"></span></summary></details>
+<div class="reading">
+<div id="transcript" tabindex="0" aria-label="对话消息">
+<div id="welcome"><h2>开始新对话</h2><p>在下方输入消息，或从历史对话中继续。</p></div>
+<button id="older" hidden>加载更早的消息</button><div id="messages"></div></div>
+</div>
+<form id="compose">
+<div class="feedback"><div id="status" role="status">正在连接远端 Codex…</div>
+<button type="button" id="jump" hidden>↓ 回到最新</button></div>
 <button type="button" id="fork" hidden>保留原对话，在新分支中发送</button>
 <button type="button" id="reviewRequest" hidden>查看待确认的操作</button>
 <div id="approvals" aria-live="polite"></div>
-<label id="cwdRow">远端项目目录 <input id="cwd" placeholder="留空使用 SSH 登录目录" autocomplete="off" spellcheck="false"></label>
+<label id="cwdRow">项目目录 <input id="cwd" placeholder="留空使用远端 SSH 登录目录" autocomplete="off" spellcheck="false"></label>
 <label class="sr" for="prompt">发给远端 Codex 的消息</label><textarea id="prompt" rows="2" placeholder="给远端 Codex 发消息" maxlength="32000"></textarea>
-<div class="actions"><label>模型<select id="model"><option value="">远端默认</option></select></label><label>推理力度<select id="effort"><option value="">模型默认</option></select></label><button class="primary" type="submit" id="send" disabled>发送</button><button type="button" id="stop" hidden>停止生成</button></div>
+<div class="actions" id="actions">
+<label>模型<select id="model"><option value="">远端默认</option></select></label>
+<label>推理力度<select id="effort"><option value="">模型默认</option></select></label>
+<label id="speedRow" hidden>速度<select id="speed" aria-describedby="speedNote"></select></label>
+<button class="primary" type="submit" id="send" disabled>发送</button><button type="button" id="stop" hidden>停止生成</button>
+</div>
+<div id="speedNote" role="status" hidden></div>
 </form></section></main></body></html>

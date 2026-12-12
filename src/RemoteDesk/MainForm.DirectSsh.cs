@@ -114,6 +114,7 @@ public sealed partial class MainForm
             StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false };
         var panel = new TableLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(14),
             ColumnCount = 1, RowCount = 0, GrowStyle = TableLayoutPanelGrowStyle.AddRows };
+        KeepSshFieldsReachable(panel);
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         void Field(string label, Control input)
         {
@@ -129,6 +130,10 @@ public sealed partial class MainForm
         var port = new TextBox { MaxLength = 5, PlaceholderText = "留空使用 SSH 配置，通常为 22" };
         var user = new TextBox { MaxLength = 128, PlaceholderText = "留空使用 SSH 配置" };
         Field("目标系统", system); Field("SSH 主机 / IP", host); Field("SSH 端口", port); Field("系统账号", user);
+        var windowsHelp = WindowsSshHelpLink(dialog);
+        var autoPair = new Button { Name = "directWindowsPair", Text = "用设备密钥配对 Windows…", AutoSize = true };
+        panel.Controls.Add(autoPair);
+        panel.Controls.Add(windowsHelp);
         var endpoint = new Label { Name = "sshEndpointPreview", AutoSize = true, Dock = DockStyle.Top, UseMnemonic = false, Margin = new Padding(3, 8, 3, 4) };
         var hint = new Label { Name = "sshEndpointHint", AutoSize = true, Dock = DockStyle.Top, UseMnemonic = false };
         panel.Controls.Add(endpoint); panel.Controls.Add(hint);
@@ -137,16 +142,16 @@ public sealed partial class MainForm
         panel.ClientSizeChanged += (_, _) => endpoint.MaximumSize = hint.MaximumSize = new Size(
             Math.Max(1, panel.ClientSize.Width - panel.Padding.Horizontal - hint.Margin.Horizontal), 0);
         string reportedPort = row?.WindowsSshPort is > 0 ? row.WindowsSshPort.ToString()! : "";
-        var drafts = new Dictionary<bool, (string Host, string Port, string User)>();
+        var drafts = new Dictionary<string, (string Host, string Port, string User)>();
         foreach (var preference in history)
-            drafts.TryAdd(preference.Wsl, (DirectSshTarget.SameHost(preference.Target.Host, preference.Device) ? device : preference.Target.Host,
+            drafts.TryAdd(preference.Wsl ? "WSL" : native, (DirectSshTarget.SameHost(preference.Target.Host, preference.Device) ? device : preference.Target.Host,
                 preference.UseReportedPort && row?.WindowsSshPort is not null ? reportedPort : preference.Target.Port?.ToString() ?? "",
                 preference.Target.Username));
         var terminal = new Button { Text = "打开终端", AutoSize = true };
         var editor = new Button { Text = "用 VS Code 打开", AutoSize = true };
         var codex = new Button { Text = codexOnly ? "打开 Codex 会话" : "Codex 会话", AutoSize = true };
-        bool? displayed = null;
-        bool IsWsl() => system.SelectedIndex == 1;
+        string? displayed = null;
+        bool IsWsl() => system.SelectedItem as string == "WSL（Linux 子系统）";
         string TargetLabel() => IsWsl() ? "WSL" : system.SelectedItem?.ToString() ?? native;
         string EndpointText() => string.IsNullOrWhiteSpace(port.Text)
             ? $"{host.Text.Trim()}（端口由 SSH 配置决定，默认 22）"
@@ -154,7 +159,12 @@ public sealed partial class MainForm
                 ? NetworkUtils.FormatEndpoint(host.Text.Trim(), number) : $"{host.Text.Trim()}（端口无效）";
         void RefreshEndpoint()
         {
-            pair.Visible = IsWsl() || row?.KnownPlatform is null or "" or RemoteDevicePlatforms.Unknown or RemoteDevicePlatforms.Linux;
+            bool windows = TargetLabel() == "Windows 原生";
+            autoPair.Visible = windows;
+            windowsHelp.Text = windows ? "旧版设备或手动配置公钥…" : "Windows 手动登录说明（选择「Windows 原生」可自动配对）";
+            windowsHelp.Visible = windows || TargetLabel() == "按地址连接（系统待确认）";
+            user.PlaceholderText = windows ? "见目标电脑「被控端 → SSH 登录」" : IsWsl() ? "WSL 中的 Linux 用户名" : "留空使用 SSH 配置";
+            pair.Visible = !windows && (IsWsl() || row?.KnownPlatform is null or "" or RemoteDevicePlatforms.Unknown or RemoteDevicePlatforms.Linux);
             bool sameHost = DirectSshTarget.SameHost(host.Text, device);
             bool needsPort = sameHost && string.IsNullOrWhiteSpace(port.Text);
             string connection = needsPort && (IsWsl() || row?.WindowsSshPort == 0) ? $"{host.Text.Trim()}（请填写映射端口）" :
@@ -188,10 +198,10 @@ public sealed partial class MainForm
         system.SelectedIndexChanged += (_, _) =>
         {
             bool wsl = IsWsl();
-            if (displayed is bool previous) drafts[previous] = (host.Text, port.Text, user.Text);
-            var draft = drafts.GetValueOrDefault(wsl, (Host: device, Port: wsl ? "" : reportedPort, User: ""));
+            if (displayed != null) drafts[displayed] = (host.Text, port.Text, user.Text);
+            var draft = drafts.GetValueOrDefault(TargetLabel(), (Host: string.IsNullOrWhiteSpace(device) ? host.Text : device, Port: wsl ? "" : reportedPort, User: ""));
             (host.Text, port.Text, user.Text) = draft;
-            displayed = wsl;
+            displayed = TargetLabel();
             RefreshEndpoint();
         };
         system.SelectedIndex = system.Items.Count > 1 && history.FirstOrDefault()?.Wsl == true ? 1 : 0;
@@ -253,8 +263,33 @@ public sealed partial class MainForm
         }
         terminal.Click += (_, _) => Launch(false); editor.Click += (_, _) => Launch(true);
         codex.Click += (_, _) => Launch(false, openCodex: true);
+        autoPair.Click += (_, _) =>
+        {
+            if (TargetLabel() != "Windows 原生") return;
+            try
+            {
+                var entry = DirectSshTarget.Create(host.Text, "", "");
+                bool same = DirectSshTarget.SameHost(entry.Host, device);
+                int deskPort = same ? (int)_viewerPortBox.Value : Protocol.DefaultPort;
+                var target = new WindowsSshPairing.Target(entry.Host, deskPort,
+                    same ? row?.DeviceId ?? row?.DirectoryDeviceId : null);
+                var paired = PairWindowsLogin(dialog, target, same ? _viewerPasswordBox.Text : "", null);
+                if (paired == null || _isClosing) return;
+                user.Text = paired.Username;
+                if (paired.Port is int sshPort) port.Text = sshPort.ToString();
+                else
+                {
+                    hint.Text = "已配对。该 Windows SSH 仅监听本机，请通过公网中继进入 Windows。";
+                    return;
+                }
+                hint.Text = "已配对，Windows 用户名和 SSH 端口已填好。";
+                if (codexOnly) Launch(false, openCodex: true);
+            }
+            catch (Exception e) { hint.Text = e.Message; }
+        };
         pair.LinkClicked += (_, _) =>
         {
+            if (TargetLabel() == "Windows 原生") return;
             try
             {
                 var target = DirectSshTarget.Create(host.Text, port.Text, user.Text);
@@ -269,7 +304,7 @@ public sealed partial class MainForm
         terminal.Visible = editor.Visible = !codexOnly;
         actions.Controls.AddRange([terminal, editor, codex, cancel]); ConfigureWrappingDialogActions(actions);
         dialog.Controls.Add(panel); dialog.Controls.Add(actions); dialog.AcceptButton = codexOnly ? codex : terminal; dialog.CancelButton = cancel;
-        ResponsiveWindowLayout.ConfigureDialog(dialog, new Size(560, 460), new Size(340, 310));
+        ResponsiveWindowLayout.ConfigureDialog(dialog, new Size(560, 505), new Size(340, 310));
         return dialog;
     }
 

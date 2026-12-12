@@ -166,6 +166,10 @@ internal static class Program
         // Never forward incidental keys/mouse from this workstation as well.
         using var viewer = new RemoteViewerWindow(client, "RemoteDesk isolated interoperability test",
             false, false, false, false, false, c.GetProperty("android").GetBoolean());
+        // Capture the initial marker while presentation starts. A slow or static
+        // remote may not deliver another picture until the first scroll.
+        viewer.CaptureDirectSnapshotsForTests = c.TryGetProperty("wheelTarget", out _) &&
+            c.TryGetProperty("wheelMarker", out var captureMarker) && captureMarker.GetBoolean();
         viewer.StartPosition = FormStartPosition.Manual;
         viewer.Bounds = new Rectangle(100, 100, 1200, 850);
         // Keep the owned, non-input-forwarding test surface uncovered even when
@@ -257,7 +261,6 @@ internal static class Program
                             }
                             throw new IOException($"Scroll marker timeout: expected green={green}, last rendered pixel={color}.");
                         }
-                        viewer.CaptureDirectSnapshotsForTests = true;
                         try
                         {
                             await WaitForMarker(true);

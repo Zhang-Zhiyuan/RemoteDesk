@@ -241,6 +241,10 @@ HEADER_MUTED_COLOR = "#94a3b8"
 VIEWER_BG = "#020617"
 VIEWER_PANEL_BG = "#0b1220"
 VIEWER_STATUS_BG = "#111a2e"
+WINDOWS_SSH_HINT = (
+    "在目标电脑「被控端 → SSH 登录」查看用户名，也可用 PowerShell 的 $env:USERNAME。"
+    "无密码时请先在该页授权控制端的 SSH 公钥。PIN 和设备密钥不能代替 SSH 密码。"
+)
 VIEWER_TEXT_COLOR = "#e5e7eb"
 
 INPUT_MOUSE_MOVE = 1
@@ -6061,8 +6065,8 @@ class RemoteDeskLinuxApp:
             menu_button.configure(menu=menu)
             menu_button.pack(anchor=tk.W, pady=(4, 0))
         ttk.Button(self.relay_ssh_advanced, text="移除命令行别名…", command=self._remove_terminal_ssh_alias).pack(anchor=tk.W, pady=(8, 0))
-        self._wrapping_label(tab, text="首次输入目标电脑的系统账号，以后直接打开；最小化保持连接。普通连接无需配置别名或端口。",
-                             style="Status.TLabel").pack(fill=tk.X, pady=6)
+        self.ssh_login_hint = self._wrapping_label(tab, text="", style="Status.TLabel")
+        self.ssh_login_hint.pack(fill=tk.X, pady=6)
         self._update_relay_form()
 
     def _toggle_relay_form(self):
@@ -6426,6 +6430,14 @@ class RemoteDeskLinuxApp:
         for distro in target.get("sshTargets", []):
             yield distro["id"], "WSL · " + distro["name"]
 
+    @staticmethod
+    def _ssh_target_system(parent, target):
+        if not target or not parent:
+            return "auto"
+        if target["deviceId"] != parent["deviceId"]:
+            return "linux"
+        return {"Windows": "windows", "Linux": "linux"}.get(target.get("platform"), "auto")
+
     def _selected_ssh_system(self, target):
         picker = getattr(self, "ssh_system_picker", None)
         if picker is None or target is None:
@@ -6458,6 +6470,15 @@ class RemoteDeskLinuxApp:
         selected = self.relay_list.selection()
         target = self.relay_devices.get(selected[0]) if selected else None
         ssh_target = self._selected_ssh_system(target)
+        if getattr(self, "ssh_login_hint", None) is not None:
+            if self._ssh_target_system(target, ssh_target) == "windows":
+                hint = WINDOWS_SSH_HINT
+            elif ssh_target and ssh_target["deviceId"] != target["deviceId"]:
+                hint = "请输入所选 WSL 发行版的 Linux 用户名。SSH 公钥也需要在该发行版内授权。"
+            else:
+                hint = "首次连接请填写目标系统的用户名。最小化终端后仍会保持连接。"
+            if self.ssh_login_hint.cget("text") != hint:
+                self.ssh_login_hint.configure(text=hint)
         existing = False
         if ssh_target is not None and self.relay_options is not None:
             alias = ssh_terminal.host_key_alias(replace(self.relay_options, device_id=ssh_target["deviceId"]))
@@ -6587,7 +6608,8 @@ class RemoteDeskLinuxApp:
 
     def _open_relay_ssh(self, *, configure=False, force_new=False, login_provider=None, use_existing=False):
         selected = self.relay_list.selection()
-        target = self._selected_ssh_system(self.relay_devices.get(selected[0]) if selected else None)
+        parent = self.relay_devices.get(selected[0]) if selected else None
+        target = self._selected_ssh_system(parent)
         if self.relay_options is None or target is None:
             self.relay_status.config(text="请刷新并选择已开启 SSH 的设备；服务器与被控端均需支持独立 SSH 通道。")
             return
@@ -6619,12 +6641,13 @@ class RemoteDeskLinuxApp:
             messagebox.showwarning("SSH 用户名未读取", "保存的 SSH 用户名无法读取，请重新填写；原记录不会被静默覆盖。", parent=self.root)
         initial_username, saved_identity = login_profile["username"], login_profile["identityFile"]
         key_draft = tk.StringVar(value="") if not key else None
-        if key_draft is not None:
-            login = self._ask_ssh_login(initial_username, identity_file=saved_identity or "", device_key=key_draft)
-            key = key_draft.get().strip()
+        if key_draft is None and not configure and initial_username and (not saved_identity or Path(saved_identity).is_file()):
+            login = (initial_username, saved_identity or "")
         else:
-            login = (initial_username, saved_identity or "") if not configure and initial_username and (
-                not saved_identity or Path(saved_identity).is_file()) else self._ask_ssh_login(initial_username, identity_file=saved_identity or "")
+            login = self._ask_ssh_login(initial_username, identity_file=saved_identity or "", device_key=key_draft,
+                                        windows=self._ssh_target_system(parent, target) == "windows")
+            if key_draft is not None:
+                key = key_draft.get().strip()
         if self.closing or not login or self.relay_options is None or self.relay_options != replace(options, device_id=self.relay_options.device_id):
             return
         username, identity_file = login
@@ -6690,7 +6713,7 @@ class RemoteDeskLinuxApp:
         except (OSError, ValueError):
             messagebox.showwarning("SSH 用户名未保存", "终端已打开，但用户名保存失败；下次需要重新填写。未保存私钥或口令。", parent=self.root)
 
-    def _ask_ssh_login(self, initial_username, *, for_alias=False, identity_file="", device_key=None):
+    def _ask_ssh_login(self, initial_username, *, for_alias=False, identity_file="", device_key=None, windows=False):
         ui = self
         class LoginDialog(simpledialog.Dialog):
             def body(dialog, parent):
@@ -6698,8 +6721,10 @@ class RemoteDeskLinuxApp:
                 parent = ui._create_scrollable_content(outer)
                 dialog.username = tk.StringVar(value=initial_username)
                 dialog.identity = tk.StringVar(value=identity_file)
-                ui._wrapping_label(parent, text="输入目标电脑的系统账号。密码在终端中输入；以后会记住账号。", wraplength=360).pack(fill=tk.X, pady=(4, 8))
-                ui._wrapping_label(parent, text="目标电脑的系统账号", wraplength=360).pack(fill=tk.X, pady=(4, 3))
+                introduction = WINDOWS_SSH_HINT if windows else "输入目标电脑的系统账号。密码在终端中输入，以后会记住账号。"
+                ui._wrapping_label(parent, text=introduction, wraplength=360).pack(fill=tk.X, pady=(4, 8))
+                ui._wrapping_label(parent, text="Windows 用户名" if windows else "目标电脑的系统账号",
+                                   wraplength=360).pack(fill=tk.X, pady=(4, 3))
                 entry = ttk.Entry(parent, textvariable=dialog.username, width=1)
                 entry.pack(fill=tk.X)
                 if device_key is not None:
@@ -6710,17 +6735,17 @@ class RemoteDeskLinuxApp:
                 def toggle_advanced():
                     if expanded.get(): advanced.pack(fill=tk.X, pady=4)
                     else: advanced.pack_forget()
-                    more.configure(text="收起设置 ▾" if expanded.get() else "更多设置 ▸")
-                more = ttk.Checkbutton(parent, text="更多设置 ▸", variable=expanded, command=toggle_advanced)
+                    more.configure(text="收起私钥设置 ▾" if expanded.get() else "指定本机 SSH 私钥 ▸")
+                more = ttk.Checkbutton(parent, variable=expanded, command=toggle_advanced)
                 more.pack(anchor=tk.W, pady=(8, 0))
-                ui._wrapping_label(advanced, text="私钥文件（可选；仅记住路径）", wraplength=360).pack(fill=tk.X, pady=(10, 3))
+                ui._wrapping_label(advanced, text="本机 SSH 私钥（可选，仅记住路径）", wraplength=360).pack(fill=tk.X, pady=(10, 3))
                 ttk.Entry(advanced, textvariable=dialog.identity, width=1).pack(fill=tk.X)
                 def browse():
-                    selected = filedialog.askopenfilename(title="选择目标 SSH 私钥", parent=dialog)
+                    selected = filedialog.askopenfilename(title="选择本机 SSH 私钥", parent=dialog)
                     if selected:
                         dialog.identity.set(selected)
                 ttk.Button(advanced, text="选择私钥…", command=browse).pack(anchor=tk.W, pady=5)
-                ui._wrapping_label(advanced, text="留空使用系统默认密钥或密码登录。密码/私钥口令只在系统终端输入，不保存。",
+                ui._wrapping_label(advanced, text="留空使用系统默认密钥或密码登录。手动选择时请选与公钥配对的私钥，勿选 .pub 文件。",
                                    wraplength=360).pack(fill=tk.X, pady=6)
                 toggle_advanced()
                 outer.pack_configure(fill=tk.BOTH, expand=True, padx=12)
@@ -6735,7 +6760,7 @@ class RemoteDeskLinuxApp:
                 ttk.Button(buttons, text="继续配置" if for_alias else "打开终端", width=0, command=dialog.ok).pack(side=tk.LEFT, padx=5)
                 ttk.Button(buttons, text="取消", width=0, command=dialog.cancel).pack(side=tk.LEFT, padx=5)
                 buttons.pack(side=tk.BOTTOM, fill=tk.X, before=dialog.winfo_children()[0])
-                dialog.bind("<Return>", dialog.ok)
+                ui._bind_dialog_enter(dialog, dialog.ok)
                 dialog.bind("<Escape>", dialog.cancel)
 
             def validate(dialog):
@@ -6774,7 +6799,8 @@ class RemoteDeskLinuxApp:
                 ttk.Button(buttons, text="继续", command=dialog.ok).pack(side=tk.LEFT, padx=5)
                 ttk.Button(buttons, text="取消", command=dialog.cancel).pack(side=tk.LEFT, padx=5)
                 buttons.pack()
-                dialog.bind("<Return>", dialog.ok); dialog.bind("<Escape>", dialog.cancel)
+                ui._bind_dialog_enter(dialog, dialog.ok)
+                dialog.bind("<Escape>", dialog.cancel)
 
             def validate(dialog):
                 try:
@@ -6805,7 +6831,7 @@ class RemoteDeskLinuxApp:
         if pair_key and target.get("platform") != "Linux" and target["deviceId"] == parent["deviceId"]:
             self.relay_status.config(text="请选择 Linux 设备或 WSL 发行版。")
             return
-        system = "linux" if target["deviceId"] != parent["deviceId"] else {"Windows": "windows", "Linux": "linux"}.get(target.get("platform"), "auto")
+        system = self._ssh_target_system(parent, target)
         quick = open_editor or pair_key or open_codex
         if quick:
             try:
@@ -6836,7 +6862,8 @@ class RemoteDeskLinuxApp:
         except (OSError, ValueError) as error:
             messagebox.showerror("SSH 别名未配置", str(error), parent=self.root)
             return
-        login = self._ask_ssh_login(preferences["username"], identity_file=preferences["identityFile"] or "", for_alias=True)
+        login = self._ask_ssh_login(preferences["username"], identity_file=preferences["identityFile"] or "",
+                                    for_alias=True, windows=system == "windows")
         if not login or self.closing or current != self.relay_options:
             return
         username, identity_file = login
@@ -7274,6 +7301,19 @@ class RemoteDeskLinuxApp:
         return label
 
     @staticmethod
+    def _bind_dialog_enter(dialog: tk.Misc, submit=None) -> None:
+        """Don't let a dialog-wide Return binding override the focused action."""
+        def activate(event: tk.Event[Any]) -> str:
+            if isinstance(event.widget, ttk.Button):
+                event.widget.invoke()
+            elif submit is not None and isinstance(event.widget, ttk.Entry) and not isinstance(event.widget, ttk.Combobox):
+                submit()
+            return "break"
+
+        dialog.bind("<Return>", activate)
+        dialog.bind("<KP_Enter>", activate)
+
+    @staticmethod
     def _wrap_action_buttons(parent, buttons):
         """Wrap natural-size actions without retaining the old row's width."""
         buttons = tuple(buttons)
@@ -7667,18 +7707,24 @@ class RemoteDeskLinuxApp:
         window = tk.Toplevel(self.root)
         window.title("远端 Codex 会话 · IP 直连" if codex_only else "SSH 直连")
         window.transient(self.root)
+        window.configure(bg=APP_BG)
         window.columnconfigure(0, weight=1)
-        form = ttk.Frame(window, padding=12)
+        window.rowconfigure(0, weight=1)
+        viewport = ttk.Frame(window)
+        viewport.grid(row=0, column=0, sticky=tk.NSEW)
+        content = self._create_scrollable_content(viewport)
+        content.columnconfigure(0, weight=1)
+        form = ttk.Frame(content, padding=10, style="Panel.TFrame")
         form.grid(row=0, column=0, sticky=tk.EW)
         system = tk.StringVar(window, history[0][1] if history else "主机系统")
         host, port, user = (tk.StringVar(window) for _ in range(3))
-        ttk.Label(form, text="目标系统").grid(row=0, column=0, sticky=tk.W)
+        ttk.Label(form, text="目标系统", style="Panel.TLabel").grid(row=0, column=0, sticky=tk.W)
         picker = ttk.Combobox(form, textvariable=system, state="readonly", width=10, values=("主机系统", "Linux", "Windows", "WSL"))
         picker.grid(row=0, column=1, sticky=tk.EW)
-        self._row_entry(form, 1, "SSH 主机 / IP", host)
+        host_entry = self._row_entry(form, 1, "SSH 主机 / IP", host)
         self._row_entry(form, 2, "SSH 端口", port)
-        self._row_entry(form, 3, "系统账号", user)
-        hint = self._wrapping_label(form, text="", wraplength=420, justify=tk.LEFT)
+        self._row_entry(form, 3, "系统用户名", user)
+        hint = self._wrapping_label(form, text="", style="PanelSubtitle.TLabel")
         hint.grid(row=4, column=0, columnspan=2, sticky=tk.EW, pady=6)
         drafts = {row[1]: row[2:5] for row in reversed(history)}
         displayed = None
@@ -7689,10 +7735,16 @@ class RemoteDeskLinuxApp:
             displayed = system.get()
             for field, value in zip((host, port, user), drafts.get(displayed, (device, "", ""))):
                 field.set(value)
-            hint.configure(text="填写发行版可达的 IP，或 Windows 地址和已有的 WSL 映射端口。" if system.get() == "WSL"
-                           else "端口和账号可留空使用 SSH 配置。默认端口为 22。")
+            pair_button.configure(state=tk.DISABLED if displayed == "Windows" else tk.NORMAL)
+            if displayed == "Windows":
+                hint.configure(text=WINDOWS_SSH_HINT + " 已在 SSH 配置中指定的账号和端口可留空。")
+            elif displayed == "WSL":
+                hint.configure(text="填写发行版的 Linux 用户名。可用发行版 IP，或 Windows 地址和已有的 WSL 映射端口。")
+            elif displayed == "主机系统":
+                hint.configure(text="连接 Windows 或 WSL 时，请在上方选择对应系统。账号和端口可沿用 SSH 配置，默认端口为 22。")
+            else:
+                hint.configure(text="端口和账号可留空使用 SSH 配置。默认端口为 22。")
         picker.bind("<<ComboboxSelected>>", select)
-        select()
         def launch(editor=False, pair_key=False, codex=False):
             try:
                 target = ssh_terminal.DirectTarget.parse(host.get(), port.get(), user.get())
@@ -7715,18 +7767,29 @@ class RemoteDeskLinuxApp:
             except (OSError, ValueError) as error:
                 self.viewer_status.configure(text=f"已打开 SSH，直连设置未保存：{error}")
             window.destroy()
-        actions = ttk.Frame(window, padding=6)
-        actions.grid(row=1, column=0, sticky=tk.EW)
-        buttons = [] if codex_only else [ttk.Button(actions, text="打开终端", command=launch),
-            ttk.Button(actions, text="用 VS Code 打开", command=lambda: launch(True))]
-        buttons.extend((ttk.Button(actions, text="打开 Codex 会话" if codex_only else "Codex 会话", command=lambda: launch(codex=True)),
-            ttk.Button(actions, text="Linux / WSL 免密登录…", command=lambda: launch(pair_key=True)),
-            ttk.Button(actions, text="取消", command=window.destroy)))
+        actions = ttk.Frame(content)
+        actions.grid(row=1, column=0, sticky=tk.EW, pady=(10, 0))
+        buttons = [] if codex_only else [
+            ttk.Button(actions, text="用 VS Code 打开", command=lambda: launch(True)),
+            ttk.Button(actions, text="Codex 会话", command=lambda: launch(codex=True))]
+        pair_button = ttk.Button(actions, text="Linux / WSL 免密…", command=lambda: launch(pair_key=True))
+        buttons.append(pair_button)
+        select()
         self._wrap_action_buttons(actions, buttons)
+        # Keep the default action and Cancel reachable even with a long error
+        # message or a short WSL desktop. Extra actions scroll with the form.
+        footer = ttk.Frame(window, padding=(12, 6, 12, 12))
+        footer.grid(row=1, column=0, sticky=tk.EW)
+        cancel = ttk.Button(footer, text="取消", command=window.destroy, width=6)
+        cancel.pack(side=tk.RIGHT)
+        primary = ttk.Button(footer, text="打开 Codex 会话" if codex_only else "打开终端",
+                             style="Accent.TButton", command=lambda: launch(codex=codex_only), width=0)
+        primary.pack(side=tk.RIGHT, padx=(0, 8))
+        self._bind_dialog_enter(window, primary.invoke)
         window.bind("<Escape>", lambda _: window.destroy())
-        window.bind("<Return>", lambda _: launch(codex=codex_only))
-        apply_adaptive_window_geometry(window, preferred_size=(490, 310), minimum_size=(330, 250), parent=self.root)
+        apply_adaptive_window_geometry(window, preferred_size=(540, 390), minimum_size=(330, 250), parent=self.root)
         window.grab_set()
+        host_entry.focus_set()
 
     def _row_entry(
         self,
@@ -9035,8 +9098,8 @@ class RemoteDeskLinuxApp:
         # Reserve the choices before allocating space to the file list. Pack's
         # first-come allocation previously hid both choices at 480x360 / 200%.
         # The two scrollable regions can shrink without losing any file paths.
-        content.rowconfigure(1, weight=2)
-        content.rowconfigure(2, weight=3)
+        content.rowconfigure(1, weight=1)
+        content.rowconfigure(2, weight=2)
         total_bytes = sum(max(0, item.size_bytes) for item in items)
         summary = ttk.Label(
             content,
@@ -9051,22 +9114,20 @@ class RemoteDeskLinuxApp:
         table_frame = ttk.Frame(content, style="App.TFrame")
         table_frame.grid(row=1, column=0, sticky=tk.NSEW)
         table_frame.grid_propagate(False)
-        columns = ("kind", "size", "name", "source", "destination")
-        tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=min(10, max(4, len(items))))
+        # Full paths are selectable below. Repeating them in the list hid the
+        # name of every file behind a horizontal scroll at 200% DPI.
+        columns = ("name", "size", "kind")
+        tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse",
+                            height=min(10, max(4, len(items))))
         tree.heading("kind", text="类型")
         tree.heading("size", text="大小")
         tree.heading("name", text="文件名")
-        tree.heading("source", text="原始位置")
-        tree.heading("destination", text="传输后位置")
-        tree.column("kind", width=70, minwidth=58, stretch=False)
-        tree.column("size", width=90, minwidth=76, stretch=False, anchor=tk.E)
-        tree.column("name", width=160, minwidth=100)
-        tree.column("source", width=330, minwidth=180)
-        tree.column("destination", width=300, minwidth=180)
+        tree.column("kind", stretch=False, anchor=tk.CENTER)
+        tree.column("size", stretch=False, anchor=tk.E)
         fit_table_columns(tree, {
             "kind": (70, 58, tuple({item.kind for item in items})),
-            "size": (90, 76, tuple({format_transfer_bytes(item.size_bytes) for item in items})),
-            "name": (160, 100, ()), "source": (330, 180, ()), "destination": (300, 180, ()),
+            "size": (80, 76, tuple({format_transfer_bytes(item.size_bytes) for item in items})),
+            "name": (132, 132, ()),
         })
         vertical_scrollbar = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=tree.yview)
         horizontal_scrollbar = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=tree.xview)
@@ -9082,7 +9143,7 @@ class RemoteDeskLinuxApp:
             tree.insert(
                 "",
                 tk.END,
-                values=(item.kind, format_transfer_bytes(item.size_bytes), item.transfer_name, item.source_path, item.destination_path),
+                values=(item.transfer_name, format_transfer_bytes(item.size_bytes), item.kind),
             )
 
         details_frame = ttk.Frame(content)
@@ -9090,7 +9151,8 @@ class RemoteDeskLinuxApp:
         details_frame.grid_propagate(False)
         details_frame.columnconfigure(0, weight=1)
         details_frame.rowconfigure(0, weight=1)
-        selected_details = tk.Text(details_frame, height=3, wrap=tk.CHAR, state=tk.DISABLED)
+        selected_details = tk.Text(details_frame, height=3, wrap=tk.CHAR, state=tk.DISABLED, font=("DejaVu Sans", 9),
+                                   bg=PANEL_BG, fg=TEXT_COLOR, relief=tk.FLAT, padx=6, pady=3)
         details_scroll = ttk.Scrollbar(details_frame, orient=tk.VERTICAL, command=selected_details.yview)
         selected_details.configure(yscrollcommand=details_scroll.set)
         details_scroll.grid(row=0, column=1, sticky=tk.NS)
@@ -9105,6 +9167,7 @@ class RemoteDeskLinuxApp:
             selected_details.delete("1.0", tk.END)
             selected_details.insert("1.0", f"接收位置：{item.destination_path}\n文件名：{item.transfer_name}\n原始位置：{item.source_path}"
                                     + (f"\n说明：{note}" if note else ""))
+            selected_details.yview_moveto(0)
             selected_details.configure(state=tk.DISABLED)
         tree.bind("<<TreeviewSelect>>", show_selected_details)
         if tree.get_children():
@@ -9122,11 +9185,13 @@ class RemoteDeskLinuxApp:
             result["confirmed"] = False
             dialog.destroy()
 
-        ttk.Button(buttons, text="取消", command=cancel).pack(side=tk.RIGHT)
-        ttk.Button(buttons, text="开始传输", command=accept, style="Accent.TButton").pack(side=tk.RIGHT, padx=(0, 8))
+        cancel_button = ttk.Button(buttons, text="取消", command=cancel, width=6)
+        confirm_button = ttk.Button(buttons, text="开始传输", command=accept, style="Accent.TButton", width=0)
+        cancel_button.pack(side=tk.RIGHT)
+        confirm_button.pack(side=tk.RIGHT, padx=(0, 8))
+        self._bind_dialog_enter(dialog)
         dialog.protocol("WM_DELETE_WINDOW", cancel)
         dialog.bind("<Escape>", lambda _event: cancel())
-        dialog.bind("<Return>", lambda _event: accept())
         dialog.transient(parent)
         dialog.grab_set()
         dialog.update_idletasks()

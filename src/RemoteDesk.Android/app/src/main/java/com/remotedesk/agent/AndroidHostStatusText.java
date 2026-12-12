@@ -24,7 +24,7 @@ final class AndroidHostStatusText {
                 : "H.264 录屏已停止\n点“重新授权，恢复被控”继续共享。";
         }
         return serviceRunning ? "后台发现已开启，屏幕尚未共享"
-            : "本机尚未共享屏幕\n点“启动被控端”后，系统会请求录屏授权。";
+            : "本机尚未共享屏幕\n点“启动被控端”后，请允许录屏。";
     }
 
     static String projectionStatus(boolean hostRunning, boolean activeCompatible,

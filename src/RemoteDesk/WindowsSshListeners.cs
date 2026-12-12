@@ -118,7 +118,9 @@ internal static class WindowsSshListeners
             if (port == 0) continue;
             var address = v6 ? new IPAddress(row[..16], BinaryPrimitives.ReadUInt32BigEndian(row[16..20]))
                              : new IPAddress(row[4..8]);
-            endpoints.Add(WindowsSshService.ListenerEndpoint(address, port));
+            // Preserve wildcard bindings for discovery. Only the local relay
+            // connector should translate 0.0.0.0/:: to a loopback address.
+            endpoints.Add(new IPEndPoint(address, port));
         }
         return true;
     }

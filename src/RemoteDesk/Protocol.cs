@@ -41,6 +41,7 @@ internal readonly record struct ProtocolMessage(MessageType Type, byte[] Buffer,
 internal readonly record struct ServerAuthenticationResult(SecureSession? Session, bool IsIncomplete, bool IsScreenAttachment = false)
 {
     public bool IsAuthenticated => Session is not null;
+    internal bool IsSshPairing { get; init; }
 }
 
 // One instance per connection, shared only by its reader and heartbeat watchdog.
@@ -107,6 +108,7 @@ internal static class Protocol
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("RDK1");
     private static readonly byte[] AuthMarker = Encoding.ASCII.GetBytes("AUTH");
     private static readonly byte[] ScreenAttachmentAuthMarker = Encoding.ASCII.GetBytes("AUT2");
+    private static readonly byte[] SshPairingMarker = "PAIR"u8.ToArray();
     private static readonly byte[] SessionInfo = Encoding.ASCII.GetBytes("RemoteDesk session v1");
     private static readonly byte[] ClientToServerInfo = Encoding.ASCII.GetBytes("client->server");
     private static readonly byte[] ServerToClientInfo = Encoding.ASCII.GetBytes("server->client");
@@ -114,6 +116,7 @@ internal static class Protocol
     public static async Task<SecureSession?> AuthenticateServerAsync(NetworkStream stream, string password, CancellationToken cancellationToken)
     {
         ServerAuthenticationResult result = await AuthenticateServerDetailedAsync(stream, password, cancellationToken);
+        if (result.IsSshPairing) { result.Session?.Dispose(); return null; }
         return result.Session;
     }
 
@@ -134,7 +137,8 @@ internal static class Protocol
         }
 
         bool screenAttachment = marker.SequenceEqual(ScreenAttachmentAuthMarker);
-        if (!screenAttachment && !marker.SequenceEqual(AuthMarker))
+        bool pairing = marker.SequenceEqual(SshPairingMarker);
+        if (!screenAttachment && !pairing && !marker.SequenceEqual(AuthMarker))
         {
             return new ServerAuthenticationResult(null, IsIncomplete: false);
         }
@@ -149,7 +153,7 @@ internal static class Protocol
             return new ServerAuthenticationResult(null, IsIncomplete: true);
         }
 
-        byte[] expectedProof = ComputePasswordProof(password, nonce, screenAttachment);
+        byte[] expectedProof = ComputePasswordProof(password, nonce, screenAttachment, pairing);
         bool authenticated = CryptographicOperations.FixedTimeEquals(proof, expectedProof);
 
         try
@@ -162,14 +166,15 @@ internal static class Protocol
         }
 
         return new ServerAuthenticationResult(
-            authenticated ? CreateSession(password, nonce, isServer: true) : null,
+            authenticated ? CreateSession(password, nonce, isServer: true, pairing) : null,
             IsIncomplete: false,
-            IsScreenAttachment: authenticated && screenAttachment);
+            IsScreenAttachment: authenticated && screenAttachment) { IsSshPairing = authenticated && pairing };
     }
 
     public static async Task<SecureSession> AuthenticateClientAsync(NetworkStream stream, string password, CancellationToken cancellationToken,
-        bool screenAttachment = false)
+        bool screenAttachment = false, bool sshPairing = false)
     {
+        if (screenAttachment && sshPairing) throw new ArgumentException("不能在配对时附加屏幕。");
         byte[] magic = await ReadExactAsync(stream, Magic.Length, cancellationToken);
         if (!magic.SequenceEqual(Magic))
         {
@@ -177,9 +182,9 @@ internal static class Protocol
         }
 
         byte[] nonce = await ReadExactAsync(stream, NonceLength, cancellationToken);
-        byte[] proof = ComputePasswordProof(password, nonce, screenAttachment);
+        byte[] proof = ComputePasswordProof(password, nonce, screenAttachment, sshPairing);
 
-        await stream.WriteAsync(screenAttachment ? ScreenAttachmentAuthMarker : AuthMarker, cancellationToken);
+        await stream.WriteAsync(sshPairing ? SshPairingMarker : screenAttachment ? ScreenAttachmentAuthMarker : AuthMarker, cancellationToken);
         await stream.WriteAsync(proof, cancellationToken);
 
         byte[] result = await ReadExactAsync(stream, 1, cancellationToken);
@@ -188,7 +193,7 @@ internal static class Protocol
             throw new UnauthorizedAccessException("口令错误，或被控端拒绝连接。");
         }
 
-        return CreateSession(password, nonce, isServer: false);
+        return CreateSession(password, nonce, isServer: false, sshPairing);
     }
 
     internal static async Task<bool> ReadServerMagicAsync(NetworkStream stream, CancellationToken cancellationToken)
@@ -551,7 +556,7 @@ internal static class Protocol
         NetworkStream stream,
         SecureSession session,
         CancellationToken cancellationToken,
-        ProtocolReceiveProgress? progress = null)
+        ProtocolReceiveProgress? progress = null, int maximumEncryptedBytes = MaxEncryptedBytes)
     {
         byte[] encryptedHeader = ArrayPool<byte>.Shared.Rent(EncryptedHeaderLength);
         int encryptedLength;
@@ -565,7 +570,7 @@ internal static class Protocol
             ArrayPool<byte>.Shared.Return(encryptedHeader);
         }
 
-        if (encryptedLength < HeaderLength + AesTagLength || encryptedLength > MaxEncryptedBytes)
+        if (encryptedLength < HeaderLength + AesTagLength || encryptedLength > Math.Min(maximumEncryptedBytes, MaxEncryptedBytes))
         {
             throw new InvalidDataException("收到的加密消息长度异常。");
         }
@@ -657,21 +662,21 @@ internal static class Protocol
             ex is EndOfStreamException or IOException or ObjectDisposedException;
     }
 
-    private static byte[] ComputePasswordProof(string password, byte[] nonce, bool screenAttachment)
+    private static byte[] ComputePasswordProof(string password, byte[] nonce, bool screenAttachment, bool pairing)
     {
         byte[] key = SHA256.HashData(Encoding.UTF8.GetBytes(password));
         using var hmac = new HMACSHA256(key);
         // Bind the opt-in mode to the password proof: rewriting an attachment's
         // plaintext AUT2 marker to AUTH must not turn it into a takeover. Keep
         // the ordinary AUTH proof unchanged for existing Windows/Linux/Android.
-        return hmac.ComputeHash(screenAttachment ? Join(ScreenAttachmentAuthMarker, nonce) : nonce);
+        return hmac.ComputeHash(pairing ? Join(SshPairingMarker, nonce) : screenAttachment ? Join(ScreenAttachmentAuthMarker, nonce) : nonce);
     }
 
-    private static SecureSession CreateSession(string password, byte[] nonce, bool isServer)
+    private static SecureSession CreateSession(string password, byte[] nonce, bool isServer, bool pairing)
     {
         byte[] passwordKey = SHA256.HashData(Encoding.UTF8.GetBytes(password));
         using var sessionHmac = new HMACSHA256(passwordKey);
-        byte[] sessionSeed = Join(SessionInfo, nonce);
+        byte[] sessionSeed = Join(SessionInfo, pairing ? Join(SshPairingMarker, nonce) : nonce);
         byte[] masterKey = sessionHmac.ComputeHash(sessionSeed);
 
         using var keyHmac = new HMACSHA256(masterKey);

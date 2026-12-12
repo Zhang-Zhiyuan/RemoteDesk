@@ -103,7 +103,8 @@ internal static class WindowsSshService
     private static async Task<IPEndPoint[]> ListAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (WindowsSshListeners.TryRead() is { } listeners) return listeners;
+        if (WindowsSshListeners.TryRead() is { } listeners)
+            return listeners.Select(ep => ListenerEndpoint(ep.Address, ep.Port)).Distinct().ToArray();
         token.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe")) {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };

@@ -153,6 +153,36 @@ class FileTransferDialogTkTests(unittest.TestCase):
         self.assertEqual("disabled", text.cget("state"))
         self.capture(dialog, "linux-result.png")
 
+    def test_enter_requires_explicit_focus_on_start_transfer(self):
+        items = [app.FileTransferPreviewItem("文件", "/src/a.txt", "a.txt", 5, "/dest/a.txt")]
+        for label, key, expected in (("取消", "<Return>", False), ("取消", "<KP_Enter>", False),
+                                     (None, "<Return>", False), ("开始传输", "<Return>", True)):
+            with self.subTest(control=label, key=key):
+                errors = []
+                def press():
+                    dialog = next(c for c in self.root.winfo_children() if isinstance(c, app.tk.Toplevel))
+                    try:
+                        if label is None:
+                            control = next(c for c in self.descendants(dialog) if isinstance(c, app.ttk.Treeview))
+                            self.assertEqual("name", control.cget("columns")[0])
+                        else:
+                            control = next(c for c in self.descendants(dialog)
+                                           if isinstance(c, app.ttk.Button) and c.cget("text") == label)
+                        control.focus_force()
+                        self.root.update()
+                        control.event_generate(key)
+                        self.assertEqual(label is None, bool(dialog.winfo_exists()))
+                    except Exception as error:
+                        errors.append(error)
+                    finally:
+                        if dialog.winfo_exists():
+                            dialog.destroy()
+                self.root.after(60, press)
+                accepted = self.ui._show_file_transfer_confirmation_dialog(
+                    self.root, "确认发送文件", "确认后才会开始传输。", items, "")
+                self.assertEqual([], errors)
+                self.assertEqual(expected, accepted)
+
     def test_confirmation_keeps_paths_and_choices_visible_at_large_font_and_narrow_size(self):
         self.root.tk.call("tk", "scaling", 192 / 72)
         self.ui._configure_style()

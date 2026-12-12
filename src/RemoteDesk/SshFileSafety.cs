@@ -8,7 +8,7 @@ namespace RemoteDesk;
 // console helper. Does not depend on deployment resources, settings or the GUI.
 internal static class SshFileSafety
 {
-    internal static PinnedDirectories PinDirectories(string directory)
+    internal static PinnedDirectories PinDirectories(string directory, bool create = true)
     {
         if (!Path.IsPathFullyQualified(directory))
             throw new ArgumentException("目录必须为绝对路径。", nameof(directory));
@@ -21,7 +21,7 @@ internal static class SshFileSafety
             foreach (string component in directory[current.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
             {
                 current = Path.Combine(current, component);
-                Directory.CreateDirectory(current);
+                if (create) Directory.CreateDirectory(current);
                 result.Handles.Add(OpenPath(current, directory: true));
             }
             return result;

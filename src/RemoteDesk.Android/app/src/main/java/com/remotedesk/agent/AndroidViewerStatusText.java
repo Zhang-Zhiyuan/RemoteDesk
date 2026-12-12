@@ -44,7 +44,7 @@ final class AndroidViewerStatusText {
         for (Throwable current = failure; current != null; current = current.getCause()) {
             if (current instanceof AndroidSelfConnectionGuard.Rejected ||
                     current instanceof AndroidSelfConnectionGuard.VerificationFailed) return current.getMessage();
-            if (current instanceof AndroidRelay.IdentityFailure) {
+            if (current instanceof AndroidRelay.IdentityFailure || current instanceof AndroidRelay.PairTimeout) {
                 // This type contains only fixed local messages, never server-supplied text or credentials.
                 return current.getMessage();
             }

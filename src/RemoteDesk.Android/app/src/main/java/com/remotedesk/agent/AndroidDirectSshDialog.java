@@ -21,7 +21,7 @@ final class AndroidDirectSshDialog {
         form.setOrientation(LinearLayout.VERTICAL);
         int pad = AndroidDisplay.dp(activity, 16);
         form.setPadding(pad, pad, pad, pad);
-        CheckBox wsl = new CheckBox(activity); wsl.setText("连接 WSL 发行版"); form.addView(wsl);
+        CheckBox wsl = new CheckBox(activity); wsl.setText(R.string.ssh_wsl_target); form.addView(wsl);
         EditText host = field(activity, form, "SSH 主机 / IP", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         EditText port = field(activity, form, "SSH 端口", InputType.TYPE_CLASS_NUMBER);
         TextView hint = new TextView(activity); form.addView(hint);
@@ -31,7 +31,7 @@ final class AndroidDirectSshDialog {
             int index = wsl.isChecked() ? 1 : 0;
             host.setText(hosts[index]);
             port.setText(ports[index]);
-            hint.setText(wsl.isChecked() ? "填写发行版可达的 IP，或 Windows 地址和已有的 WSL 映射端口。" : "使用目标电脑的 SSH 服务，默认端口为 22。");
+            hint.setText(wsl.isChecked() ? R.string.ssh_direct_wsl_hint : R.string.ssh_direct_system_hint);
         };
         wsl.setChecked(prefs.getBoolean(scope + "wsl", false));
         fill.run();
@@ -54,7 +54,7 @@ final class AndroidDirectSshDialog {
                 String origin = device.isEmpty() ? target.host : device;
                 String prefix = origin.toLowerCase(Locale.ROOT) + "/";
                 String key = prefix + (wsl.isChecked() ? "wsl/" : "os/");
-                activity.startActivity(AndroidSshTerminalActivity.directIntent(activity, target));
+                activity.startActivity(AndroidSshTerminalActivity.directIntent(activity, target, wsl.isChecked()));
                 if (prefs.contains(key + "host") || prefs.getAll().size() < 250)
                     prefs.edit().putString("last", origin).putBoolean(prefix + "wsl", wsl.isChecked())
                         .putString(key + "host", target.host).putString(key + "port", String.valueOf(target.port)).apply();

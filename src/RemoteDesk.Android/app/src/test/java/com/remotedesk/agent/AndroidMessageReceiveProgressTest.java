@@ -103,6 +103,17 @@ public final class AndroidMessageReceiveProgressTest {
         }
     }
 
+    @Test public void onlyEofBetweenMessagesIsANormalDisconnect() {
+        RemoteDeskTransport.SecureSession session = new RemoteDeskTransport.SecureSession(new byte[32], new byte[32]);
+        assertThrows(RemoteDeskTransport.EndOfMessageStream.class,
+            () -> RemoteDeskTransport.readMessage(new ByteArrayInputStream(new byte[0]), session));
+        for (byte[] incomplete : new byte[][] { { 64 }, { 64, 0, 0, 0 }, { 64, 0, 0, 0, 1 } }) {
+            EOFException error = assertThrows(EOFException.class,
+                () -> RemoteDeskTransport.readMessage(new ByteArrayInputStream(incomplete), session));
+            assertFalse(error instanceof RemoteDeskTransport.EndOfMessageStream);
+        }
+    }
+
     @Test public void invalidLengthCannotStartGrace() {
         AndroidMessageReceiveProgress progress = new AndroidMessageReceiveProgress();
         byte[] header = {(byte)255, (byte)255, (byte)255, (byte)127};

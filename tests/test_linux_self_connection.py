@@ -189,7 +189,8 @@ class SelfConnectionTests(unittest.TestCase):
                 except Exception as error: errors.append(str(error))
             worker = threading.Thread(target=respond, daemon=True); worker.start()
             scanner = devices.Scanner(local_device_id=LOCAL_ID, allow_self_connection_for_testing=True)
-            with mock.patch.object(devices, "interfaces", return_value=(set(), set())):
+            with mock.patch.object(devices, "interfaces", side_effect=AssertionError("unexpected broadcast lookup")), \
+                    mock.patch.object(devices, "ipv6_discovery_targets", side_effect=AssertionError("unexpected multicast lookup")):
                 found = scanner.scan("127.0.0.1", discovery_ports=(responder.getsockname()[1],), host_ports=(advertised_port,), seconds=.15)
             worker.join(3)
             self.assertFalse(worker.is_alive()); self.assertEqual([], errors); self.assertEqual([], found)

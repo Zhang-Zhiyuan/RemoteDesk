@@ -17,7 +17,7 @@ public sealed class MainFormClippingTests
         shell.Controls.Add(content, 0, 1);
         content.Controls.Add(actions);
         content.Controls.Add(status);
-        foreach (string text in new[] { "连接所选设备", "查看 / 使用 IP", "共享名称", "SSH 终端", "配置终端 SSH", "管理终端别名", "关闭 SSH 终端" })
+        foreach (string text in new[] { "连接所选设备", "查看直连地址", "共享名称", "SSH 终端", "配置终端 SSH", "管理终端别名", "关闭 SSH 终端" })
             actions.Controls.Add(new Button { Text = text, AutoSize = true });
         content.Size = new Size(420, 300);
         MainForm.UpdateRelayDeviceSectionMinimum(content, actions, status);

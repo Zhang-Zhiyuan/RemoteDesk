@@ -204,8 +204,8 @@ final class AndroidSshConnection implements AutoCloseable {
                 ex instanceof com.jcraft.jsch.JSchException && String.valueOf(ex.getMessage()).contains("Algorithm negotiation fail") ?
                     "此 Android 与目标 SSH 服务没有共同可用的密钥或加密算法。请核对目标算法支持；不会关闭主机身份校验或自动启用旧弱算法。" :
                 ex instanceof com.jcraft.jsch.JSchException && String.valueOf(ex.getMessage()).contains("Auth") ?
-                    privateKey != null ? "SSH 私钥认证失败；请核对目标账号、私钥授权及此 Android 支持的密钥算法。" :
-                        "SSH 账号或密码验证失败；请使用目标设备的 SSH 账号，不是中继服务器管理员账号。" :
+                    privateKey != null ? "SSH 私钥认证失败。请核对目标用户名、私钥口令和目标账号已授权的公钥。" :
+                        "SSH 验证失败。请核对目标系统用户名和密码。未设置密码时，请选择与已授权公钥配对的私钥。" :
                     "SSH 连接未完成或已断开，请检查网络与目标 SSH 服务后重试。");
         } finally {
             Arrays.fill(password, (byte) 0);

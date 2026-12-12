@@ -25,7 +25,7 @@ public final class RemoteDeskWakeActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         AndroidRemoteUnlock.trace("Authenticated wake activity created.");
         TextView message = new TextView(this);
-        message.setText("已验证的 RemoteDesk 连接正在唤醒手机");
+        message.setText(R.string.wake_progress);
         message.setGravity(Gravity.CENTER);
         setContentView(message);
         handler.postDelayed(timeout, 15000);

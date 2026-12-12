@@ -237,6 +237,23 @@ public sealed class HostSessionLivenessTrackerTests
     }
 
     [Fact]
+    public async Task RequestedSessionShutdownDoesNotReportAnUnexpectedWatchdogFailure()
+    {
+        using var session = new CancellationTokenSource();
+        var capture = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var input = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var watchdog = Task.Delay(Timeout.Infinite, session.Token);
+        RemoteHostServer.ClientSessionEndReason? reported = null;
+        Task<RemoteHostServer.ClientSessionEndReason> supervision =
+            RemoteHostServer.SuperviseClientSessionTasksAsync(capture.Task, input.Task, watchdog,
+                session, () => { capture.SetResult(); input.SetResult(); }, reason => reported = reason);
+        session.Cancel();
+        var reason = await supervision.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(RemoteHostServer.ClientSessionEndReason.SessionCancelled, reason);
+        Assert.Equal(reason, reported);
+    }
+
+    [Fact]
     public void NonPositiveDeadlineIsRejected()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() =>

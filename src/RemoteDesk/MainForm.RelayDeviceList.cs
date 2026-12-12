@@ -5,6 +5,42 @@ public sealed partial class MainForm
     private bool _relayDeviceListUpdating;
     private RelayDirectEndpoint[] _relayDirectEndpoints = [];
 
+    internal static void ConfigureRelayColumns(ListView list)
+    {
+        string[] headings = ["设备名称", "平台", "版本", "状态", "最后响应", "直连 IP / 端口"];
+        string[] samples = ["工作站（本机）", "Windows", "11-27 08:33", "本机（不可远控桌面）", "最后响应", "192.168.100.100:56565"];
+        double[] logical = [176, 82, 104, 148, 88, 204];
+        for (int i = 0; i < headings.Length; i++) list.Columns.Add(headings[i], (int)logical[i]);
+        bool applying = false;
+        void FitColumns()
+        {
+            if (applying || list.IsDisposed || !list.IsHandleCreated) return;
+            applying = true;
+            try
+            {
+                // Native ListView headers don't scale with the rest of the form.
+                // Keep user widths in DIPs, never remeasure on a directory refresh.
+                int padding = ResponsiveWindowLayout.ScaleLogical(14, list.DeviceDpi);
+                for (int i = 0; i < logical.Length; i++)
+                {
+                    int minWidth = TextRenderer.MeasureText(samples[i], list.Font).Width + padding;
+                    int width = Math.Max(minWidth, (int)Math.Round(logical[i] * list.DeviceDpi / 96d));
+                    if (list.Columns[i].Width != width) list.Columns[i].Width = width;
+                }
+            }
+            finally { applying = false; }
+        }
+        list.HandleCreated += (_, _) => FitColumns();
+        list.FontChanged += (_, _) => FitColumns();
+        list.DpiChangedAfterParent += (_, _) => FitColumns();
+        list.ColumnWidthChanged += (_, e) =>
+        {
+            if (!applying && (uint)e.ColumnIndex < logical.Length)
+                logical[e.ColumnIndex] = list.Columns[e.ColumnIndex].Width * 96d / list.DeviceDpi;
+        };
+        FitColumns();
+    }
+
     private void ClearRelayDeviceDirectory(bool keepDirectHints = false)
     {
         _relayDevicesList.Items.Clear();
@@ -111,7 +147,7 @@ public sealed partial class MainForm
         SetCell(5, address);
         Color color = isLocal ? MutedTextColor : TextColor;
         if (item.ForeColor != color) item.ForeColor = color;
-        string tooltip = $"设备 ID：{device.DeviceId}\n{address}\n仅可达的地址能直连；跨网请选择中继连接。";
+        string tooltip = $"{item.Text} · {device.Platform} · {item.SubItems[3].Text}\n设备 ID：{device.DeviceId}\n{address}\n仅可达的地址能直连；跨网请选择中继连接。";
         if (item.ToolTipText != tooltip) item.ToolTipText = tooltip;
         // Even identical visible text may carry a new endpoint/naming capability.
         item.Tag = device;
