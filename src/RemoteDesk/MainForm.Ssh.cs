@@ -890,7 +890,7 @@ public sealed partial class MainForm
                 label.MaximumSize = new Size(width, 0);
         };
         // Keep Connect/Cancel outside the scrolling fields, including at large DPI.
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Padding = new Padding(12, 8, 12, 12), AutoSize = true, WrapContents = true };
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Padding = new Padding(12, 8, 12, 20), AutoSize = true, WrapContents = true };
         var connect = new Button { Text = launchAction ?? (configureAlias ? "验证并配置别名" : "打开终端"), AutoSize = true };
         if (canPair)
         {

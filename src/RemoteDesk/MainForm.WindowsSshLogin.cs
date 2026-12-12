@@ -55,7 +55,7 @@ public sealed partial class MainForm
                     label.Margin.Horizontal - SystemInformation.VerticalScrollBarWidth), 0);
         };
         var close = new Button { Text = "关闭", AutoSize = true, DialogResult = DialogResult.Cancel };
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Padding = new Padding(12, 6, 12, 10), AutoSize = true };
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Padding = new Padding(12, 6, 12, 20), AutoSize = true };
         actions.Controls.Add(close);
         ConfigureWrappingDialogActions(actions);
         dialog.Controls.Add(panel);

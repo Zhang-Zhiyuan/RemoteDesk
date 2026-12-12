@@ -237,7 +237,7 @@ public sealed partial class MainForm
             UpdateLink();
             panel.Controls.Add(link);
         }
-        var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom, WrapContents = true, Padding = new Padding(8) };
+        var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom, WrapContents = true, Padding = new Padding(8, 8, 8, 20) };
         var cancel = new Button { Text = "取消", AutoSize = true, DialogResult = DialogResult.Cancel };
         void Launch(bool useEditor, bool openCodex = false)
         {

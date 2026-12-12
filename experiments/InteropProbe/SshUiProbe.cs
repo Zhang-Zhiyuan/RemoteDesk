@@ -113,12 +113,15 @@ internal static class SshUiProbe
                 using var bitmap = new Bitmap(form.Width, form.Height);
                 form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, form.Size));
                 bitmap.Save(Path.Combine(output, tag + ".png"));
+                GetClientRect(form.Handle, out NativeRect native);
+                var bounds = new Rectangle(form.PointToScreen(Point.Empty), new Size(native.Right, native.Bottom));
                 foreach (var control in SyntheticDpi.Descendants(form).Where(c => c.Visible && c is Button or LinkLabel or TextBox or ListBox or CheckBox))
                 {
                     if (control.CanSelect) control.Select();
                     body.ScrollControlIntoView(control); SyntheticDpi.Pump();
                     var port = body.Contains(control) ? body : (Control)form;
-                    if (!port.RectangleToScreen(port.ClientRectangle).Contains(control.RectangleToScreen(control.ClientRectangle)))
+                    if (!port.RectangleToScreen(port.ClientRectangle).Contains(control.RectangleToScreen(control.ClientRectangle)) ||
+                        !bounds.Contains(control.RectangleToScreen(control.ClientRectangle)))
                         issues.Add($"{tag} cannot reach {control.GetType().Name} {control.Name} child={control.Bounds} port={port.ClientRectangle} display={body.DisplayRectangle}");
                 }
                 cases++;
