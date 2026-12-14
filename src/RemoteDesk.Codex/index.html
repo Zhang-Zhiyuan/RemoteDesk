@@ -29,7 +29,7 @@
 <label id="cwdRow">项目目录 <input id="cwd" placeholder="留空使用远端 SSH 登录目录" autocomplete="off" spellcheck="false"></label>
 <label class="sr" for="prompt">发给远端 Codex 的消息</label><textarea id="prompt" rows="2" placeholder="给远端 Codex 发消息" maxlength="32000"></textarea>
 <div class="actions" id="actions">
-<label>模型<select id="model"><option value="">远端默认</option></select></label>
+<label>模型<select id="model"><option id="defaultModel" value="">远端默认</option></select></label>
 <label>推理力度<select id="effort"><option value="">模型默认</option></select></label>
 <label id="speedRow" hidden>速度<select id="speed" aria-describedby="speedNote"></select></label>
 <button class="primary" type="submit" id="send" disabled>发送</button><button type="button" id="stop" hidden>停止生成</button>

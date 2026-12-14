@@ -93,6 +93,13 @@ class CodexPanelTests(unittest.TestCase):
     def test_remote_launchers_and_session_handoff(self):
         for system in ("linux", "windows", "auto"):
             self.assertTrue(codex.remote_command(system))
+        command = codex.remote_command("windows")
+        script = base64.b64decode(command.split()[-1]).decode("utf-16le")
+        self.assertIn("Get-AppxPackage -Name OpenAI.Codex", script)
+        self.assertIn(r"app\resources\codex.exe", script)
+        # Windows OpenSSH can hand the encoded command to cmd.exe with CRLF assets.
+        crlf = script.replace("\r\n", "\n").replace("\n", "\r\n")
+        self.assertLess(len(command.rsplit(" ", 1)[0]) + len(base64.b64encode(crlf.encode("utf-16le"))), 8100)
         self.assertEqual(["threadId"], codex.METHODS["thread/unsubscribe"])
         self.assertNotIn("sandbox", codex.METHODS["thread/start"])
         self.assertNotIn("approvalPolicy", codex.METHODS["turn/start"])

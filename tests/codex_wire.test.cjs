@@ -41,7 +41,8 @@ test('private stdio is selected explicitly and preserves split Chinese messages'
 function loadPanel(narrow = false) {
     const elements = new Map(), sent = [];
     const element = id => {
-        if (!elements.has(id)) elements.set(id,{value:'',children:[],contains(){return false;},setAttribute(){},replaceChildren(){}});
+        if (!elements.has(id)) elements.set(id,{value:'',children:[],contains(){return false;},setAttribute(){},
+            add(){},replaceChildren(){if (id === 'effort') this.value = '';}});
         return elements.get(id);
     };
     const media = {matches:narrow, addEventListener(event, listener){this.change = listener;}};
@@ -235,6 +236,89 @@ test('speed stays local to this conversation and model, including new turns and 
     }
     assert.equal(element('speed').value,'');
     assert.equal(element('speedRow').hidden,false);
+});
+
+test('model default sends the advertised effort instead of reusing high from a previous turn', async () => {
+    const {ctx} = loadPanel();
+    const calls = await vm.runInContext(`(async () => {
+        const calls = [];
+        const thread = {id:'t', model:'one',reasoningEffort:'high'};
+        connected = true;
+        for (const [id,effort] of [['one','low'],['two','medium'],['other','unsupported']]) {
+            models.set(id,{defaultReasoningEffort:effort,
+                supportedReasoningEfforts:['low','medium','high'].map(reasoningEffort=>({reasoningEffort}))});
+        }
+        newView(thread,false);
+        rpc = async (method,params) => {
+            if (method === 'turn/start') calls.push(params);
+            return {thread:{...thread}};
+        };
+        el('effort').value = ''; el('effort').onchange();
+        for (const id of ['one','two','other']) {
+            if (id !== 'one') { el('model').value = id; el('model').onchange(); }
+            el('prompt').value = id; controls(); await sendTurn();
+            releaseThread(current.id);
+        }
+        return calls;
+    })()`,ctx);
+    assert.deepEqual(Array.from(calls,c=>[c.model,c.effort]),[['one','low'],['two','medium'],['other',undefined]]);
+});
+
+test('a resumed thread follows the other client without submitting stale overrides or losing a pending choice', async () => {
+    const {ctx,element} = loadPanel();
+    const calls = await vm.runInContext(`(async () => {
+        connected = true;
+        const calls = [];
+        const other = {id:'remote',model:'next',reasoningEffort:'low'};
+        for (const id of ['first','next']) models.set(id,{serviceTiers:[{id:'priority'}],
+            supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}]});
+        newView({id:'remote',model:'first',reasoningEffort:'high'},false);
+        speed = 'priority';
+        rpc = async (method,params) => {
+            if (method === 'turn/start') calls.push(params);
+            return {thread:{...other}};
+        };
+        el('prompt').value='continue'; controls(); await sendTurn();
+        if (el('model').value !== 'next' || el('effort').value !== 'low' || speed) throw Error('stale settings');
+        releaseThread(current.id);
+        el('model').value='first'; el('model').onchange();
+        el('effort').value='high'; el('effort').onchange();
+        el('prompt').value='override'; controls(); await sendTurn();
+        return calls;
+    })()`,ctx);
+    assert.deepEqual(Array.from(calls,c=>[c.model,c.effort,c.serviceTierForTurn]),
+        [[undefined,undefined,undefined],['first','high',undefined]]);
+    assert.equal(element('defaultModel').textContent,'跟随对话');
+});
+
+test('observer status follows remote activity and late history never overwrites a new view', async () => {
+    const {ctx,element} = loadPanel();
+    await vm.runInContext(`
+        connected = true;
+        newView({id:'remote'},false);
+        el('prompt').value='keep my draft'; controls();
+        const update = (type,activeFlags=[]) => receive({method:'thread/status/changed',
+            params:{threadId:'remote',status:{type,activeFlags}}});
+        update('active');
+    `,ctx);
+    assert.match(element('status').textContent,/正在回复/);
+    assert.equal(element('send').disabled,true);
+    assert.equal(element('stop').hidden,true);
+    vm.runInContext("update('active',['waitingOnApproval'])",ctx);
+    assert.equal(element('reviewRequest').hidden,false);
+    assert.match(element('status').textContent,/等待.*确认/);
+    await vm.runInContext(`(async () => {
+        let finish;
+        const late = new Promise(resolve => { finish = resolve; });
+        rpc = () => late;
+        update('idle');
+        if (el('send').disabled || el('prompt').value !== 'keep my draft') throw Error('draft unavailable');
+        newView({id:'other'},false);
+        finish({thread:{id:'remote',model:'old'},data:[{items:[]}]});
+        await late; await Promise.resolve();
+    })()`,ctx);
+    assert.equal(element('model').value,'');
+    assert.equal(element('prompt').value,'');
 });
 
 test('unadvertised tiers stay hidden and cancelled cost prompts never enable acceleration', () => {

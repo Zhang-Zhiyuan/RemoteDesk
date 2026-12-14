@@ -1,6 +1,7 @@
 """Run two browser panels against one isolated Codex over real direct and relayed SSH in WSL."""
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -33,13 +34,19 @@ class Model(BaseHTTPRequestHandler):
         request = json.loads(data)
         effort = (request.get("reasoning") or {}).get("effort")
         with self.server.lock:
-            self.server.calls.append({"model": request.get("model"), "effort": effort})
+            self.server.calls.append({"model": request.get("model"), "effort": effort,
+                                      "receivedTier": request.get("service_tier")})
             self.server.report.write_text(json.dumps(self.server.calls))
         # QA can hold a reply until after all of its submitting clients have exited.
         wait_file = self.server.report.parent / "hold-reply"
         deadline = time.monotonic() + 180
         while wait_file.exists() and time.monotonic() < deadline:
             time.sleep(.1)
+        # An interrupted turn closes its response socket before QA releases the hold.
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.reply(request)
+
+    def reply(self, request):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -118,7 +125,9 @@ supports_websockets = false
                     writer.close()
                     if peer: peer.close()
             bridge = await asyncio.start_server(proxy, "127.0.0.1", 0)
-            async with bridge:
+            # Stop accepting before terminating the clients. Waiting here for open
+            # tunnels to drain would depend on those same clients exiting first.
+            with contextlib.closing(bridge):
                 known = root / "known_hosts"
                 known.write_text("owned-target " + info["sshHostKeyPublic"] + "\n")
                 common = [shutil.which("ssh"), "-F", "/dev/null", "-T", "-o", "HostKeyAlias=owned-target", "-o", "StrictHostKeyChecking=yes",
@@ -147,10 +156,11 @@ supports_websockets = false
                     await asyncio.sleep(.25)
         finally:
             (destination / "hold-reply").unlink(missing_ok=True)
-            for child in clients.values():
+            for name, child in clients.items():
                 if child.poll() is None:
                     child.terminate()
                 child.wait(timeout=10)
+                (destination / (name + ".url")).unlink(missing_ok=True)
             (root / "stop").touch()
             await fixture
             subprocess.run([binary, "app-server", "daemon", "stop"], cwd=workspace,

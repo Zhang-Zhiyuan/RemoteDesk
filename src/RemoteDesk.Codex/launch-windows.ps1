@@ -1,14 +1,12 @@
 $ErrorActionPreference = 'Stop'
 function Connect-Codex([string]$exe) {
-    # An existing daemon can also serve an SSH login that cannot start one.
     $ErrorActionPreference = 'Continue'
     $arguments = 'app-server proxy'
     & $exe app-server daemon version 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {
         & $exe app-server daemon start 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            # A private stdio process can read IDE history even when Windows
-            # disallows a shared daemon. Consume exactly the viewer's greeting.
+            # Consume the viewer's greeting before switching to private stdio.
             $inputStream = [Console]::OpenStandardInput()
             $lineLength = 0
             for ($i = 0; $i -lt 8192; $i++) {
@@ -27,8 +25,7 @@ function Connect-Codex([string]$exe) {
             $arguments = '-c thread_unload_delay_secs=1 app-server'
         }
     }
-    # Native redirection under Windows PowerShell can transcode binary data.
-    # Inherit the SSH handles directly for the WebSocket byte stream.
+    # Inherit raw SSH handles to avoid transcoding WebSocket bytes.
     $ErrorActionPreference = 'Stop'
     $start = if ([IO.Path]::GetExtension($exe) -eq '.cmd') {
         [Diagnostics.ProcessStartInfo]::new($env:ComSpec, ('/d /s /c ""{0}" {1}"' -f $exe,$arguments))
@@ -54,6 +51,11 @@ foreach ($product in '.vscode','.vscode-insiders','.vscode-server') {
             Connect-Codex $binary
         }
     }
+}
+try { $desktop = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop } catch { $desktop = $null }
+if ($desktop.InstallLocation) {
+    $binary = Join-Path $desktop.InstallLocation 'app\resources\codex.exe'
+    if ([IO.File]::Exists($binary)) { Connect-Codex $binary }
 }
 [Console]::Error.WriteLine('RemoteDesk: Codex was not found in this SSH account.')
 exit 127

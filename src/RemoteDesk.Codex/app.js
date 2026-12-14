@@ -10,7 +10,7 @@ let threadBusy = false, archived = false, preferencesChanged = false, requestInF
 let speed = '', speedModel = '';
 let transport, closeTransport, closed = false, privateStdio = false;
 let release = Promise.resolve(), writerConflict = false;
-let followTimer = 0, joining = null;
+let followTimer = 0, followEpoch = 0, joining = null;
 const queuedItems = new Map();
 let paint = 0, queuedChars = 0, listedArchive = null;
 function status(text) { el('status').textContent = text; }
@@ -43,7 +43,7 @@ function rpc(method, params) {
 }
 function stopClient(note) {
     if (closed) return;
-    clearTimeout(followTimer);
+    stopFollowing();
     flushItems();
     closed = true; connected = false; renderSpeed(true);
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error('连接已断开')); }
@@ -80,13 +80,14 @@ document.addEventListener('keydown', event => {
 mobile.addEventListener('change', () => showHistory(!mobile.matches));
 showHistory(!el('history').hidden);
 function setHeading(thread) {
+    el('defaultModel').textContent = thread ? '跟随对话' : '远端默认';
     el('threadInfo').hidden = !thread;
     el('welcome').hidden = Boolean(thread);
     el('title').textContent = thread?.name || thread?.preview || '已有对话';
     el('project').textContent = thread?.cwd || '';
 }
 function newView(thread, isArchived) {
-    clearTimeout(followTimer);
+    stopFollowing();
     joining = null;
     el('approvals').replaceChildren();
     if (resumed && current && !activeTurn) releaseThread(current.id);
@@ -156,9 +157,15 @@ function changeSpeed() {
     }
     speed = next; renderSpeed();
 }
+function defaultEffort(model) {
+    const effort = model?.defaultReasoningEffort;
+    return effort && model.supportedReasoningEfforts?.some(item => item.reasoningEffort === effort) ? effort : '';
+}
 function reasoning(wanted) {
-    const choices = models.get(el('model').value)?.supportedReasoningEfforts || [];
-    el('effort').replaceChildren(new Option('模型默认', ''));
+    const model = models.get(el('model').value);
+    const choices = model?.supportedReasoningEfforts || [];
+    const effort = defaultEffort(model);
+    el('effort').replaceChildren(new Option(effort ? '默认 ' + effort : current ? '跟随对话' : '远端默认', ''));
     for (const item of choices) el('effort').add(new Option(item.reasoningEffort, item.reasoningEffort));
     if (choices.some(item => item.reasoningEffort === wanted)) el('effort').value = wanted;
 }
@@ -168,6 +175,13 @@ function chooseDefaults() {
     el('model').value = models.has(id) ? id : '';
     reasoning(current?.reasoningEffort || '');
     renderSpeed();
+}
+function syncPreferences(thread) {
+    if (!current || thread.id !== current.id) return;
+    if ('model' in thread) current.model = thread.model;
+    if ('reasoningEffort' in thread) current.reasoningEffort = thread.reasoningEffort;
+    // Keep an unsent selection, but never turn an old snapshot into an override.
+    chooseDefaults();
 }
 async function getModels() {
     let cursor = null;
@@ -286,6 +300,7 @@ function renderItem(item, parent) {
 }
 async function loadTurns(thread, earlier, generation, follow = false) {
     const box = el('transcript');
+    const epoch = followEpoch;
     if (!follow) el('older').disabled = true;
     try {
         let turns, cursor = null;
@@ -297,7 +312,7 @@ async function loadTurns(thread, earlier, generation, follow = false) {
             if (/not materialized/i.test(errorText(e))) turns = [];
             else turns = (await rpc('thread/read', {threadId:thread.id, includeTurns:true})).thread.turns || [];
         }
-        if (generation !== view || thread.id !== current?.id) return;
+        if (closed || generation !== view || thread.id !== current?.id || (follow && epoch !== followEpoch)) return;
         const initialHeight = box.scrollHeight, initialTop = box.scrollTop, pinned = atLatest(box);
         const fragment = document.createDocumentFragment();
         for (const turn of turns) for (const item of turn.items || []) renderItem(item, fragment);
@@ -318,15 +333,26 @@ async function openThread(t, isArchived) {
         current = thread; threadBusy = thread.status?.type === 'active'; setHeading(thread); chooseDefaults();
         await loadTurns(thread, false, generation);
         if (generation === view) {
-            status(isArchived ? '已归档 · 可查看历史' : threadBusy ? '远端正在回复，进度会自动刷新。' : '可继续此对话');
+            status(isArchived ? '已归档 · 可查看历史' : threadBusy ? observingStatus() : '可继续此对话');
             if (threadBusy && !isArchived) followThread(thread.id, generation);
         }
     } catch (e) { if (!closed && generation === view) { status(errorText(e)); archived = true; } }
     finally { if (generation === view) { loading = false; controls(); } }
 }
-function followThread(id, generation) {
+function observingStatus() {
+    const flags = current?.status?.activeFlags || [];
+    if (flags.includes('waitingOnApproval')) return '远端正在等待操作确认。';
+    if (flags.includes('waitingOnUserInput')) return '请在原 Codex 窗口补充信息。';
+    return '远端正在回复，进度会自动刷新。';
+}
+function stopFollowing() {
     clearTimeout(followTimer);
-    const observing = () => !closed && generation === view && id === current?.id && threadBusy;
+    ++followEpoch;
+}
+function followThread(id, generation) {
+    stopFollowing();
+    const epoch = followEpoch;
+    const observing = () => epoch === followEpoch && !closed && generation === view && id === current?.id && threadBusy;
     followTimer = setTimeout(async () => {
         if (!observing()) return;
         try {
@@ -337,14 +363,27 @@ function followThread(id, generation) {
             current.status = thread.status;
             threadBusy = thread.status?.type === 'active';
             if (!threadBusy) {
+                syncPreferences(thread);
                 el('approvals').replaceChildren();
                 if (resumed && !activeTurn) releaseThread(id);
                 status('本轮已结束 · 可继续此对话'); controls(); return;
             }
+            status(observingStatus());
             controls();
         } catch (e) { if (observing()) status('暂时无法刷新进度 · '+errorText(e)); }
         if (observing()) followThread(id, generation);
     }, 3000);
+}
+async function refreshFinishedThread(thread) {
+    stopFollowing();
+    const epoch = followEpoch;
+    try {
+        const [read] = await Promise.all([
+            rpc('thread/read', {threadId:thread.id, includeTurns:false}),
+            loadTurns(thread, false, view, true)
+        ]);
+        if (epoch === followEpoch) syncPreferences(read.thread);
+    } catch (e) { if (epoch === followEpoch) status('刷新对话失败 · ' + errorText(e)); }
 }
 function releaseThread(threadId) {
     resumed = false;
@@ -372,8 +411,9 @@ async function sendTurn(fork = false) {
                 if (read.thread.status?.type === 'active') {
                     current.status = read.thread.status; threadBusy = true;
                     followThread(current.id, generation);
-                    throw new Error('此对话正在运行，进度会自动刷新。');
+                    throw new Error(observingStatus());
                 }
+                syncPreferences(read.thread);
             }
             const params = current ? {threadId:current.id,excludeTurns:true} : {};
             if (!current && el('cwd').value.trim()) params.cwd = el('cwd').value.trim();
@@ -382,7 +422,6 @@ async function sendTurn(fork = false) {
             if (generation !== view) return;
             if (fork) {
                 if (!result.thread?.id || result.thread.id === current.id) throw new Error('未创建新分支，消息没有发送。');
-                clearTimeout(followTimer);
                 if (resumed) releaseThread(current.id);
                 el('approvals').replaceChildren();
                 renderSpeed(true);
@@ -391,13 +430,22 @@ async function sendTurn(fork = false) {
             current = result.thread; resumed = true; writerConflict = false; threadBusy = false;
             setHeading(current); el('cwdRow').hidden = true;
         }
+        stopFollowing();
         const params = {threadId:current.id, input:[{type:'text', text:input, text_elements:[]}]};
-        if (el('model').value) params.model = el('model').value;
-        if (el('effort').value) params.effort = el('effort').value;
+        const model = el('model').value;
+        if (model && (preferencesChanged || speed || fork)) params.model = model;
+        if ((preferencesChanged || fork) && model) {
+            // Omitting effort on a resumed thread reuses its previous value, even after a model change.
+            const effort = el('effort').value || defaultEffort(models.get(model));
+            if (effort) params.effort = effort;
+        }
         // Never persist this panel's preference in the original IDE or CLI thread.
         if (speed && speedModel === params.model) params.serviceTierForTurn = speed;
         const result = await rpc('turn/start',params);
         if (generation !== view) return;
+        preferencesChanged = false;
+        if (params.model) current.model = params.model;
+        if (params.effort) current.reasoningEffort = params.effort;
         el('prompt').value = '';
         if (!current.preview) current.preview = input.slice(0,100);
         setHeading(current);
@@ -474,7 +522,7 @@ function receive(msg) {
         completed.add(p.turn.id);
         if (completed.size > 64) completed.delete(completed.values().next().value);
         activeTurn = startedTurn = null; threadBusy = false;
-        clearTimeout(followTimer);
+        stopFollowing();
         flushItems();
         el('approvals').replaceChildren();
         if (resumed) releaseThread(p.threadId);
@@ -483,12 +531,14 @@ function receive(msg) {
         current.status = p.status;
         const wasBusy = threadBusy;
         threadBusy = Boolean(activeTurn) || p.status?.type === 'active';
-        if (!resumed && !loading && !sending && !archived && threadBusy && !wasBusy) followThread(current.id, view);
+        if (!resumed && !loading && !sending && !archived && threadBusy) {
+            status(observingStatus());
+            if (!wasBusy) followThread(current.id, view);
+        }
         if (!archived && !threadBusy && wasBusy && !loading && !sending) {
             el('approvals').replaceChildren();
             if (resumed) releaseThread(p.threadId);
-            const generation = view;
-            void loadTurns(current,false,generation,true).catch(e => { if (!closed && generation === view) status(errorText(e)); });
+            void refreshFinishedThread(current);
             status('本轮已结束 · 可继续此对话');
         }
     } else if (msg.method === 'thread/name/updated') {
@@ -514,10 +564,23 @@ el('compose').onsubmit = e => { e.preventDefault(); void sendTurn(); };
 el('fork').onclick = () => { void sendTurn(true); };
 el('prompt').oninput = controls;
 el('prompt').onkeydown = e => { if (!e.isComposing && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendTurn(); } };
-el('model').onchange = () => { preferencesChanged = true; reasoning(''); renderSpeed(true); };
+el('model').onchange = () => {
+    preferencesChanged = Boolean(el('model').value);
+    speed = '';
+    if (!preferencesChanged) chooseDefaults();
+    else { reasoning(''); renderSpeed(true); }
+};
 el('effort').onchange = () => { preferencesChanged = true; };
 el('speed').onchange = changeSpeed;
-el('newChat').onclick = () => { if (!sending) { newView(null,false); loading=false; status('新对话会保存在远端系统账号下。'); controls(); el('prompt').focus(); } };
+el('newChat').onclick = () => {
+    if (el('newChat').disabled) return;
+    if (el('archived').checked) {
+        el('archived').checked = false;
+        void listThreads();
+    }
+    newView(null,false); loading = false;
+    status('新对话会保存在远端系统账号下。'); controls(); el('prompt').focus();
+};
 el('refresh').onclick = () => { void listThreads(); if (current && !sending && !activeTurn) void openThread(current,archived); };
 el('archived').onchange = () => { void listThreads(); };
 el('moreThreads').onclick = () => { void listThreads(true); };
