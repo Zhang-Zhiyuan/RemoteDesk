@@ -1,12 +1,15 @@
 import base64
 import http.client
 import inspect
+import io
 import json
 from pathlib import Path
 import sys
 import threading
 import unittest
 from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/linux"))
@@ -43,6 +46,39 @@ def echo_server():
 
 
 class CodexPanelTests(unittest.TestCase):
+    def request(self, path):
+        handler = codex.Handler.__new__(codex.Handler)
+        panel = SimpleNamespace(token="local", claimed=True, events=lambda: b"{}", reason="SSH disconnected")
+        handler.server = SimpleNamespace(authority="localhost", panel=panel)
+        handler.request_version = "HTTP/1.1"
+        handler.path = "/api/" + path
+        handler.requestline = f"POST {handler.path} HTTP/1.1"
+        handler.headers = http.client.HTTPMessage()
+        for key, value in {"Host": "localhost", "Origin": "http://localhost", "Authorization": "Bearer local",
+                           "Content-Type": "application/json", "Content-Length": "2"}.items():
+            handler.headers[key] = value
+        handler.rfile = io.BytesIO(b"{}")
+        handler.wfile = io.BytesIO()
+        return handler
+
+    def test_closed_browser_does_not_retry_events_as_an_ssh_failure(self):
+        for failure, writes in [(BrokenPipeError(), 1), (ConnectionResetError(), 2), (TimeoutError(), 2)]:
+            with self.subTest(error=type(failure)):
+                handler = self.request("events")
+                handler.wfile = Mock()
+                handler.wfile.write.side_effect = [None] * (writes - 1) + [failure]
+                handler.do_POST()
+                self.assertTrue(handler.close_connection)
+                self.assertEqual(writes, handler.wfile.write.call_count)
+
+    def test_broken_ssh_still_returns_the_disconnect_reason(self):
+        handler = self.request("send")
+        handler.server.panel.send = Mock(side_effect=BrokenPipeError())
+        handler.do_POST()
+        header, body = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+        self.assertIn(b" 410 ", header)
+        self.assertEqual("SSH disconnected", json.loads(body)["error"])
+
     def test_loopback_auth_protocol_and_close(self):
         urls = Queue()
         command = [sys.executable, "-u", "-c", inspect.getsource(echo_server) + "\necho_server()"]

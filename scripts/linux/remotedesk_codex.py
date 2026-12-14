@@ -166,8 +166,13 @@ class Handler(BaseHTTPRequestHandler):
                             ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
                             ("Content-Security-Policy", "frame-ancestors 'none'"), ("Referrer-Policy", "no-referrer")):
             self.send_header(name, value)
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (ConnectionError, TimeoutError):
+            # A tab can close during the events poll. Do not report its socket
+            # as an SSH failure or attempt another response on that socket.
+            self.close_connection = True
 
     def do_GET(self):
         name = "index.html" if self.path == "/" else self.path.removeprefix("/")
