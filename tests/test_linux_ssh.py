@@ -54,6 +54,28 @@ class SshGateTests(unittest.IsolatedAsyncioTestCase):
                          ssh.gate_proof(KEY, "server", ID, NONCE).hex())
         self.assertEqual("2cd865b69b18ae31b0848a8cf9d76c5ce72a013a2844355f8514bfbeca4da792",
                          ssh.gate_proof(KEY, "client", ID, NONCE).hex())
+        self.assertEqual("93472314ab636e32b2823b2676ce4458e1748f41bca255ddceee09c8a4d50038",
+                         ssh._review_response(KEY, ID, NONCE * 2, NONCE)[33:].hex())
+
+    async def test_review_negotiation_preserves_normal_clients_and_lan_offer(self):
+        for lan in (False, True):
+            for review in (False, True):
+                nonce, greeting = ssh.gate_challenge(ID, KEY, lan, offer_review=True)
+                self.assertEqual(104, len(greeting))
+                reader, writer = asyncio.StreamReader(), self.writer()
+                role = ("client-lan" if lan else "client") + ("-review" if review else "")
+                reader.feed_data(ssh.gate_proof(KEY, role, ID, nonce) + (NONCE if review else b"") + b"SSH-")
+                local = (asyncio.StreamReader(), self.writer())
+                async def choose(*args):
+                    writer.write(b"\4")
+                with mock.patch.object(ssh, "_local_host_digest", return_value=NONCE) as get_digest:
+                    self.assertIs(local, await ssh.accept_gate(reader, writer, ID, KEY, 22,
+                        mock.AsyncMock(return_value=local), sent_nonce=nonce, lan_address="10.0.0.1", select_route=choose))
+                self.assertEqual(int(review), get_digest.call_count)
+                data = b"".join(call.args[0] for call in writer.write.call_args_list)
+                expected = ssh._review_response(KEY, ID, nonce + NONCE, NONCE) if review else b""
+                self.assertEqual(expected + (b"\4" if lan else b"" if review else b"\1"), data)
+                self.assertEqual(b"SSH-", await reader.readexactly(4))
 
     def test_noncanonical_identity_empty_key_and_role_are_rejected(self):
         for key, role, identity, nonce in (("", "server", ID, NONCE), (KEY, "bad", ID, NONCE),

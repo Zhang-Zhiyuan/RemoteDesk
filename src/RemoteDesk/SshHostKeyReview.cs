@@ -19,6 +19,27 @@ internal sealed class SshHostKeyReview
     internal bool AlreadyTrusted { get; }
     internal bool HasPreviousEd25519 { get; }
 
+    internal bool MatchesDevice(string? reported)
+    {
+        if (reported == null) return false;
+        if (!string.Equals(reported, Fingerprint, StringComparison.Ordinal))
+            throw new InvalidDataException("SSH 服务和被控端记录的主机身份不同。请确认选择了正确的 Windows 或 WSL 系统。原有记录已保留。");
+        return true;
+    }
+
+    // The fallback dialog accepts either a fingerprint or the complete
+    // ssh-keygen -lf line, never a partial match in arbitrary/multiline text.
+    internal static string? ParseFingerprint(string input)
+    {
+        string line = input.Trim();
+        if (line.Length > 1024 || line.Contains('\n') || line.Contains('\r')) return null;
+        string[] fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        string value = fields.Length == 1 ? fields[0] :
+            fields.Length >= 3 && fields[0] == "256" && fields[^1] == "(ED25519)" ? fields[1] : "";
+        return value.Length == 50 && value.StartsWith("SHA256:", StringComparison.Ordinal) &&
+            value[7..].All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/') ? value : null;
+    }
+
     internal static async Task<byte[]> ObserveAsync(SshRelayConnection connection, CancellationToken token)
     {
         using var port = new SshLocalForwarder(connection.Stream, connection);
@@ -60,8 +81,30 @@ internal sealed class SshHostKeyReview
         byte[] key, CancellationToken token)
     {
         string alias = SshTerminalLauncher.HostKeyAlias(relayPin, deviceId);
+        var (bytes, rows) = await SnapshotAsync(path, alias, token).ConfigureAwait(false);
+        return new(path, alias, key, bytes, rows);
+    }
+
+    // Fast path for an existing terminal login. OpenSSH still verifies the
+    // actual handshake against the records. This never edits a file.
+    internal static async Task<bool> HasSavedFingerprintAsync(string path, string alias, string reported, CancellationToken token)
+    {
+        var (_, rows) = await SnapshotAsync(path, alias, token).ConfigureAwait(false);
+        foreach (var row in rows)
+        {
+            var fields = row.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length < 3 || fields[1] != "ssh-ed25519") continue;
+            byte[] blob = new byte[51];
+            if (Convert.TryFromBase64String(fields[2], blob, out int length) && length == blob.Length &&
+                "SHA256:" + Convert.ToBase64String(SHA256.HashData(blob)).TrimEnd('=') == reported) return true;
+        }
+        return false;
+    }
+
+    private static async Task<(byte[]? Bytes, string[] Rows)> SnapshotAsync(string path, string alias, CancellationToken token)
+    {
         using var directory = SshFileSafety.PinDirectories(Path.GetDirectoryName(path)!);
-        if (!File.Exists(path)) return new(path, alias, key, null, []);
+        if (!File.Exists(path)) return (null, []);
         using var file = new FileStream(SshFileSafety.OpenPath(path, directory: false), FileAccess.Read);
         if (file.Length > 1024 * 1024) throw new IOException("SSH 主机记录超过 1 MiB。");
         byte[] bytes = new byte[(int)file.Length];
@@ -82,12 +125,12 @@ internal sealed class SshHostKeyReview
         string[] rows = output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
             .Where(s => !s.StartsWith('#')).ToArray();
         if (lookup.ExitCode == 0 && rows.Length == 0) throw new IOException("OpenSSH 返回了无法解析的主机记录。");
-        return new(path, alias, key, bytes, rows);
+        return (bytes, rows);
     }
 
     internal void Confirm(string expected)
     {
-        if (!string.Equals(expected.Trim(), Fingerprint, StringComparison.Ordinal))
+        if (!string.Equals(ParseFingerprint(expected), Fingerprint, StringComparison.Ordinal))
             throw new InvalidDataException("输入的指纹与 SSH 主机不符。");
         if (AlreadyTrusted) return;
         string original = _original is null ? "" : Utf8.GetString(_original);

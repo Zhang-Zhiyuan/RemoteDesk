@@ -106,7 +106,7 @@ public sealed partial class MainForm
         return dialog;
     }
 
-    private sealed record PairResult(string DeviceKey, string Username, int? Port)
+    private sealed record PairResult(string DeviceKey, string Username, int? Port, string? IdentityFile)
     {
         public override string ToString() => "Windows SSH pairing (credentials omitted)";
     }
@@ -120,7 +120,10 @@ public sealed partial class MainForm
         var key = new TextBox { AccessibleName = "RemoteDesk 设备密钥", UseSystemPasswordChar = true,
             PlaceholderText = "RemoteDesk 设备密钥", Text = deviceKey, Dock = DockStyle.Top };
         panel.Controls.Add(key);
-        panel.Controls.Add(SshNote("优先使用已有密钥。若无默认密钥，点击后会在本机创建无口令的 Ed25519 密钥对，私钥只允许当前用户访问。配对成功后 SSH 授权会保留。"));
+        bool managed = target.Relay != null && string.IsNullOrWhiteSpace(identity);
+        panel.Controls.Add(SshNote(managed
+            ? "RemoteDesk 会为这台设备创建或复用专用登录密钥，保存在本机当前账号下。被控电脑允许后，终端、VS Code 和 Codex 都能使用。"
+            : "使用本机的 SSH 密钥。若无默认密钥，点击后会在本机创建无口令的 Ed25519 密钥对。配对成功后 SSH 授权会保留。"));
         var send = new Button { Text = "发起配对", AutoSize = true };
         panel.Controls.Add(send);
         var status = SshNote("", true);
@@ -137,7 +140,15 @@ public sealed partial class MainForm
             {
                 status.ForeColor = Color.FromArgb(24, 81, 170);
                 status.Text = "正在检查本机登录信息…";
-                var localKey = await WindowsSshClientIdentity.PrepareAsync(identity, token);
+                WindowsSshPublicKey localKey;
+                string? selectedIdentity = identity;
+                if (managed)
+                {
+                    var route = target.Relay!;
+                    var folder = WindowsSshClientIdentity.PairingDirectory(route.TlsCertificateSha256, route.DeviceId);
+                    (localKey, selectedIdentity) = await WindowsSshClientIdentity.PreparePairingAsync(folder, token);
+                }
+                else localKey = await WindowsSshClientIdentity.PrepareAsync(identity, token);
                 token.ThrowIfCancellationRequested();
                 status.Text = "正在验证设备密钥…";
                 var reply = await WindowsSshPairing.RequestAsync(target, key.Text, localKey, code =>
@@ -145,7 +156,7 @@ public sealed partial class MainForm
                     if (!token.IsCancellationRequested) status.Text = "配对码    " + code + "\n请在目标电脑核对并允许。请求约一分钟后失效。";
                 }, token);
                 token.ThrowIfCancellationRequested();
-                result = new(key.Text, reply.Username!, reply.Port);
+                result = new(key.Text, reply.Username!, reply.Port, selectedIdentity);
                 dialog.DialogResult = DialogResult.OK;
             }
             catch (Exception ex)

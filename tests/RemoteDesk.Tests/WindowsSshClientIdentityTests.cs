@@ -125,6 +125,34 @@ public sealed class WindowsSshClientIdentityTests
     }
 
     [Fact]
+    public async Task RelayPairingIgnoresBrokenUserFilesAndKeepsSeparateIdentitiesPerHostAndRelay()
+    {
+        if (!File.Exists(Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-keygen.exe"))) return;
+        using var f = new Fixture();
+        string external = f.FilePath("id_ed25519.pub");
+        File.WriteAllText(external, "untouched");
+        string first = Guid.NewGuid().ToString(), second = Guid.NewGuid().ToString();
+        string Folder(char pin, string device) => WindowsSshClientIdentity.PairingDirectory(new string(pin, 64), device, f.DirectoryPath);
+        var pair = await WindowsSshClientIdentity.PreparePairingAsync(Folder('a', first), default);
+        var same = await WindowsSshClientIdentity.PreparePairingAsync(Folder('A', first), default);
+        var other = await WindowsSshClientIdentity.PreparePairingAsync(Folder('a', second), default);
+        Assert.Equal(pair.Key.Text, same.Key.Text);
+        Assert.Equal(pair.Path, same.Path);
+        Assert.NotEqual(pair.Key.Fingerprint, other.Key.Fingerprint);
+        Assert.NotEqual(Folder('b', first), Folder('a', first));
+        Assert.Equal(pair.Key.Text, WindowsSshPublicKey.ReadPublicFile(pair.Path + ".pub").Text);
+        File.Copy(other.Path + ".pub", pair.Path + ".pub", overwrite: true);
+        var repaired = await WindowsSshClientIdentity.PreparePairingAsync(Folder('a', first), default);
+        Assert.NotEqual(pair.Path, repaired.Path);
+        Assert.NotEqual(other.Key.Text, repaired.Key.Text);
+        Assert.NotEqual(pair.Key.Text, repaired.Key.Text);
+        Assert.Equal(other.Key.Text, WindowsSshPublicKey.ReadPublicFile(pair.Path + ".pub").Text);
+        Assert.Equal(repaired.Path, (await WindowsSshClientIdentity.PreparePairingAsync(Folder('a', first), default)).Path);
+        Assert.Equal("untouched", File.ReadAllText(external));
+        Assert.False(File.Exists(f.FilePath("id_ed25519")));
+    }
+
+    [Fact]
     public async Task SystemKeygenCreatesOneReusableEd25519PairWithOwnerOnlyPrivateAcl()
     {
         if (!File.Exists(Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-keygen.exe"))) return;

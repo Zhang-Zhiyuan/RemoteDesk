@@ -15,6 +15,24 @@ public sealed class SshHostKeyReviewTests : IDisposable
     private Task<SshHostKeyReview> Read(byte[] offered) =>
         SshHostKeyReview.ReadAsync(PathToHosts, RelayPin, _device, offered, CancellationToken.None);
 
+    [Fact]
+    public async Task DeviceProofMustMatchAndFullKeygenLineIsAcceptedOnlyAfterReview()
+    {
+        var original = Alias + " ssh-ed25519 " + Convert.ToBase64String(Key()) + "\n";
+        File.WriteAllText(PathToHosts, original);
+        var review = await Read(Key());
+        Assert.False(review.MatchesDevice(null));
+        Assert.Throws<InvalidDataException>(() => review.MatchesDevice("SHA256:" + new string('a', 43)));
+        Assert.True(review.MatchesDevice(review.Fingerprint));
+        Assert.False(await SshHostKeyReview.HasSavedFingerprintAsync(PathToHosts, Alias, review.Fingerprint, default));
+        string line = "256 " + review.Fingerprint + " root@test (ED25519)";
+        foreach (var bad in new[] { line + "\n" + line, line.Replace("ED25519", "RSA"), "text " + review.Fingerprint })
+            Assert.Throws<InvalidDataException>(() => review.Confirm(bad));
+        Assert.Equal(original, File.ReadAllText(PathToHosts));
+        review.Confirm(line + "\r\n");
+        Assert.True(await SshHostKeyReview.HasSavedFingerprintAsync(PathToHosts, Alias, review.Fingerprint, default));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

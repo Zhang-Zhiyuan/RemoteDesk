@@ -13,16 +13,20 @@ internal static class SshHostBridge
         using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
-            if (!await SshGateProtocol.AuthenticateServerAsync(relay, options.DeviceKey, deviceId, deadline.Token, sentNonce).ConfigureAwait(false)) return;
+            byte[]? challenge = null;
+            if (!await SshGateProtocol.AuthenticateServerAsync(relay, options.DeviceKey, deviceId, deadline.Token,
+                sentNonce, value => challenge = value).ConfigureAwait(false)) return;
             if (distro is not null) deadline.CancelAfter(TimeSpan.FromSeconds(16));
             Stream? local = null;
+            byte[]? digest = null;
             try
             {
                 try
                 {
                     // No address or port from the requesting peer is accepted.
                     if (distro is not null)
-                        local = await WslSshBridge.OpenAsync(distro, deadline.Token).ConfigureAwait(false);
+                        local = await WslSshBridge.OpenAsync(distro, deadline.Token,
+                            challenge == null ? null : value => digest = value).ConfigureAwait(false);
                     else if (options.UseSystemSsh)
                         local = await WindowsSshService.ConnectAsync(options.Port, deadline.Token).ConfigureAwait(false);
                     else
@@ -35,7 +39,11 @@ internal static class SshHostBridge
                     await relay.WriteAsync(new byte[] { reason }, deadline.Token).ConfigureAwait(false);
                     return;
                 }
-                await relay.WriteAsync(new byte[] { 1 }, deadline.Token).ConfigureAwait(false);
+                if (challenge != null && distro == null && options.UseSystemSsh)
+                    digest = SshGateProtocol.ReadHostDigest(Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ssh", "ssh_host_ed25519_key.pub"));
+                byte[] ready = challenge == null ? [1] : SshGateProtocol.ReviewResponse(options.DeviceKey, deviceId, challenge, digest);
+                await relay.WriteAsync(ready, deadline.Token).ConfigureAwait(false);
                 deadline.CancelAfter(Timeout.InfiniteTimeSpan);
                 await RelayStreamBridge.RunAsync(relay, local, relayOwner, local, cancellationToken).ConfigureAwait(false);
             }

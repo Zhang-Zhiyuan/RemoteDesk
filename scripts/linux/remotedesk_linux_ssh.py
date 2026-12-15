@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 from dataclasses import dataclass, replace
 import fnmatch
@@ -37,7 +38,7 @@ class AliasConfigurationError(ValueError):
 
 
 def gate_proof(device_key, role, device_id, nonce):
-    if role not in ("server", "client", "client-lan", "lan-session") or len(nonce) != 32:
+    if role not in ("server", "client", "client-lan", "lan-session", "client-review", "client-lan-review", "host-review") or len(nonce) != 32:
         raise ValueError("SSH 门禁参数无效。")
     if not device_key or len(device_key.encode("utf-8")) > 16384:
         raise ValueError("请设置非空设备密钥；不是 SSH 登录密码。")
@@ -49,9 +50,34 @@ def gate_proof(device_key, role, device_id, nonce):
     return hmac.new(key, message, hashlib.sha256).digest()
 
 
-def gate_challenge(device_id, device_key, lan=False):
+def gate_challenge(device_id, device_key, lan=False, *, offer_review=False):
     nonce = ssh_lan.CAPABILITY + secrets.token_bytes(24) if lan else secrets.token_bytes(32)
+    if offer_review:
+        nonce = nonce[:8] + b"RDK1" + nonce[12:]
     return nonce, MAGIC + nonce + device_id.encode("ascii") + gate_proof(device_key, "server", device_id, nonce)
+
+
+def _local_host_digest():
+    # Read only the host's own OpenSSH public file. No path from the client.
+    try:
+        fd = os.open("/etc/ssh/ssh_host_ed25519_key.pub", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                return bytes(32)
+            fields = source.read(4097).split()
+        if len(fields) >= 2 and fields[0] == b"ssh-ed25519":
+            blob = base64.b64decode(fields[1], validate=True)
+            if len(blob) == 51 and blob.startswith(b"\0\0\0\vssh-ed25519\0\0\0 "):
+                return hashlib.sha256(blob).digest()
+    except (OSError, ValueError, AttributeError):
+        pass
+    return bytes(32)
+
+
+def _review_response(device_key, device_id, challenge, digest):
+    context = hashlib.sha256(challenge + digest).digest()
+    return b"\5" + digest + gate_proof(device_key, "host-review", device_id, context)
 
 
 async def accept_gate(reader, writer, device_id, device_key, local_port, connect=None, *,
@@ -66,12 +92,20 @@ async def accept_gate(reader, writer, device_id, device_key, local_port, connect
             writer.write(greeting)
             await writer.drain()
         received = await reader.readexactly(32)
-        wants_lan = bool(lan_address and select_route and nonce.startswith(ssh_lan.CAPABILITY) and
-                         hmac.compare_digest(received, gate_proof(device_key, "client-lan", device_id, nonce)))
-        if not wants_lan and not hmac.compare_digest(received, gate_proof(device_key, "client", device_id, nonce)):
+        can_lan = bool(lan_address and select_route and nonce.startswith(ssh_lan.CAPABILITY))
+        can_review = nonce[8:12] == b"RDK1"
+        def matches(role):
+            return hmac.compare_digest(received, gate_proof(device_key, role, device_id, nonce))
+        both = can_lan and can_review and matches("client-lan-review")
+        wants_lan = both or (can_lan and matches("client-lan"))
+        review = both or (can_review and matches("client-review"))
+        if not wants_lan and not review and not hmac.compare_digest(received, gate_proof(device_key, "client", device_id, nonce)):
             writer.write(b"\0")
             await writer.drain()
             raise PermissionError("SSH 设备密钥验证失败。")
+        if review:
+            challenge = nonce + await reader.readexactly(32)
+            digest = await asyncio.get_running_loop().run_in_executor(None, _local_host_digest)
         try:
             # Neither the viewer nor relay supplies a target address or port.
             dial = connect or asyncio.open_connection
@@ -91,9 +125,12 @@ async def accept_gate(reader, writer, device_id, device_key, local_port, connect
             await writer.drain()
             raise ConnectionError("设备已验证，但本机 SSH 服务不可达。") from None
         try:
+            if review:
+                writer.write(_review_response(device_key, device_id, challenge, digest))
+                await writer.drain()
             if wants_lan:
                 await select_route(local, gate_proof(device_key, "lan-session", device_id, nonce))
-            else:
+            elif not review:
                 writer.write(b"\1")
                 await writer.drain()
             return local

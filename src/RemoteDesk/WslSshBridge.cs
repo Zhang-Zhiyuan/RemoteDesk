@@ -11,7 +11,7 @@ namespace RemoteDesk;
 
 internal static class WslSshBridge
 {
-    internal static async Task<Stream> OpenAsync(WslSshTarget distro, CancellationToken token)
+    internal static async Task<Stream> OpenAsync(WslSshTarget distro, CancellationToken token, Action<byte[]>? readDigest = null)
     {
         var id = Guid.NewGuid();
         using var identity = WindowsIdentity.GetCurrent();
@@ -27,10 +27,17 @@ internal static class WslSshBridge
         {
             string helper = SshProxyDeployment.EnsureInstalled();
             // Guest executables inherit the interactive user's Windows privileges, including with WSL interop.
-            StartHelper(helper, id, Guid.Parse(distro.Id));
+            StartHelper(helper, id, Guid.Parse(distro.Id), readDigest != null);
             await pipe.WaitForConnectionAsync(token).ConfigureAwait(false);
             byte[] ready = new byte[1];
             await pipe.ReadExactlyAsync(ready, token).ConfigureAwait(false);
+            if (readDigest != null && ready[0] == 7)
+            {
+                byte[] digest = new byte[32];
+                await pipe.ReadExactlyAsync(digest, token).ConfigureAwait(false);
+                readDigest(digest);
+                await pipe.ReadExactlyAsync(ready, token).ConfigureAwait(false);
+            }
             if (ready[0] != 1) throw new IOException(ready[0] switch {
                 4 => "WSL SSH 需要普通桌面用户权限。",
                 5 => $"WSL {distro.Name} 已停止或未在当前用户下注册。",
@@ -41,9 +48,9 @@ internal static class WslSshBridge
         catch { pipe.Dispose(); throw; }
     }
 
-    private static void StartHelper(string path, Guid pipe, Guid distro)
+    private static void StartHelper(string path, Guid pipe, Guid distro, bool review)
     {
-        string args = $"--wsl-ssh {pipe:N} {distro:D}";
+        string args = $"--wsl-ssh{(review ? "-review" : "")} {pipe:N} {distro:D}";
         using var current = WindowsIdentity.GetCurrent();
         if (!new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
         {

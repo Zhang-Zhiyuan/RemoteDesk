@@ -3,9 +3,14 @@ import http.client
 import inspect
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from queue import Queue
 from types import SimpleNamespace
@@ -45,7 +50,97 @@ def echo_server():
         out.flush()
 
 
+def linux_test_cli():
+    """A local Codex stand-in without a managed package. Only the idle probe connects."""
+    import json, os, signal, socket, sys
+    from pathlib import Path
+
+    home = Path(os.environ["CODEX_HOME"])
+    args = sys.argv[1:]
+    if args == ["--version"]:
+        print("codex-cli 0.173.0")
+        return
+    if args[:2] == ["app-server", "daemon"]:
+        sys.exit(1)
+    if "--help" in args:
+        print("--sock")
+        return
+    if "--sock" in args:
+        print((home / "server").read_text(), flush=True)
+        sys.stdin.read()
+        return
+    assert "--listen" in args
+    path = Path(args[-1].removeprefix("unix://"))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.alarm(15)
+    with socket.socket(socket.AF_UNIX) as listener:
+        (home / "server").write_text(str(os.getpid()))
+        listener.bind(str(path))
+        listener.listen()
+        try:
+            while True:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as source:
+                    while source.readline() not in (b"", b"\r\n"):
+                        pass
+                    conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                    for method in ("initialize", "initialized", "thread/loaded/list"):
+                        opcode, size = source.read(2)
+                        assert opcode == 129 and 128 < size < 254
+                        key = source.read(4)
+                        msg = json.loads(bytes(b ^ key[i % 4] for i,b in enumerate(source.read(size - 128))))
+                        assert msg["method"] == method
+                        if "id" not in msg:
+                            continue
+                        data = ["busy"] if (home / "busy").exists() else []
+                        payload = json.dumps({"id":msg["id"],"result":{"data":data}}).encode()
+                        conn.sendall(bytes([129, len(payload)]) + payload)
+                        if method == "thread/loaded/list":
+                            (home / "checked").touch()
+        finally:
+            path.unlink(missing_ok=True)
+
+
 class CodexPanelTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() != 0 and shutil.which("flock"),
+                         "requires a non-root Linux account and flock")
+    def test_linux_temporary_server_waits_for_both_tasks_and_viewers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            selected = root / ".local/bin/codex"
+            selected.parent.mkdir(parents=True)
+            selected.write_text("#!" + sys.executable + "\n" + inspect.getsource(linux_test_cli) + "\nlinux_test_cli()\n")
+            selected.chmod(0o700)
+            old = root / "codex"
+            old.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "codex-cli 0.99.0" || exit 2\n')
+            old.chmod(0o700)
+            env = dict(os.environ, HOME=directory, CODEX_HOME=directory, PATH=directory + os.pathsep + os.environ["PATH"])
+            command = codex.remote_command("linux").replace("child.wait(timeout=20)", "child.wait(timeout=0.25)")
+            def wait_for(condition):
+                for _ in range(100):
+                    if condition():
+                        return
+                    time.sleep(.05)
+                self.fail("Timed out waiting for the temporary server")
+            busy = root / "busy"
+            sock = root / "remotedesk/panel.sock"
+            busy.touch()
+            try:
+                pid = subprocess.check_output(["sh","-c",command], env=env, input=b"", timeout=8).strip()
+                self.assertTrue(pid.isdigit())
+                wait_for((root / "checked").exists)
+                with subprocess.Popen(["sh","-c",command],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as viewer:
+                    try:
+                        self.assertEqual(viewer.stdout.readline().strip(), pid)
+                        busy.unlink()
+                        time.sleep(.7)
+                        self.assertTrue(sock.is_socket())
+                    finally:
+                        viewer.communicate(timeout=5)
+                wait_for(lambda: not sock.exists())
+            finally:
+                busy.unlink(missing_ok=True)
+
     def request(self, path):
         handler = codex.Handler.__new__(codex.Handler)
         panel = SimpleNamespace(token="local", claimed=True, events=lambda: b"{}", reason="SSH disconnected")

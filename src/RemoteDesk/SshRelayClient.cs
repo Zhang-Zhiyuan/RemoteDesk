@@ -60,7 +60,7 @@ internal sealed class SshRelayConnection : IDisposable
 internal static class SshRelayClient
 {
     internal static async Task<SshRelayConnection> OpenAsync(RelayConnectionOptions options,
-        string deviceKey, CancellationToken cancellationToken, bool allowLan = true)
+        string deviceKey, CancellationToken cancellationToken, bool allowLan = true, Action<string>? deviceFingerprint = null)
     {
         options = options.Validate();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -87,7 +87,7 @@ internal static class SshRelayClient
                 using JsonDocument response = await RelayTls.ReadJsonAsync(stream, deadline.Token).ConfigureAwait(false);
                 EnsureSshPair(response.RootElement);
                 var direct = await SshGateProtocol.OpenClientTransportAsync(stream, deviceKey, options.DeviceId, offerLan,
-                    deadline.Token).ConfigureAwait(false);
+                    deadline.Token, deviceFingerprint).ConfigureAwait(false);
                 return new SshRelayConnection(client, stream, cancellationToken, direct);
             }
             catch { stream?.Dispose(); client?.Dispose(); throw; }

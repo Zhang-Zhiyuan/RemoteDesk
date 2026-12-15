@@ -61,7 +61,7 @@ public sealed partial class MainForm
         _sshTerminalButton = CreateSecondaryButton("打开终端");
         _sshEditorButton = CreateSecondaryButton("用 VS Code 打开");
         _codexPanelButton = CreateSecondaryButton("Codex 会话");
-        _sshMoreButton = CreateSecondaryButton("终端选项 ▾");
+        _sshMoreButton = CreateSecondaryButton("终端选项 · 登录修复 ▾");
         _sshLoginSettingsButton = new ToolStripMenuItem("换账号打开终端…");
         _sshPairKeyButton = new ToolStripMenuItem("配置 SSH 免密登录…");
         _configureSshAliasButton = new ToolStripMenuItem("修改 Codex / VS Code 账号与 SSH 别名…");
@@ -76,7 +76,7 @@ public sealed partial class MainForm
         terminalMenu.Items.Add(_sshLoginSettingsButton);
         terminalMenu.Items.Add(_sshPairKeyButton);
         _sshPairKeyButton.Click += async (_, _) => await ConfigureSshAliasAsync(pairKey: true);
-        var reviewHostKey = terminalMenu.Items.Add("核对或更新 SSH 主机指纹…", null, async (_, _) => await ReviewSshHostKeyAsync());
+        var reviewHostKey = terminalMenu.Items.Add("检查并修复主机身份…", null, async (_, _) => await ReviewSshHostKeyAsync());
         var loginMenu = new ToolStripMenuItem("远端 Codex / Claude");
         foreach (bool codex in new[] { true, false })
         {
@@ -311,11 +311,13 @@ public sealed partial class MainForm
         {
             SetRelayStatus($"正在读取 {display} 的 SSH 主机指纹…", MutedTextColor);
             byte[] observed;
-            using (var connection = await SshRelayClient.OpenAsync(route, key, pending.Token, allowLan: false))
+            string? reported = null;
+            using (var connection = await SshRelayClient.OpenAsync(route, key, pending.Token, allowLan: false, deviceFingerprint: value => reported = value))
                 observed = await SshHostKeyReview.ObserveAsync(connection, pending.Token);
             var review = await SshHostKeyReview.ReadAsync(SshCommandProfiles.KnownHostsPath, route.TlsCertificateSha256,
                 route.DeviceId, observed, pending.Token);
             if (_isClosing || IsDisposed || pending.IsCancellationRequested) return;
+            review.MatchesDevice(reported);
             if (review.AlreadyTrusted)
             {
                 SetRelayStatus($"{display} 的 Ed25519 主机指纹与已保存记录一致。", SuccessTextColor);
@@ -324,7 +326,7 @@ public sealed partial class MainForm
                 return;
             }
             bool nativeWindows = selected.Platform == RemoteDevicePlatforms.Windows && selected.DeviceId == system.Id;
-            ConfirmReviewedHostKey(review, display, nativeWindows, pending.Token);
+            ConfirmReviewedHostKey(review, display, nativeWindows, reported, pending.Token);
             SetRelayStatus($"已核对并保存 {display} 的主机指纹。可以打开终端或 VS Code。", SuccessTextColor);
         }
         catch (OperationCanceledException) { if (!_isClosing && !IsDisposed) SetRelayStatus("已取消核对 SSH 指纹。", MutedTextColor); }
@@ -344,9 +346,43 @@ public sealed partial class MainForm
         }
     }
 
-    private void ConfirmReviewedHostKey(SshHostKeyReview review, string display, bool nativeWindows, CancellationToken token)
+    private async Task VerifySshHostAsync(SshRelayConnection connection, RelayConnectionOptions route, string display,
+        bool nativeWindows, string? reported, long generation, CancellationToken token)
+    {
+        SshHostKeyReview review;
+        try
+        {
+            byte[] observed = await SshHostKeyReview.ObserveAsync(connection, token);
+            review = await SshHostKeyReview.ReadAsync(SshCommandProfiles.KnownHostsPath, route.TlsCertificateSha256,
+                route.DeviceId, observed, token);
+        }
+        catch (Exception ex) when (ex is IOException or Win32Exception or UnauthorizedAccessException)
+        {
+            // OpenSSH handles custom host records, certificates and other algorithms.
+            _diagnosticLog.Append("SSH", "由 OpenSSH 核对主机指纹。");
+            return;
+        }
+        if (_isClosing || IsDisposed || generation != _relayConfigurationGeneration) throw new OperationCanceledException();
+        if (review.AlreadyTrusted) { review.MatchesDevice(reported); return; }
+        if (review.HasPreviousEd25519 || reported != null)
+            ConfirmReviewedHostKey(review, display, nativeWindows, reported, token);
+    }
+
+    private void ConfirmReviewedHostKey(SshHostKeyReview review, string display, bool nativeWindows, string? reported, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        if (review.MatchesDevice(reported))
+        {
+            string message = review.HasPreviousEd25519
+                ? $"{display} 的 SSH 主机身份已更换。\n\n新身份与被控端本机的记录一致。只有确认这台设备重装过系统或更换过 SSH 主机密钥时，才更新记录。你的登录密钥不会改变。\n\n更新这台设备的记录并继续吗？"
+                : $"首次连接 {display}。\n\nSSH 身份已与被控端本机核对。确认这是你要连接的系统后，保存并继续吗？";
+            if (MessageBox.Show(this, message + "\n\n" + review.Fingerprint, "确认目标电脑", MessageBoxButtons.YesNo,
+                review.HasPreviousEd25519 ? MessageBoxIcon.Warning : MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                throw new OperationCanceledException();
+            token.ThrowIfCancellationRequested();
+            review.Confirm(reported!);
+            return;
+        }
         using var dialog = CreateSshFingerprintDialog(display, review.HasPreviousEd25519, nativeWindows, Font, out var expected);
         if (dialog.ShowDialog(this) != DialogResult.OK) throw new OperationCanceledException();
         token.ThrowIfCancellationRequested();
@@ -361,24 +397,20 @@ public sealed partial class MainForm
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         var hint = new Label { Dock = DockStyle.Fill, AutoSize = true, UseMnemonic = false,
             Text = display + (hasPrevious ? " 的 SSH 主机密钥已改变。" : " 需要登记 SSH 主机密钥。") +
-            "\n请粘贴从被控端或管理员处独立核实的 Ed25519 指纹。两者一致后才会保存。" };
+            "\n被控端未提供自动核对结果。请在目标系统运行下方命令，粘贴整行结果。无需选择登录密钥文件。" };
         layout.Controls.Add(hint);
         var command = new TextBox { Dock = DockStyle.Fill, ReadOnly = true, AccessibleName = "在被控端核对指纹的命令",
             Text = nativeWindows ? "ssh-keygen -lf \"$env:ProgramData\\ssh\\ssh_host_ed25519_key.pub\"" :
                 "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub" };
         layout.Controls.Add(command);
-        var input = new TextBox { Dock = DockStyle.Fill, AccessibleName = "已核实的 SHA256 主机指纹", PlaceholderText = "SHA256:…", MaxLength = 64 };
+        var input = new TextBox { Dock = DockStyle.Fill, AccessibleName = "已核实的 SHA256 主机指纹", PlaceholderText = "粘贴整行结果或 SHA256 指纹", MaxLength = 1024 };
         expected = input; layout.Controls.Add(input);
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         var save = new Button { Text = "核对并保存", AutoSize = true, Enabled = false, DialogResult = DialogResult.OK };
         var cancel = new Button { Text = "取消", AutoSize = true, DialogResult = DialogResult.Cancel };
         buttons.Controls.Add(save); buttons.Controls.Add(cancel); layout.Controls.Add(buttons);
         ConfigureWrappingDialogActions(buttons);
-        input.TextChanged += (_, _) =>
-        {
-            string value = input.Text.Trim();
-            save.Enabled = value.Length == 50 && value.StartsWith("SHA256:", StringComparison.Ordinal);
-        };
+        input.TextChanged += (_, _) => save.Enabled = SshHostKeyReview.ParseFingerprint(input.Text) != null;
         layout.SizeChanged += (_, _) => hint.MaximumSize = new Size(Math.Max(1, layout.ClientSize.Width - layout.Padding.Horizontal - 12), 0);
         dialog.Controls.Add(layout); dialog.AcceptButton = save; dialog.CancelButton = cancel;
         dialog.Shown += (_, _) => input.Focus();
@@ -443,7 +475,19 @@ public sealed partial class MainForm
         try
         {
             SetRelayStatus($"正在连接 {display} 的 SSH...", MutedTextColor);
-            connection = await SshRelayClient.OpenAsync(route, key, pending.Token);
+            string? reported = null;
+            connection = await SshRelayClient.OpenAsync(route, key, pending.Token, deviceFingerprint: value => reported = value);
+            if (reported != null && !await SshHostKeyReview.HasSavedFingerprintAsync(
+                SshCommandProfiles.KnownHostsPath, alias, reported, pending.Token))
+            {
+                // Only the first connection or a changed host needs a separate
+                // preview handshake. Ordinary terminals keep their original LAN path.
+                await VerifySshHostAsync(connection, route, display,
+                    system.Id == selected.DeviceId && selected.Platform == RemoteDevicePlatforms.Windows, reported, generation, pending.Token);
+                connection.Dispose();
+                if (_isClosing || IsDisposed || generation != _relayConfigurationGeneration) return;
+                connection = await SshRelayClient.OpenAsync(route, key, pending.Token);
+            }
             if (_isClosing || IsDisposed || generation != _relayConfigurationGeneration) return;
             pending.Token.ThrowIfCancellationRequested();
             string? protectedKey = AppSettingsService.ProtectSecret(key);
@@ -478,7 +522,7 @@ public sealed partial class MainForm
             SetRelayStatus($"已打开 {display} 的 SSH 终端（{dataRoute}）。最小化后可返回同一连接。", SuccessTextColor);
         }
         catch (OperationCanceledException) { if (!_isClosing && !IsDisposed) SetRelayStatus("SSH 连接已取消。", MutedTextColor); }
-        catch (Exception error) when (error is IOException or SocketException or InvalidOperationException or
+        catch (Exception error) when (error is IOException or InvalidDataException or SocketException or InvalidOperationException or
             UnauthorizedAccessException or ArgumentException or Win32Exception or TimeoutException or System.Security.Authentication.AuthenticationException)
         { if (!_isClosing && !IsDisposed) SetRelayStatus("SSH 连接失败：" + error.Message, DangerColor); }
         finally
@@ -534,7 +578,8 @@ public sealed partial class MainForm
             string key = editedKey ? selectedKey : onDisk?.DeviceKey ?? selectedKey;
             SshCommandProfile profile;
             bool launch = openEditor || pairKey || openCodex;
-            bool quickOpen = launch && previous is not null && !(pairKey && nativeWindows);
+            bool quickOpen = launch && previous is not null && !(pairKey && nativeWindows) &&
+                SshTerminalProfile.HasUsableIdentity(previous.IdentityFile);
             if (quickOpen)
             {
                 profile = previous!;
@@ -552,11 +597,11 @@ public sealed partial class MainForm
                 var target = new WindowsSshPairing.Target(display, 0, system.Id, route);
                 if (pairKey && nativeWindows)
                 {
-                    var paired = PairWindowsLogin(this, target, key, preferences?.IdentityFile);
+                    var paired = PairWindowsLogin(this, target, key, null);
                     if (paired is null || _isClosing) return;
                     key = paired.DeviceKey;
                     profile = new SshCommandProfile(previous?.Id ?? Guid.NewGuid(), previous?.Alias ?? suggestedAlias, route.DeviceId,
-                        scope, route.TlsCertificateSha256, paired.Username, preferences?.IdentityFile).Validate();
+                        scope, route.TlsCertificateSha256, paired.Username, paired.IdentityFile).Validate();
                 }
                 else
                 {
@@ -587,27 +632,11 @@ public sealed partial class MainForm
                 }
                 try
                 {
-                    using var connection = await SshRelayClient.OpenAsync(route, key, pending.Token, allowLan: false);
-                    if ((openEditor || openCodex) && previous is not null && File.Exists(SshCommandProfiles.KnownHostsPath))
-                    {
-                        SshHostKeyReview? review = null;
-                        try
-                        {
-                            var observed = await SshHostKeyReview.ObserveAsync(connection, pending.Token);
-                            review = await SshHostKeyReview.ReadAsync(SshCommandProfiles.KnownHostsPath,
-                                route.TlsCertificateSha256, route.DeviceId, observed, pending.Token);
-                        }
-                        catch (Exception ex) when (ex is IOException or Win32Exception or UnauthorizedAccessException)
-                        {
-                            // Native OpenSSH still enforces its own keys, revocations and CA policy.
-                            // Its supported host algorithms can differ from this Ed25519 preview.
-                            _diagnosticLog.Append("SSH", "由 OpenSSH 核对主机指纹。");
-                        }
-                        if (_isClosing || IsDisposed || generation != _relayConfigurationGeneration) return;
-                        if (review is { HasPreviousEd25519: true, AlreadyTrusted: false })
-                            ConfirmReviewedHostKey(review, display, selected.Platform == RemoteDevicePlatforms.Windows &&
-                                selected.DeviceId == system.Id, pending.Token);
-                    }
+                    string? reported = null;
+                    using var connection = await SshRelayClient.OpenAsync(route, key, pending.Token, allowLan: false,
+                        deviceFingerprint: value => reported = value);
+                    if (reported != null || File.Exists(SshCommandProfiles.KnownHostsPath))
+                        await VerifySshHostAsync(connection, route, display, nativeWindows, reported, generation, pending.Token);
                     break;
                 }
                 catch (UnauthorizedAccessException) when (allowKeyCorrection && !_isClosing && !IsDisposed &&
@@ -709,7 +738,7 @@ public sealed partial class MainForm
             DesktopUserLaunch.OpenEditor(alias);
             string hint = platform is RemoteDevicePlatforms.Linux or RemoteDevicePlatforms.Windows or RemoteDevicePlatforms.MacOS
                 ? $"首次询问远端系统时请选择 {platform}。" : "";
-            SetRelayStatus($"已请求 VS Code 连接 {alias}。{hint}指纹变更或需要免密登录时，请打开“终端选项”。", SuccessTextColor);
+            SetRelayStatus($"已请求 VS Code 连接 {alias}。{hint}无法登录时点「终端选项 · 登录修复」。", SuccessTextColor);
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
@@ -809,33 +838,43 @@ public sealed partial class MainForm
             Padding = new Padding(16), ColumnCount = 1, RowCount = 0, GrowStyle = TableLayoutPanelGrowStyle.AddRows };
         KeepSshFieldsReachable(panel);
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        bool canPair = nativeWindows && pairingTarget != null;
+        bool editAlias = configureAlias && launchAction == null;
+        bool staleLogin = !editAlias && profile != null && !SshTerminalProfile.HasUsableIdentity(profile.IdentityFile);
+        if (staleLogin && canPair) profile = null;
+        bool pairFirst = canPair && !editAlias && profile == null;
         var explanation = new Label { AutoSize = true, Dock = DockStyle.Top, UseMnemonic = false,
-            Text = launchAction != null ? "使用目标电脑的 SSH 账号。首次连接会备份并更新 .ssh/config，保留已有配置。SSH 密码不保存。" :
+            Text = pairFirst ? "用设备密钥连接，在被控电脑确认一次即可。已有 Windows 登录账号可在「更多设置」填写。" +
+                (configureAlias ? "\n首次连接会备份并更新 .ssh/config。" : "") :
+                launchAction != null ? "使用目标电脑的 SSH 账号。首次连接会备份并更新 .ssh/config，保留已有配置。SSH 密码不保存。" :
                 configureAlias ? "修改 Codex、VS Code 和新终端使用的登录信息。验证设备密钥后会备份并修改 .ssh/config，不覆盖已有冲突配置。SSH 密码不保存。" :
                 nativeWindows && pairingTarget != null ? "没有 Windows 密码？用户名留空，输入设备密钥即可发起配对。已配置 SSH 时可直接填写用户名。" :
                 nativeWindows ? "Windows Hello PIN 和 RemoteDesk 设备密钥都不能代替 Windows 密码。无密码时请先配置公钥登录。" :
                 "输入目标电脑的系统账号，密码在打开的终端中输入。以后会记住账号；已连接时再次点击可返回原终端。" };
         panel.Controls.Add(explanation);
+        Label? staleNotice = null;
+        if (staleLogin)
+            panel.Controls.Add(staleNotice = new Label { AutoSize = true, Dock = DockStyle.Top, ForeColor = Color.Firebrick,
+                Text = canPair ? "原登录文件已失效，请重新配对。"
+                    : "原登录文件已失效。可以使用系统默认登录，或选择其他文件。" });
         var aliasInput = new TextBox { Dock = DockStyle.Top, MaxLength = 64, Text = suggestedAlias ?? "", PlaceholderText = "例如 5090、lab-pc" };
         alias = aliasInput;
-        bool editAlias = configureAlias && launchAction == null;
         if (editAlias)
         {
             panel.Controls.Add(new Label { Text = "命令行别名", AutoSize = true, Dock = DockStyle.Top });
             panel.Controls.Add(aliasInput);
         }
         else if (!configureAlias) dialog.Disposed += (_, _) => aliasInput.Dispose();
-        bool canPair = nativeWindows && pairingTarget != null;
-        string userLabel = canPair ? "Windows 用户名（可留空，用设备密钥配对）" :
-            nativeWindows ? "Windows 用户名（在目标电脑「被控端 → SSH 登录」查看）" : "目标电脑的系统账号";
-        panel.Controls.Add(new Label { Text = userLabel, AutoSize = true, Dock = DockStyle.Top });
-        var user = new TextBox { Name = "sshUsername", AccessibleName = userLabel, Dock = DockStyle.Top,
-            MaxLength = 128, PlaceholderText = canPair ? "留空自动获取，首次需目标电脑确认" : nativeWindows ? "例如 Alice 或 DOMAIN\\user" : "例如 alice", Text = profile?.Username ?? "" };
-        panel.Controls.Add(user); username = user;
-
         var advanced = new TableLayoutPanel { Name = "sshAdvancedSettings", Dock = DockStyle.Top, AutoSize = true,
             ColumnCount = 1, RowCount = 0, GrowStyle = TableLayoutPanelGrowStyle.AddRows, Margin = Padding.Empty };
         advanced.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var userParent = pairFirst ? advanced : panel;
+        string userLabel = canPair ? "Windows 用户名（可留空，用设备密钥配对）" :
+            nativeWindows ? "Windows 用户名（在目标电脑「被控端 → SSH 登录」查看）" : "目标电脑的系统账号";
+        userParent.Controls.Add(new Label { Text = userLabel, AutoSize = true, Dock = DockStyle.Top });
+        var user = new TextBox { Name = "sshUsername", AccessibleName = userLabel, Dock = DockStyle.Top,
+            MaxLength = 128, PlaceholderText = canPair ? "留空自动获取，首次需目标电脑确认" : nativeWindows ? "例如 Alice 或 DOMAIN\\user" : "例如 alice", Text = profile?.Username ?? "" };
+        userParent.Controls.Add(user); username = user;
         bool needsKey = string.IsNullOrWhiteSpace(savedDeviceKey);
         if (configureAlias && !editAlias)
         {
@@ -858,7 +897,8 @@ public sealed partial class MainForm
         {
             var help = WindowsSshHelpLink(dialog, () => identity.Text);
             if (canPair) help.Text = "旧版设备或手动配置公钥…";
-            panel.Controls.Add(help);
+            if (canPair) advanced.Controls.Add(help);
+            else panel.Controls.Add(help);
         }
         var browse = new Button { Text = "选择…", AutoSize = true };
         browse.Click += (_, _) =>
@@ -879,8 +919,15 @@ public sealed partial class MainForm
         }
         more.CheckedChanged += (_, _) => ShowAdvanced();
         panel.Controls.Add(more); panel.Controls.Add(advanced);
-        more.Checked = editAlias || !string.IsNullOrEmpty(identity.Text) && !File.Exists(identity.Text);
+        more.Checked = editAlias || !SshTerminalProfile.HasUsableIdentity(identity.Text);
         ShowAdvanced();
+        if (staleLogin && !canPair)
+        {
+            var reset = new Button { Name = "sshUseDefault", AutoSize = true, Text = "使用系统默认登录" };
+            reset.Click += (_, _) => { identity.Clear(); more.Checked = false; };
+            identity.TextChanged += (_, _) => staleNotice!.Visible = reset.Visible = !SshTerminalProfile.HasUsableIdentity(identity.Text);
+            panel.Controls.Add(reset);
+        }
         var validation = new Label { Name = "sshValidation", AutoSize = true, Dock = DockStyle.Top, ForeColor = Color.Firebrick };
         panel.Controls.Add(validation);
         panel.SizeChanged += (_, _) =>
@@ -911,6 +958,7 @@ public sealed partial class MainForm
                 if (paired is null) return;
                 user.Text = paired.Username;
                 key.Text = paired.DeviceKey;
+                identity.Text = paired.IdentityFile ?? "";
             }
             if (!SshTerminalLauncher.IsValidUsername(user.Text.Trim()))
             { validation.Text = "请填写目标电脑的有效系统账号。"; user.Focus(); return; }
@@ -925,7 +973,7 @@ public sealed partial class MainForm
         actions.Controls.Add(connect); actions.Controls.Add(cancel); ConfigureWrappingDialogActions(actions);
         dialog.Controls.Add(panel); dialog.Controls.Add(actions);
         dialog.AcceptButton = connect; dialog.CancelButton = cancel;
-        dialog.Shown += (_, _) => { if (editAlias) aliasInput.Focus(); else if (user.Text.Length == 0) user.Focus(); else if (needsKey) key.Focus(); else connect.Focus(); };
+        dialog.Shown += (_, _) => { if (editAlias) aliasInput.Focus(); else if (!pairFirst && user.Text.Length == 0) user.Focus(); else if (needsKey) key.Focus(); else connect.Focus(); };
         ResponsiveWindowLayout.ConfigureDialog(dialog, new Size(560, (editAlias ? 520 : needsKey ? 380 : 320) + (nativeWindows ? 64 : 0)), new Size(360, 240));
         return dialog;
     }

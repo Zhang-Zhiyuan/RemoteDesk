@@ -11,6 +11,74 @@ public sealed class SshGateProtocolTests
 {
     private const string Id = "01234567-89ab-cdef-0123-456789abcdef";
 
+    [Fact]
+    public void HostDigestUsesOnlyAnEd25519PublicFileAndMatchesLinuxVector()
+    {
+        byte[] bytes = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
+        byte[] payload = SshGateProtocol.ReviewResponse("test-device-key", Id, [.. bytes, .. bytes], bytes);
+        Assert.Equal(5, payload[0]);
+        Assert.Equal(bytes, payload[1..33]);
+        Assert.Equal("93472314ab636e32b2823b2676ce4458e1748f41bca255ddceee09c8a4d50038",
+            Convert.ToHexString(payload[33..]).ToLowerInvariant());
+        string path = Path.GetTempFileName();
+        try
+        {
+            Assert.Null(SshGateProtocol.ReadHostDigest(path));
+            byte[] blob = [.. "\0\0\0\vssh-ed25519\0\0\0 "u8, .. bytes];
+            string pub = "ssh-ed25519 " + Convert.ToBase64String(blob) + " test";
+            File.WriteAllText(path, pub);
+            Assert.Equal(SHA256.HashData(blob), SshGateProtocol.ReadHostDigest(path));
+            File.WriteAllText(path, pub.Replace("ssh-ed25519", "ssh-rsa"));
+            Assert.Null(SshGateProtocol.ReadHostDigest(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData("new")]
+    [InlineData("old-client")]
+    [InlineData("old-host")]
+    [InlineData("missing")]
+    [InlineData("changed")]
+    [InlineData("replay")]
+    [InlineData("wrong-device")]
+    [InlineData("downgrade")]
+    public async Task ReviewIsOptionalFreshAndCannotConsumeSshBytes(string mode)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
+        using var host = await listener.AcceptTcpClientAsync(timeout.Token);
+        byte[]? challenge = null;
+        string? result = null;
+        byte[] digest = RandomNumberGenerator.GetBytes(32);
+        var handshake = SshGateProtocol.AuthenticateServerAsync(host.GetStream(), "key", Id, timeout.Token,
+            reviewRequest: mode == "old-host" ? null : value => challenge = value);
+        var authentication = SshGateProtocol.OpenClientTransportAsync(client.GetStream(), "key", Id, false, timeout.Token,
+            mode == "old-client" ? null : value => result = value);
+        Assert.True(await handshake);
+        Assert.Equal(mode is "old-host" or "old-client", challenge == null);
+        if (mode == "replay") challenge![32] ^= 1;
+        byte[] reply = challenge == null || mode == "downgrade" ? [1] : SshGateProtocol.ReviewResponse("key",
+            mode == "wrong-device" ? Guid.NewGuid().ToString() : Id, challenge, mode == "missing" ? null : digest);
+        if (mode == "changed") reply[1] ^= 1;
+        await host.GetStream().WriteAsync(reply, timeout.Token);
+        await host.GetStream().WriteAsync("SSH-"u8.ToArray(), timeout.Token);
+        if (mode is "changed" or "replay" or "wrong-device" or "downgrade")
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => authentication);
+            Assert.Null(result);
+            return;
+        }
+        Assert.Null(await authentication);
+        Assert.Equal(mode == "new" ? "SHA256:" + Convert.ToBase64String(digest).TrimEnd('=') : null, result);
+        byte[] banner = new byte[4];
+        await client.GetStream().ReadExactlyAsync(banner, timeout.Token);
+        Assert.Equal("SSH-"u8.ToArray(), banner);
+    }
+
     [Theory]
     [InlineData("10.0.0.1", true)]
     [InlineData("172.31.1.2", true)]

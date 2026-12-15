@@ -25,10 +25,10 @@ internal static class Program
             { Console.WriteLine("按回车关闭。"); Console.ReadLine(); }
             return status;
         }
-        if (args is ["--wsl-ssh", var channel, var distro] && Guid.TryParseExact(channel, "N", out var pipeId) &&
+        if (args is ["--wsl-ssh" or "--wsl-ssh-review", var channel, var distro] && Guid.TryParseExact(channel, "N", out var pipeId) &&
             Guid.TryParseExact(distro, "D", out var distroId))
         {
-            try { return await WslSshGuest.RunAsync(pipeId, distroId, stop.Token).ConfigureAwait(false); }
+            try { return await WslSshGuest.RunAsync(pipeId, distroId, stop.Token, args[0] == "--wsl-ssh-review").ConfigureAwait(false); }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or UnauthorizedAccessException or
                 System.ComponentModel.Win32Exception) { return 1; }
         }

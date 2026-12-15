@@ -7,7 +7,7 @@ namespace RemoteDesk;
 
 internal static class WslSshGuest
 {
-    internal static async Task<int> RunAsync(Guid channel, Guid distribution, CancellationToken stopping)
+    internal static async Task<int> RunAsync(Guid channel, Guid distribution, CancellationToken stopping, bool review = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
@@ -26,6 +26,14 @@ internal static class WslSshGuest
         {
             await pipe.WriteAsync(new byte[] { 5 }, timeout.Token).ConfigureAwait(false);
             return 1;
+        }
+        if (review)
+        {
+            // Only this unelevated helper may read the selected guest's public host key.
+            byte[] digest = SshGateProtocol.ReadHostDigest(Path.Combine(@"\\wsl.localhost\", name,
+                "etc", "ssh", "ssh_host_ed25519_key.pub")) ?? new byte[32];
+            await pipe.WriteAsync(new byte[] { 7 }, timeout.Token).ConfigureAwait(false);
+            await pipe.WriteAsync(digest, timeout.Token).ConfigureAwait(false);
         }
         System.Net.Sockets.TcpClient? forwarded = null;
         using (var lookup = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))

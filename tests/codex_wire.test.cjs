@@ -372,3 +372,103 @@ test('resolved approvals become inert even if an old click callback is still que
     })()`,ctx);
     assert.deepEqual(sent,[]);
 });
+
+test('an older server can load history, resume and send exactly once without experimental fields', async () => {
+    const {ctx,element} = loadPanel();
+    const calls = await vm.runInContext(`(async () => {
+        connected = true;
+        const steps = [], thread = {id:'old',status:{type:'idle'}};
+        document.createDocumentFragment = () => ({});
+        el('messages').append = () => {};
+        rpc = async (method,params) => {
+            steps.push(method + (params.includeTurns ? ':all' : params.excludeTurns ? ':compact' : ''));
+            if (method === 'thread/turns/list' || params.excludeTurns) {
+                const field = method + (params.excludeTurns ? '.excludeTurns' : '');
+                throw Object.assign(Error(field+' requires experimentalApi capability'), {code:-32600});
+            }
+            return {thread,turn:{id:'one',status:'inProgress'}};
+        };
+        await openThread(thread,false);
+        if (archived) throw Error('failed to read history');
+        await loadTurns(thread,false,view,true);
+        el('prompt').value = 'first message'; controls();
+        await sendTurn();
+        return steps;
+    })()`,ctx);
+    assert.deepEqual(Array.from(calls), ['thread/read','thread/turns/list','thread/read:all','thread/read:all',
+        'thread/read','thread/resume:compact','thread/resume','turn/start']);
+    assert.equal(element('prompt').value,'');
+    assert.match(element('status').textContent,/可断开/);
+});
+
+test('a transport failure never resubmits a fork, resume or turn', async () => {
+    const {ctx} = loadPanel();
+    const calls = await vm.runInContext(`(async () => {
+        const methods = [];
+        rpc = async method => {
+            methods.push(method);
+            if (method === 'thread/read') return {thread:{id:'a'}};
+            throw Error('timeout');
+        };
+        const params={threadId:'a',excludeTurns:true};
+        await resumeThread(params).catch(()=>{});
+        await attachThread('thread/fork',params).catch(()=>{});
+        connected = resumed = true; current={id:'a'};
+        el('prompt').value='do not retry'; controls();
+        await sendTurn();
+        return methods;
+    })()`,ctx);
+    assert.deepEqual(Array.from(calls),['thread/resume','thread/fork','turn/start']);
+});
+
+test('disconnecting after acknowledgement never interrupts a running remote turn', async () => {
+    const {ctx,sent,element} = loadPanel();
+    await vm.runInContext(`(async () => {
+        connected = resumed = true; current={id:'abc'};
+        startedTurn = activeTurn = 'job';
+        await el('disconnect').onclick();
+    })()`,ctx);
+    assert.deepEqual(sent,[]);
+    assert.equal(element('disconnect').disabled,true);
+    assert.match(element('status').textContent,/历史对话/);
+});
+
+test('a private turn and an unacknowledged submit both warn before closing', async () => {
+    for (const [scenario,warning] of [
+        ["privateStdio = true; startedTurn = activeTurn = 'running'", /可能中断/],
+        ["sending = awaitingTurn = true", /尚未确认/]
+    ]) {
+        const {ctx,sent} = loadPanel();
+        let asked = '';
+        ctx.confirm = text => { asked = text; return false; };
+        await vm.runInContext('connected=true; '+scenario+'; el("disconnect").onclick()',ctx);
+        assert.match(asked,warning);
+        assert.equal(vm.runInContext('closed',ctx),false);
+        assert.deepEqual(sent,[]);
+    }
+});
+
+test('reopening a thread distinguishes completed, failed, interrupted and still running turns', async () => {
+    const {ctx,element}=loadPanel();
+    vm.runInContext(`
+        connected = true;
+        document.createDocumentFragment = () => ({});
+        el('messages').append = () => {};
+        async function readLatest(state, last, message) {
+            const thread = {id:'task',status:{type:state}};
+            rpc = async method => method === 'thread/read' ? {thread}
+                : {data:[{status:last,error:{message},items:[]},{status:'completed',items:[]}]};
+            await openThread(thread,false);
+            stopFollowing();
+        }
+    `,ctx);
+    for (const [state,last,message,expected] of [
+        ['idle','completed','',/已完成/],
+        ['notLoaded','failed','model requires a newer version of Codex',/更新远端 Codex/],
+        ['notLoaded','interrupted','',/已中断/],
+        ['active','interrupted','',/正在回复/]
+    ]) {
+        await ctx.readLatest(state,last,message);
+        assert.match(element('status').textContent,expected);
+    }
+});

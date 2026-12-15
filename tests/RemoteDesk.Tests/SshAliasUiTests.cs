@@ -96,6 +96,53 @@ public sealed class SshAliasUiTests
     });
 
     [Fact]
+    public void WindowsFirstLaunchShowsOnlyDeviceKeyAndKeepsManualLoginOptional() => OnSta(() =>
+    {
+        string device = Guid.NewGuid().ToString();
+        var target = new WindowsSshPairing.Target("Test", 0, device,
+            new RelayConnectionOptions("relay.example", 56567, "test", new string('a', 64), device));
+        using var dialog = MainForm.CreateSshAliasDialog("Windows", SystemFonts.MessageBoxFont!, "", null, "rd-test",
+            out var user, out var key, out var identity, out var alias, nativeWindows: true, launchAction: "打开 Codex 会话",
+            pairingTarget: target);
+        Assert.Equal("sshLoginBody", key.Parent!.Name);
+        Assert.Equal("sshAdvancedSettings", user.Parent!.Name);
+        Assert.Same(user.Parent, alias.Parent);
+        Assert.Empty(identity.Text);
+        Assert.False(Assert.IsType<CheckBox>(dialog.Controls.Find("sshMoreSettings", true).Single()).Checked);
+        Assert.Contains("设备密钥", Assert.IsType<Button>(dialog.AcceptButton).Text);
+        user.Text = "manual";
+        Assert.Equal("打开 Codex 会话", Assert.IsType<Button>(dialog.AcceptButton).Text);
+    });
+
+    [Fact]
+    public void LostLoginFileOffersNewPairingWithoutSendingOldFile() => OnSta(() =>
+    {
+        string device = Guid.NewGuid().ToString();
+        var profile = new SshTerminalProfile("test", "old", Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()));
+        using var dialog = MainForm.CreateSshAliasDialog("Windows", SystemFonts.MessageBoxFont!, "fixture", profile, "rd-test",
+            out var user, out _, out var identity, out _, nativeWindows: true, launchAction: "打开 Codex 会话",
+            pairingTarget: new WindowsSshPairing.Target("Test", 0, device));
+        Assert.Empty(user.Text);
+        Assert.Empty(identity.Text);
+        Assert.Contains("设备密钥", Assert.IsType<Button>(dialog.AcceptButton).Text);
+    });
+
+    [Fact]
+    public void LostLinuxLoginFileCanBeResetWithOneClick() => OnSta(() =>
+    {
+        var profile = new SshTerminalProfile("test", "user", Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()));
+        using var dialog = MainForm.CreateSshAliasDialog("WSL", SystemFonts.MessageBoxFont!, "fixture", profile, "rd-test",
+            out var user, out _, out var identity, out _, launchAction: "打开 Codex 会话");
+        Assert.Equal(profile.IdentityFile, identity.Text);
+        var reset = Assert.IsType<Button>(dialog.Controls.Find("sshUseDefault", true).Single());
+        var click = typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        click.Invoke(reset, [EventArgs.Empty]);
+        Assert.Empty(identity.Text);
+        Assert.Equal(profile.Username, user.Text);
+        Assert.False(Assert.IsType<CheckBox>(dialog.Controls.Find("sshMoreSettings", true).Single()).Checked);
+    });
+
+    [Fact]
     public void WindowsCodexLaunchShowsUsernameAndPublicKeyHelpBeforeAliasAndRejectsPubAsIdentity() => OnSta(() =>
     {
         using var dialog = MainForm.CreateSshAliasDialog("Windows", SystemFonts.MessageBoxFont!, "fixture", null, "rd-test",

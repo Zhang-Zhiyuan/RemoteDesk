@@ -1194,7 +1194,7 @@ class RelayHostConnector:
         try:
             reader, remote_writer = await connect_tls(self.options)
             lan_address = ssh_lan.local_address(remote_writer)
-            nonce, greeting = gate_challenge(self.options.device_id, key, lan=bool(lan_address))
+            nonce, greeting = gate_challenge(self.options.device_id, key, lan=bool(lan_address), offer_review=True)
             await write_json(remote_writer, dict(version=1, role="host-data", token=self.options.access_token,
                                                  deviceId=self.options.device_id, sessionId=session_id, service="ssh"))
             # The relay buffers host data while pairing. The public challenge can travel with the

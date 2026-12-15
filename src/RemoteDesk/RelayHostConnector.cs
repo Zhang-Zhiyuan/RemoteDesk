@@ -455,7 +455,7 @@ internal sealed class RelayHostConnector : IDisposable
                 token = options.AccessToken, deviceId = options.DeviceId, sessionId,
                 sshTarget = distro?.RouteId(options.DeviceId) }, deadline.Token).ConfigureAwait(false);
             string targetId = distro?.RouteId(options.DeviceId) ?? options.DeviceId;
-            byte[] nonce = await SshGateProtocol.SendServerChallengeAsync(stream, ssh.DeviceKey, targetId, deadline.Token)
+            byte[] nonce = await SshGateProtocol.SendServerChallengeAsync(stream, ssh.DeviceKey, targetId, deadline.Token, offerReview: true)
                 .ConfigureAwait(false);
             using (JsonDocument response = await RelayTls.ReadJsonAsync(stream, deadline.Token).ConfigureAwait(false))
                 SshRelayClient.EnsureSshPair(response.RootElement);

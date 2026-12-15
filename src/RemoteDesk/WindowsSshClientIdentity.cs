@@ -9,6 +9,70 @@ internal static class WindowsSshClientIdentity
 {
     private static readonly string[] Defaults = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
+    // Isolate a relay pairing from the user's normal OpenSSH identities and
+    // from other systems registered with the same relay. Persist only its path.
+    internal static string PairingDirectory(string pin, string deviceId, string? root = null)
+    {
+        string alias = SshTerminalLauncher.HostKeyAlias(pin, deviceId);
+        string scope = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.ASCII.GetBytes(alias)))[..32];
+        return Path.Combine(root ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "RemoteDesk", "ssh-identities", scope);
+    }
+
+    internal static async Task<(WindowsSshPublicKey Key, string Path)> PreparePairingAsync(
+        string directory, CancellationToken token)
+    {
+        // A copied or damaged .pub must never authorize the wrong computer.
+        // Use a separate slot during an explicit repair, leaving old files intact.
+        string repair = Path.Combine(directory, "repair");
+        if (!Directory.Exists(repair))
+        {
+            using var scope = SshFileSafety.PinDirectories(LocalPath(directory));
+            string path = Path.Combine(directory, Defaults[0]);
+            if (RegularFile(path) == RegularFile(path + ".pub"))
+            {
+                var key = await PrepareInDirectoryAsync(directory, null, token).ConfigureAwait(false);
+                if (await MatchesManagedKeyAsync(directory, key, token).ConfigureAwait(false)) return (key, path);
+            }
+        }
+        var replacement = await PrepareInDirectoryAsync(repair, null, token).ConfigureAwait(false);
+        if (!await MatchesManagedKeyAsync(repair, replacement, token).ConfigureAwait(false))
+            throw new IOException("这台设备的专用登录密钥不匹配，未向远端发送授权请求。");
+        return (replacement, Path.Combine(repair, Defaults[0]));
+    }
+
+    private static async Task<bool> MatchesManagedKeyAsync(string directory, WindowsSshPublicKey key, CancellationToken token)
+    {
+        // Only for RemoteDesk's own generated identities. System OpenSSH
+        // returns the public half. Never inspect the user's personal identity.
+        using var folder = SshFileSafety.PinDirectories(directory, create: false);
+        using var pinned = SshFileSafety.OpenPath(Path.Combine(directory, Defaults[0]), directory: false);
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-keygen.exe"))
+        {
+            UseShellExecute = false, WorkingDirectory = directory, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            ArgumentList = { "-y", "-P", "", "-f", Defaults[0] }
+        };
+        using var child = Process.Start(start) ?? throw new IOException("无法启动系统 ssh-keygen。");
+        child.StandardInput.Close();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            var output = child.StandardOutput.ReadToEndAsync(timeout.Token);
+            var errors = child.StandardError.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
+            await Task.WhenAll(output, errors, child.WaitForExitAsync(timeout.Token)).ConfigureAwait(false);
+            return child.ExitCode == 0 && WindowsSshPublicKey.Parse(await output.ConfigureAwait(false)).Text == key.Text;
+        }
+        catch (OperationCanceledException)
+        {
+            if (!child.HasExited) child.Kill();
+            token.ThrowIfCancellationRequested();
+            throw new IOException("验证本机专用登录密钥超时。");
+        }
+    }
+
     // The caller must obtain local consent before allowing creation of a missing default key.
     internal static Task<WindowsSshPublicKey> PrepareAsync(string? privatePath, CancellationToken token) =>
         PrepareInDirectoryAsync(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh"),
