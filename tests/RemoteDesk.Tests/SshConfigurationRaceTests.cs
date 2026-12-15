@@ -8,6 +8,31 @@ namespace RemoteDesk.Tests;
 
 public sealed class SshConfigurationRaceTests
 {
+    [Fact]
+    public async Task ReplacementWaitsForClosingBridgeWithoutExceedingLimit()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var options = new RelayConnectionOptions("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port,
+            new string('a', 64), new string('b', 64), Guid.NewGuid().ToString("D"));
+        using var host = new RelayHostConnector(sshOptionsProvider: () => new RelaySshHostOptions(true, 22, "test"));
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var slots = (SemaphoreSlim)typeof(RelayHostConnector).GetField("_sshSlots", flags)!.GetValue(host)!;
+        int limit = slots.CurrentCount;
+        for (int i = 0; i < limit; i++) Assert.True(slots.Wait(0));
+        typeof(RelayHostConnector).GetMethod("StartSshBridge", flags)!.Invoke(host,
+            [options, Guid.NewGuid().ToString("D"), timeout.Token, null]);
+        Assert.True(host.HasActiveBridges);
+        Assert.False(listener.Pending());
+        slots.Release();
+        using var accepted = await listener.AcceptTcpClientAsync(timeout.Token);
+        Assert.Equal(0, slots.CurrentCount);
+        accepted.Dispose();
+        while (host.HasActiveBridges) await Task.Delay(10, timeout.Token);
+        Assert.Equal(1, slots.CurrentCount);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

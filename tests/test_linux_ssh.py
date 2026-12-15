@@ -46,6 +46,18 @@ class DirectTargetTests(unittest.TestCase):
 
 
 class SshGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replacement_waits_for_previous_slot_and_releases_it(self):
+        host = mock.Mock(_ssh_data=mock.AsyncMock())
+        slots = asyncio.Semaphore(1)
+        await slots.acquire()
+        waiting = asyncio.create_task(relay.RelayHostConnector._ssh_when_available(host, slots, "replacement", 6))
+        await asyncio.sleep(0)
+        host._ssh_data.assert_not_awaited()
+        slots.release()
+        await waiting
+        host._ssh_data.assert_awaited_once_with("replacement", 6)
+        self.assertFalse(slots.locked())
+
     def writer(self):
         return mock.Mock(drain=mock.AsyncMock(), wait_closed=mock.AsyncMock())
 

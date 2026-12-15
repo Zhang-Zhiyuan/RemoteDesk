@@ -1113,6 +1113,9 @@ class RelayHostConnector:
         reader, writer = await connect_tls(self.options)
         heartbeat = None
         pending = set()
+        # Replacements can arrive while the previous connection is closing.
+        # Keep the control loop responsive and retain the negotiated limit.
+        ssh_slots = asyncio.Semaphore(SSH_SESSION_LIMIT)
         try:
             from remotedesk_linux_update import installed
             update_platform, version = installed() if self.update_offer else ("", "")
@@ -1154,7 +1157,7 @@ class RelayHostConnector:
                 ssh = kind == "open-ssh"
                 if (kind not in ("open", "open-ssh") or
                         (ssh and (registered.get("sshTunneling") is not True or "ssh" not in self._services()
-                                  or len(self.ssh_tasks) >= SSH_SESSION_LIMIT)) or
+                                  or len(self.ssh_tasks) >= 2 * SSH_SESSION_LIMIT)) or
                         (not ssh and ("desktop" not in self._services() or len(self.desktop_tasks) >= 16))):
                     continue
                 try:
@@ -1163,7 +1166,8 @@ class RelayHostConnector:
                     continue
                 with self.service_lock:
                     generation = self.ssh_generation
-                task = asyncio.create_task(self._ssh_data(session_id, generation) if ssh else self._data(session_id))
+                task = asyncio.create_task(self._ssh_when_available(ssh_slots, session_id, generation)
+                                           if ssh else self._data(session_id))
                 pending.add(task)
                 task.add_done_callback(pending.discard)
                 service_tasks = self.ssh_tasks if ssh else self.desktop_tasks
@@ -1181,6 +1185,16 @@ class RelayHostConnector:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             await close_writer(writer)
+
+    async def _ssh_when_available(self, slots, session_id, generation):
+        try:
+            await asyncio.wait_for(slots.acquire(), 2)
+        except asyncio.TimeoutError:
+            return
+        try:
+            await self._ssh_data(session_id, generation)
+        finally:
+            slots.release()
 
     async def _ssh_data(self, session_id, expected_generation=None):
         from remotedesk_linux_ssh import accept_gate, gate_challenge

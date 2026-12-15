@@ -424,7 +424,10 @@ internal sealed class RelayHostConnector : IDisposable
     private void StartSshBridge(RelayConnectionOptions options, string sessionId, CancellationToken token, WslSshTarget? distro = null)
     {
         RelaySshHostOptions ssh = RefreshSshConfiguration();
-        if (!ssh.IsAvailable || token.IsCancellationRequested || !_sshSlots.Wait(0)) return;
+        // The relay can reuse a slot just before the local bridge finishes
+        // disposing. Bound waiters as well as live tunnels, without delaying
+        // desktop or control messages on this connection.
+        if (!ssh.IsAvailable || token.IsCancellationRequested || _sshBridges.Count >= 2 * SshSessionLimit) return;
         Guid id = Guid.NewGuid();
         var state = new SshBridgeState(ssh, CancellationTokenSource.CreateLinkedTokenSource(token));
         _sshBridges[id] = state;
@@ -432,14 +435,24 @@ internal sealed class RelayHostConnector : IDisposable
         // this state becomes visible. Revalidate after publication so that it
         // cannot miss this bridge; subsequent refreshes can always cancel it.
         RefreshSshConfiguration();
-        state.Task = RunSshBridgeAsync(options, sessionId, ssh, state.Cancellation.Token, distro);
+        state.Task = RunWhenAvailableAsync(state.Cancellation.Token);
         _ = state.Task.ContinueWith(completed =>
         {
             _sshBridges.TryRemove(id, out _);
             state.Cancellation.Dispose();
-            _sshSlots.Release();
             if (completed.IsFaulted) _ = completed.Exception;
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+        async Task RunWhenAvailableAsync(CancellationToken cancellation)
+        {
+            if (!await _sshSlots.WaitAsync(TimeSpan.FromSeconds(2), cancellation).ConfigureAwait(false)) return;
+            try
+            {
+                if (!cancellation.IsCancellationRequested && RefreshSshConfiguration() == ssh)
+                    await RunSshBridgeAsync(options, sessionId, ssh, cancellation, distro).ConfigureAwait(false);
+            }
+            finally { _sshSlots.Release(); }
+        }
     }
 
     private async Task RunSshBridgeAsync(RelayConnectionOptions options, string sessionId,
