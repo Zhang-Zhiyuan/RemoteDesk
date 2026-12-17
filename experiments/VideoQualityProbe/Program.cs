@@ -7,6 +7,8 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using RemoteDesk;
 
+if (NativeDetailCaptureWorker.TryRunHelper(args)) return;
+
 // Synthetic fixtures only. Capture modes copy their own test window, not the
 // user's other windows. Host probes type only into their owned field; relay
 // mode requires an explicitly selected server. No installed-settings changes

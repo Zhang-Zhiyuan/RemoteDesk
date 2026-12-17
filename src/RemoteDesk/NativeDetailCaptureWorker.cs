@@ -17,7 +17,7 @@ internal sealed record NativeCapturedFrame(DetailManifest Manifest, HardwareEnco
 // All driver calls (including startup, shader compilation and shutdown) have
 // one independent owner. The sender sees a capacity-one latest-frame mailbox.
 // No compression, socket write or input handler runs on the GPU owner.
-internal sealed class NativeDetailCaptureWorker
+internal sealed partial class NativeDetailCaptureWorker
 {
     private readonly CancellationTokenSource _stop = new();
     private readonly Func<NativeDetailRequest?> _request;
@@ -41,12 +41,20 @@ internal sealed class NativeDetailCaptureWorker
     private int _readySignaled;
     private string? _failure;
     private long _copies, _readbacks, _comparisons, _unready, _contentChanges;
-    internal string Diagnostics => $"复制/读回 {Interlocked.Read(ref _copies)}/{Interlocked.Read(ref _readbacks)}，" +
+    private string? _remoteDiagnostics;
+    internal string Diagnostics => Volatile.Read(ref _remoteDiagnostics) ?? LocalDiagnostics;
+    private string LocalDiagnostics => $"复制/读回 {Interlocked.Read(ref _copies)}/{Interlocked.Read(ref _readbacks)}，" +
         $"内容变化 {Interlocked.Read(ref _contentChanges)}，GPU 校验/未就绪 {Interlocked.Read(ref _comparisons)}/{Interlocked.Read(ref _unready)}";
 
     internal NativeDetailCaptureWorker(NativeCaptureProfile profile, long sequenceSeed,
         Func<NativeDetailRequest?> request, Func<bool> allowDetail, Func<bool> allowContentTracking,
         Func<NativeDetailFeedback?> receipt, Action<long> observeSequence, Action ready, RemoteInteractionActivity input)
+        : this(profile, sequenceSeed, request, allowDetail, allowContentTracking, receipt, observeSequence, ready, input, false) { }
+
+    private NativeDetailCaptureWorker(NativeCaptureProfile profile, long sequenceSeed,
+        Func<NativeDetailRequest?> request, Func<bool> allowDetail, Func<bool> allowContentTracking,
+        Func<NativeDetailFeedback?> receipt, Action<long> observeSequence, Action ready, RemoteInteractionActivity input,
+        bool insideHelper)
     {
         Profile = profile; _request = request; _allowDetail = allowDetail;
         _allowContentTracking = allowContentTracking;
@@ -55,13 +63,25 @@ internal sealed class NativeDetailCaptureWorker
         _observeSequence = observeSequence; _ready = ready;
         Completion = Task.Run(async () =>
         {
-            Task compression = CompressAsync();
+            Task compression = insideHelper ? Task.CompletedTask : CompressAsync();
             try
             {
-                await Task.Factory.StartNew(() => Capture(sequenceSeed), CancellationToken.None,
-                    TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
+                if (insideHelper)
+                    await Task.Factory.StartNew(() => Capture(sequenceSeed), CancellationToken.None,
+                        TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
+                else
+                    await RunIsolatedAsync(sequenceSeed, _stop.Token).ConfigureAwait(false);
             }
-            finally { _raw.Writer.TryComplete(); await compression.ConfigureAwait(false); _stop.Dispose(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (!_stop.IsCancellationRequested) Volatile.Write(ref _failure, ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                _raw.Writer.TryComplete();
+                try { await compression.ConfigureAwait(false); }
+                finally { _stop.Dispose(); }
+            }
         });
     }
 
@@ -77,6 +97,15 @@ internal sealed class NativeDetailCaptureWorker
         catch (ObjectDisposedException) { /* The owner already completed shutdown. */ }
     }
     internal NativeCapturedFrame? TakeLatest() => Interlocked.Exchange(ref _latest, null);
+    private void PublishFrame(NativeCapturedFrame frame)
+    {
+        if (LatestManifest?.Context != frame.Manifest.Context)
+            while (TryTakeTransfer(out _)) { }
+        Volatile.Write(ref _latestManifest, frame.Manifest);
+        Interlocked.Exchange(ref _latest, frame);
+        if (_frameReady.CurrentCount == 0) _frameReady.Release();
+        if (Interlocked.Exchange(ref _readySignaled, 1) == 0) _ready();
+    }
     internal Task<bool> WaitForFrameAsync(int milliseconds, CancellationToken token) =>
         _frameReady.WaitAsync(milliseconds, token);
     internal bool TryTakeTransfer(out DetailTransfer? transfer)
@@ -89,7 +118,7 @@ internal sealed class NativeDetailCaptureWorker
     {
         await foreach (var work in _raw.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            if (_stop.IsCancellationRequested || !_allowDetail() || !IsCurrent(work.Manifest, work.Tile) ||
+            if (_stop.IsCancellationRequested || !_allowContentTracking() || !IsCurrent(work.Manifest, work.Tile) ||
                 Volatile.Read(ref _compressedCount) >= 4) continue;
             try
             {
@@ -139,7 +168,6 @@ internal sealed class NativeDetailCaptureWorker
                 {
                     active = request; tiles = SelectTiles(request);
                     stability.Clear(); manifests.Clear(); confirmed.Clear(); readback.Clear();
-                    while (TryTakeTransfer(out _)) { }
                 }
                 bool allowed = _allowDetail();
                 if (_receipt() is { } receipt && !ReferenceEquals(receipt, processedReceipt) && receipt.Context == active.Context &&
@@ -175,12 +203,7 @@ internal sealed class NativeDetailCaptureWorker
                     if (submittedRequest?.Context == active.Context)
                     {
                         var manifest = new DetailManifest(active.Context, refined.Sequence, refined.CopyVersions());
-                        Volatile.Write(ref _latestManifest, manifest);
-                        Interlocked.Exchange(ref _latest, new(manifest, encoded, surface.CapturedAtTimestamp));
-                        // One capture producer and one bounded wakeup. A finished input
-                        // frame can leave immediately, even between network timer ticks.
-                        if (_frameReady.CurrentCount == 0) _frameReady.Release();
-                        if (Interlocked.Exchange(ref _readySignaled, 1) == 0) _ready();
+                        PublishFrame(new(manifest, encoded, surface.CapturedAtTimestamp));
                         manifests[encoded.SourceTime100Nanoseconds] = manifest;
                         while (manifests.Count > 64) manifests.Remove(manifests.Keys.Min());
                         int copies = 0;
@@ -246,7 +269,8 @@ internal sealed class NativeDetailCaptureWorker
                         finally { surface?.Dispose(); }
                     }
                 }
-                if (!IsReady && Stopwatch.GetElapsedTime(startedAt).TotalSeconds > 5)
+                if (Volatile.Read(ref _readySignaled) == 0 && !_stop.IsCancellationRequested &&
+                    Stopwatch.GetElapsedTime(startedAt).TotalSeconds > 5)
                     throw new IOException("Native hardware startup produced no usable frame.");
                 timer.Wait(TimeSpan.FromMilliseconds(pending is not null ? .5 : 2), _stop.Token);
             }

@@ -22,7 +22,8 @@ internal sealed record NativeDetailFeedback(DetailContext Context, long Received
     long PresentedSequence, long ReceivedWireBytes, ulong CachedTileMask = 0, int AcknowledgementDelayMilliseconds = 0)
 {
     internal long LocalReceivedAt { get; init; }
-    internal int TilePage { get; init; }
+    // The local capture helper also needs the page associated with CachedTileMask.
+    public int TilePage { get; init; }
 }
 
 internal static class NativeDetailSessionProtocol

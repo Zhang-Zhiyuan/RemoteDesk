@@ -1,6 +1,17 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 
 namespace RemoteDesk;
+
+// Receivers report their coalescing delay using Stopwatch. A coarse TickCount64
+// can advance by zero during a 14 ms delay and make the last cumulative ACK
+// look impossible, permanently consuming the sender's remaining credit.
+internal static class VideoFeedbackClock
+{
+    internal static long NowMilliseconds => MillisecondsAt(Stopwatch.GetTimestamp());
+    internal static long MillisecondsAt(long timestamp) =>
+        Stopwatch.GetElapsedTime(0, timestamp).Ticks / TimeSpan.TicksPerMillisecond;
+}
 
 // Negotiated TCP-only records. Sequence/cumulative wire bytes belong to one
 // authenticated connection, independent of capture target and encoder restarts.

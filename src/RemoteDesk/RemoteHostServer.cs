@@ -4374,7 +4374,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                     shortGopMetrics +
                     tcpWriteTimings.DescribeAverage() + DescribeReliableVideoWindow(viewerState));
 
-                var delivery = viewerState.ReliableVideo.TakeDeliverySample(Environment.TickCount64);
+                var delivery = viewerState.ReliableVideo.TakeDeliverySample(VideoFeedbackClock.NowMilliseconds);
                 if (resolutionController.Observe(metricsElapsed, actualFps,
                         tcpWriteTimings.AverageSocketWriteMilliseconds, megabitsPerSecond,
                         reliableVideo: !lowLatencyVideo.IsRouteActive && tcpWriteTimings.Count == framesInWindow,
@@ -5085,7 +5085,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                     case MessageType.ReliableVideoFeedback:
                         if (viewerState.Capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback))
                         {
-                            try { viewerState.ReliableVideo.Observe(ReliableVideoFeedbackProtocol.DecodeReceipt(message.PayloadSpan), Environment.TickCount64); }
+                            try { viewerState.ReliableVideo.Observe(ReliableVideoFeedbackProtocol.DecodeReceipt(message.PayloadSpan), VideoFeedbackClock.NowMilliseconds); }
                             catch (InvalidDataException ex) { clipboardLog("已忽略无效收帧反馈：" + ex.Message); }
                         }
                         break;

@@ -34,7 +34,7 @@ internal sealed record HardwareEncodedSourceFrame(
 /// Single-owner, single-in-flight GPU encoder. The caller supplies an immutable
 /// native BGRA surface, so native detail readback and the base video can refer
 /// to the SAME source, before scaling and 4:2:0 conversion. No CPU readback,
-/// capture, thread, frame queue, sleep, drain or wait is introduced here.
+/// capture, frame queue or wait is introduced on the submission path.
 ///
 /// Creation is intentionally separate from frame submission. Callers must keep
 /// their current capture path while probing and must explicitly elect this
@@ -424,11 +424,21 @@ internal sealed class MediaFoundationD3D11H264Encoder : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        // A cancelled capture can still have one async ProcessInput callback
+        // using the transform. Consume its output before releasing the graph.
+        // This runs on the retired GPU owner only, never on the sender.
+        long stopAt = Stopwatch.GetTimestamp();
+        while (!_failed && _pendingSourceTime.HasValue &&
+            Stopwatch.GetElapsedTime(stopAt).TotalMilliseconds < 100)
+        {
+            if (TryRead() is not null || _failed) break;
+            Thread.Sleep(1);
+        }
         _disposed = true; _ready = null; _pendingSourceTime = null;
         try { _transform.ProcessMessage(TMessageType.MessageCommandFlush, UIntPtr.Zero); } catch { }
         try { _transform.ProcessMessage(TMessageType.MessageNotifyEndStreaming, UIntPtr.Zero); } catch { }
-        TryDispose(_events); TryDispose(_transform);
         try { _activation.ShutdownObject(); } catch { }
+        TryDispose(_events); TryDispose(_transform);
         TryDispose(_activation); TryDispose(_manager);
         TryDispose(_processor); TryDispose(_enumerator);
         TryDispose(_videoContext); TryDispose(_videoDevice); TryDispose(_multithread);

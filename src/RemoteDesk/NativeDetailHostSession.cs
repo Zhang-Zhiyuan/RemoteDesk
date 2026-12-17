@@ -45,7 +45,7 @@ internal sealed class NativeDetailHostSession : IAsyncDisposable
     }
     internal void ObserveFeedback(NativeDetailFeedback feedback, bool datagramBase = false)
     {
-        long now = Environment.TickCount64;
+        long now = VideoFeedbackClock.NowMilliseconds;
         bool accepted = datagramBase ? UdpLink.Observe(feedback, now) : Link.Observe(feedback, now);
         if (accepted && DatagramBase == datagramBase) Volatile.Write(ref _receipt, feedback);
     }
@@ -58,17 +58,17 @@ internal sealed class NativeDetailHostSession : IAsyncDisposable
     internal NativeDetailLinkBudget Link { get; } = new();
     internal NativeDetailRequest? Request => Volatile.Read(ref _request);
     internal NativeDetailCaptureWorker? Worker => Volatile.Read(ref _worker);
-    internal bool MayStart => Environment.TickCount64 >= Interlocked.Read(ref _retryAt);
+    internal bool MayStart => VideoFeedbackClock.NowMilliseconds >= Interlocked.Read(ref _retryAt);
     internal void Suspend(string reason)
     {
-        Interlocked.Exchange(ref _retryAt, Environment.TickCount64 + 30_000);
+        Interlocked.Exchange(ref _retryAt, VideoFeedbackClock.NowMilliseconds + 30_000);
         Worker?.Stop(); _log(reason);
         if (Volatile.Read(ref _disposed) == 0) _selectionChanged();
     }
     internal void Configure(NativeCaptureProfile? profile) => Volatile.Write(ref _profile, profile);
     internal bool Interacting => _input.LastActivityAt > 0 &&
         Stopwatch.GetElapsedTime(_input.LastActivityAt).TotalMilliseconds < 300;
-    internal bool CanEnhance => !Interacting && DetailBitsPerSecond(Environment.TickCount64) > 0;
+    internal bool CanEnhance => !Interacting && DetailBitsPerSecond(VideoFeedbackClock.NowMilliseconds) > 0;
     internal bool Accept(NativeDetailRequest request)
     {
         request.Context.Validate(); request.Viewport.Validate(request.Context);
@@ -96,17 +96,19 @@ internal sealed class NativeDetailHostSession : IAsyncDisposable
                 {
                     bool wasReady = worker.IsReady;
                     Volatile.Write(ref _worker, null); worker.Stop();
-                    if (wasReady || worker.Failure is not null) _selectionChanged();
+                    if (wasReady) _selectionChanged();
                     await worker.Completion.ConfigureAwait(false);
                     if (worker.Failure is { } failure)
                     {
-                        Interlocked.Exchange(ref _retryAt, Environment.TickCount64 + 30_000);
+                        Interlocked.Exchange(ref _retryAt, worker.HelperLost ? long.MaxValue : VideoFeedbackClock.NowMilliseconds + 30_000);
                         _log("原生补清硬件不可用，保留正常画面：" + failure);
-                        _selectionChanged();
+                        if (!wasReady) _selectionChanged();
                     }
-                    worker = null;
+                    // A display change or disconnect can arrive during shutdown.
+                    // Re-read the request, profile and retry deadline before launching.
+                    continue;
                 }
-                if (wanted && worker is null && Environment.TickCount64 >= _retryAt)
+                if (wanted && worker is null && MayStart)
                 {
                     var next = new NativeDetailCaptureWorker(profile!, Interlocked.Read(ref _sequence), () => Request,
                         () => CanEnhance, () => !Interacting, () => Volatile.Read(ref _receipt),

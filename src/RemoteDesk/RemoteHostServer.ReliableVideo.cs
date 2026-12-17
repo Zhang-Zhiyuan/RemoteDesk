@@ -17,7 +17,7 @@ internal sealed partial class RemoteHostServer
         if (independentFrames && viewer.Capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback))
         {
             if (!viewer.ReliableVideo.TryReserve(checked(bytes.Length + ReliableVideoFeedbackProtocol.FrameOverhead),
-                    Environment.TickCount64, out long sequence)) return null;
+                    VideoFeedbackClock.NowMilliseconds, out long sequence)) return null;
             return await Protocol.WriteTrackedVideoFrameAsync(stream, sequence, width, height, flags,
                 captureMs, encodeMs, bytes, session, writeLock, token).ConfigureAwait(false);
         }

@@ -75,14 +75,14 @@ internal sealed partial class RemoteHostServer
         long pendingAt = 0;
         DetailManifest? sentManifest = null;
         NativeCapturedFrame? latestBase = null;
-        long checkedDesktopAt = 0, networkSampleAt = 0, loggedAt = Environment.TickCount64;
+        long checkedDesktopAt = 0, networkSampleAt = 0, loggedAt = VideoFeedbackClock.NowMilliseconds;
         int frames = 0, chunks = 0;
         log($"原生补清已接入：GPU 同源采集 / 硬编 {profile.OutputSize.Width}×{profile.OutputSize.Height}，接收反馈限速。");
         while (!token.IsCancellationRequested && !viewer.ScreenStreamPaused && ReferenceEquals(native.Worker, worker) && worker.IsReady &&
             native.Request is { Enabled: true } && capture.TargetVersion == profile.TargetGeneration &&
             viewer.SupportedVideoCodecs.HasFlag(RemoteVideoCodecs.H264AnnexB))
         {
-            long now = Environment.TickCount64;
+            long now = VideoFeedbackClock.NowMilliseconds;
             bool udp = extended && lowLatencyVideo.CanSendVideo;
             if (udp != native.DatagramBase)
             {
@@ -150,18 +150,18 @@ internal sealed partial class RemoteHostServer
                         else
                         {
                             byte[] payload = NativeDetailSessionProtocol.EncodeBase(frame.Manifest, baseFrame);
-                            native.Link.RecordSent(frame.Manifest.Context, frame.Manifest.Sequence, payload.Length + 25, Environment.TickCount64);
+                            native.Link.RecordSent(frame.Manifest.Context, frame.Manifest.Sequence, payload.Length + 25, VideoFeedbackClock.NowMilliseconds);
                             await Protocol.WriteMessageAsync(stream, MessageType.NativeVideoFrame, payload, session, priority.Lock, sendToken).ConfigureAwait(false);
                         }
                         sentManifest = frame.Manifest; frames++;
                     }, token).ConfigureAwait(false);
                 if (!admitted) break;
             }
-            now = Environment.TickCount64;
+            now = VideoFeedbackClock.NowMilliseconds;
             if (native.Interacting || native.Request?.Context != sentManifest?.Context)
             { queue.Clear(); pendingChunk = null; pendingHeader = null; }
             while (worker.TryTakeTransfer(out DetailTransfer? transfer))
-                if (transfer is not null && !native.Interacting) queue.Enqueue(transfer, Environment.TickCount64);
+                if (transfer is not null && !native.Interacting) queue.Enqueue(transfer, VideoFeedbackClock.NowMilliseconds);
             long detailRate = native.DetailBitsPerSecond(now);
             worker.ObserveSendBacklog(queue.Count, queue.QueuedBytes, detailRate);
             if (sentManifest is not null && !priority.HasPendingControlWrite && !native.Interacting && detailRate > 0)
@@ -173,7 +173,7 @@ internal sealed partial class RemoteHostServer
                     sentManifest[held.Tile] != held.Version || worker.LatestManifest is not { } current ||
                     current.Context != held.Context || current[held.Tile] != held.Version))
                 { pendingChunk = null; pendingHeader = null; queue.Clear(); }
-                byte[]? chunk = pendingChunk ?? queue.TryTake(Environment.TickCount64, detailRate,
+                byte[]? chunk = pendingChunk ?? queue.TryTake(VideoFeedbackClock.NowMilliseconds, detailRate,
                     priority.HasPendingControlWrite, native.Interacting, 0,
                     transfer => native.Request?.Context == transfer.Context && sentManifest.Context == transfer.Context &&
                         sentManifest.Sequence >= transfer.ReferenceSequence && sentManifest[transfer.Tile] == transfer.Version &&
@@ -189,11 +189,11 @@ internal sealed partial class RemoteHostServer
                     DetailContext chunkContext = pendingHeader.Context;
                     bool MayWrite() => !priority.HasPendingControlWrite && !native.Interacting && native.DatagramBase == udp &&
                         native.Request?.Context == chunkContext &&
-                        native.DetailBitsPerSecond(Environment.TickCount64, chunk.Length + DetailWire.OuterRecordBytes) > requiredRate;
+                        native.DetailBitsPerSecond(VideoFeedbackClock.NowMilliseconds, chunk.Length + DetailWire.OuterRecordBytes) > requiredRate;
                     bool accepted = udp
                         ? native.TryWriteUdpChunk(stream, chunk, session, priority.Lock, MayWrite, token)
                         : await Protocol.TryWriteNativeChunkAsync(stream, chunk, session, priority.Lock, MayWrite,
-                            () => native.Link.RecordSent(sentManifest.Context, sentManifest.Sequence, chunk.Length + 25, Environment.TickCount64, isBase: false),
+                            () => native.Link.RecordSent(sentManifest.Context, sentManifest.Sequence, chunk.Length + 25, VideoFeedbackClock.NowMilliseconds, isBase: false),
                             token).ConfigureAwait(false);
                     if (accepted)
                     { chunks++; pendingChunk = null; pendingHeader = null; }
