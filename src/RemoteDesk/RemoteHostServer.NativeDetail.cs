@@ -56,6 +56,48 @@ internal sealed partial class RemoteHostServer
                 NativeDetailSessionProtocol.EncodeOffer(offer), session, priority.Lock, token).ConfigureAwait(false);
     }
 
+    internal static bool CanSendHandoffFrame(int generation, int sourceGeneration, bool paused, bool desktopAvailable,
+        bool startupComplete, TimeSpan age) => generation == sourceGeneration && !paused && desktopAvailable &&
+        !startupComplete && age >= TimeSpan.Zero && age <= TimeSpan.FromMilliseconds(100);
+
+    private static async Task SendDuringH264StartupAsync(Task startup, NetworkStream stream, SecureSession session,
+        SessionWritePriority priority, CaptureSessionState capture, CaptureTargetPublicationCoordinator publication,
+        ViewerSessionState viewer, NativeDetailCaptureWorker worker, int generation, int codecVersion,
+        LowLatencyVideoHostTransport transport, CancellationToken token)
+    {
+        // Reuse only fresh independent frames from this exact display. Both
+        // transports retain their normal admission and congestion controls.
+        if (worker.Profile.TargetGeneration != generation) return;
+        while (!startup.IsCompleted && !token.IsCancellationRequested && worker.IsReady &&
+            viewer.NativeDetails?.HandoffWorker == worker && !viewer.ScreenStreamPaused &&
+            IsH264SelectionCurrent(capture, viewer, generation, codecVersion))
+        {
+            if (worker.TakeLatest() is not { } frame)
+            {
+                await worker.WaitForFrameAsync(10, token).ConfigureAwait(false);
+                continue;
+            }
+            if (priority.HasPendingControlWrite) continue;
+            if (!capture.IsTargetAvailable || !WindowsInteractiveDesktopProbe.InspectCurrent().IsAvailable) break;
+            var video = frame.Video;
+            var size = video.OutputSize;
+            const RemoteFrameFlags flags = RemoteFrameFlags.KeyFrame | RemoteFrameFlags.CodecConfig;
+            double encode = Stopwatch.GetElapsedTime(video.SubmittedAtTimestamp, video.CompletedAtTimestamp).TotalMilliseconds;
+            if (!await publication.AdmitFrameIfCurrentAsync(generation, capture.IsCurrentTargetGeneration, async sendToken =>
+            {
+                if (viewer.NativeDetails?.HandoffWorker != worker || viewer.VideoCodecVersion != codecVersion ||
+                    !CanSendHandoffFrame(capture.TargetVersion, worker.Profile.TargetGeneration, viewer.ScreenStreamPaused,
+                        capture.IsTargetAvailable, startup.IsCompleted, Stopwatch.GetElapsedTime(frame.CapturedAt))) return;
+                if (transport.CanSendVideo)
+                    transport.TryQueueVideoFrame(size.Width, size.Height, RemoteFrameEncoding.H264AnnexB,
+                        flags, 0, encode, video.AnnexBBytes, allowLatencyBudgetDrop: true);
+                else
+                    await WriteReliableH264Async(stream, viewer, size.Width, size.Height, flags, 0, encode,
+                        video.AnnexBBytes, session, priority.Lock, sendToken).ConfigureAwait(false);
+            }, token).ConfigureAwait(false)) break;
+        }
+    }
+
     private static async Task RunNativeCaptureLoopAsync(NetworkStream stream, SecureSession session,
         SessionWritePriority priority, CaptureSessionState capture,
         CaptureTargetPublicationCoordinator publication, ViewerSessionState viewer,
@@ -79,7 +121,7 @@ internal sealed partial class RemoteHostServer
         int frames = 0, chunks = 0;
         log($"原生补清已接入：GPU 同源采集 / 硬编 {profile.OutputSize.Width}×{profile.OutputSize.Height}，接收反馈限速。");
         while (!token.IsCancellationRequested && !viewer.ScreenStreamPaused && ReferenceEquals(native.Worker, worker) && worker.IsReady &&
-            native.Request is { Enabled: true } && capture.TargetVersion == profile.TargetGeneration &&
+            native.Request is { Enabled: true } && native.MayStart && capture.TargetVersion == profile.TargetGeneration &&
             viewer.SupportedVideoCodecs.HasFlag(RemoteVideoCodecs.H264AnnexB))
         {
             long now = VideoFeedbackClock.NowMilliseconds;

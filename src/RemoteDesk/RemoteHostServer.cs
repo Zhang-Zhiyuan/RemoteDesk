@@ -2424,7 +2424,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                     viewerState.Capabilities);
             await ConfigureNativeCaptureAsync(stream, session, writePriority, captureState,
                 viewerState, scalePercent, effectiveFramesPerSecond, codecs, cancellationToken);
-            if (viewerState.NativeDetails is { Request.Enabled: true, Worker: { IsReady: true } nativeWorker } &&
+            if (viewerState.NativeDetails is { Request.Enabled: true, MayStart: true, Worker: { IsReady: true } nativeWorker } &&
                 nativeWorker.Profile.TargetGeneration == targetVersion &&
                 codecs.HasFlag(RemoteVideoCodecs.H264AnnexB))
             {
@@ -3520,6 +3520,16 @@ internal sealed partial class RemoteHostServer : IDisposable
         try
         {
             captureLog("正在启动 H.264 编码，首帧直接使用 H.264。");
+            if (viewerState.NativeDetails is { HandoffWorker: { } retained } native)
+            {
+                try
+                {
+                    await SendDuringH264StartupAsync(startupTask, stream, session, writePriority,
+                        captureState, captureTargetPublicationCoordinator, viewerState, retained,
+                        snapshot.Version, sourceCodecVersion, lowLatencyVideo, cancellationToken).ConfigureAwait(false);
+                }
+                finally { native.EndHandoff(retained); }
+            }
             start = await startupTask.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -3537,16 +3547,13 @@ internal sealed partial class RemoteHostServer : IDisposable
         catch
         {
             startupCancellation.Cancel();
-            if (!startupTask.IsCompleted)
+            // A send can fail while the first FFmpeg frame becomes available.
+            // No ordinary capture loop will take ownership in that case.
+            try
             {
-                try
-                {
-                    await startupTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                }
+                (await startupTask.ConfigureAwait(false)).Capture?.Dispose();
             }
+            catch (OperationCanceledException) { }
 
             throw;
         }

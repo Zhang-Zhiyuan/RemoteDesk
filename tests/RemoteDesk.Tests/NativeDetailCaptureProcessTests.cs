@@ -13,6 +13,22 @@ public sealed class NativeDetailCaptureProcessTests
     private static readonly DetailContext Context = new(1, 1, 3840, 2160);
 
     [Theory]
+    [InlineData(7, false, true, false, 0, true)]
+    [InlineData(7, false, true, false, 100, true)]
+    [InlineData(8, false, true, false, 20, false)]
+    [InlineData(7, true, true, false, 20, false)]
+    [InlineData(7, false, false, false, 20, false)]
+    [InlineData(7, false, true, true, 20, false)]
+    [InlineData(7, false, true, false, 101, false)]
+    [InlineData(7, false, true, false, -1, false)]
+    public void HandoffAcceptsOnlyLiveFramesUntilReplacementIsReady(int generation, bool paused,
+        bool available, bool started, int ageMs, bool expected)
+    {
+        Assert.Equal(expected, RemoteHostServer.CanSendHandoffFrame(generation, 7, paused, available,
+            started, TimeSpan.FromMilliseconds(ageMs)));
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(7)]
     [InlineData(14)]
