@@ -438,15 +438,26 @@ public final class AndroidLowLatencyVideoTransportTest {
         InetAddress loopback = InetAddress.getLoopbackAddress();
         CountDownLatch readyEntered = new CountDownLatch(1);
         CountDownLatch releaseReady = new CountDownLatch(1);
+        // This test measures close while Ready is blocked. Keep real probe
+        // retries, but prevent the independent bind/Ready timers from closing
+        // the route first when the test worker is descheduled during setup.
+        long setupStart = System.nanoTime();
+        AndroidLowLatencyVideoTransport.Clock setupClock =
+            () -> 1L + (System.nanoTime() - setupStart) / 10;
+        AtomicReference<String> failure = new AtomicReference<>();
         AndroidLowLatencyVideoTransport.Host host =
             new AndroidLowLatencyVideoTransport.Host(
+                new DatagramSocket(0, loopback),
                 loopback,
                 FEATURES,
                 payload -> true,
-                reason -> { },
-                input -> true);
+                failure::set,
+                input -> true,
+                null,
+                setupClock);
         AndroidLowLatencyVideoTransport.Viewer viewer =
             new AndroidLowLatencyVideoTransport.Viewer(
+                new DatagramSocket(0, loopback),
                 loopback,
                 host.offerForTcp(),
                 FEATURES,
@@ -457,11 +468,15 @@ public final class AndroidLowLatencyVideoTransportTest {
                     }
                     return true;
                 },
-                reason -> { },
+                failure::set,
                 (kind, payload) -> { },
-                (sequence, elapsedNanos) -> { });
+                (sequence, elapsedNanos) -> { },
+                setupClock);
         try {
-            assertTrue(readyEntered.await(3, TimeUnit.SECONDS));
+            boolean ready = readyEntered.await(12, TimeUnit.SECONDS);
+            assertTrue("Ready not reached: host=" + host.state() + ", viewer=" + viewer.state()
+                + ", failure=" + failure.get(), ready);
+            assertEquals(AndroidLowLatencyVideoTransport.State.WAITING_FOR_BIND_ACK, viewer.state());
             long startedAt = System.nanoTime();
             viewer.close();
             long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
