@@ -2918,11 +2918,14 @@ public sealed class FfmpegDesktopH264CaptureTests
         Assert.True(process.DisposeCalled);
     }
 
-    [Fact]
-    public async Task StaticWgcSilenceStaysAliveButStillDetectsProcessExit()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task StaticWgcSilenceStaysAliveButStillDetectsProcessExit(int exitCode)
     {
         var process = FakeFfmpegProcess.Streaming(
             [BuildProbeStream(0xD7)]);
+        process.ReportedExitCode = exitCode;
         FfmpegDesktopH264CaptureOptions options =
             CreateGraphicsCaptureOptions(
                 new Rectangle(0, 0, 3840, 2160),
@@ -2954,6 +2957,7 @@ public sealed class FfmpegDesktopH264CaptureTests
             TimeSpan.FromSeconds(2));
 
         Assert.False(capture.IsRunning);
+        Assert.Equal($"FFmpeg 提前结束（退出码 {exitCode}）", capture.RuntimeStopSummary);
         Assert.Contains(
             "process stopped",
             capture.FailureDetail,
@@ -3764,7 +3768,8 @@ public sealed class FfmpegDesktopH264CaptureTests
 
         public bool HasExited => _hasExited;
 
-        public int? ExitCode => _hasExited ? 1 : null;
+        public int ReportedExitCode { get; set; } = 1;
+        public int? ExitCode => _hasExited ? ReportedExitCode : null;
 
         public bool KillCalled { get; private set; }
 

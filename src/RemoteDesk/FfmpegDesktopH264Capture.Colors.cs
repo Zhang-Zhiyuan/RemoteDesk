@@ -7,21 +7,86 @@ namespace RemoteDesk;
 
 internal sealed partial class FfmpegDesktopH264Capture
 {
-    private static readonly ConcurrentDictionary<(string Path, int Adapter, Size Source, Size Output),
-        Lazy<Task<SdrVideoColorSpace?>>> DesktopColorMeasurements = new();
+    private static readonly DesktopColorCache DesktopColors = new(MeasureColorAsync);
+
+    internal static Task PrepareFallbackColorsAsync(FfmpegDesktopH264CaptureOptions options,
+        CancellationToken cancellationToken) =>
+        DesktopColors.PrepareAsync(options, static () => FfmpegH264Decoder.AvailablePaths, cancellationToken);
 
     // scale_d3d11 does not expose range/matrix controls. Sample the selected
     // adapter and filter using synthetic red, before tagging the encoded SPS.
     // This never captures the monitor and runs once for a capture geometry.
-    private static async Task<SdrVideoColorSpace?> GetDesktopDuplicationColorsAsync(string path,
-        WindowsDesktopDuplicationTarget target, Size output, CancellationToken cancellationToken)
+    internal sealed class DesktopColorCache(
+        Func<string, int, Size, Size, Task<SdrVideoColorSpace?>> measure)
     {
-        var key = (path, target.AdapterIndex, target.Bounds.Size, output);
-        var measurement = DesktopColorMeasurements.GetOrAdd(key, static k =>
-            new Lazy<Task<SdrVideoColorSpace?>>(() => MeasureColorAsync(k.Path, k.Adapter, k.Source, k.Output)));
-        var color = await measurement.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
-        if (color is null) DesktopColorMeasurements.TryRemove(new(key, measurement));
-        return color;
+        private readonly ConcurrentDictionary<(string Path, int Adapter, Size Source, Size Output),
+            Lazy<Task<SdrVideoColorSpace?>>> _measurements = new();
+
+        internal async Task<SdrVideoColorSpace?> GetAsync(string path, WindowsDesktopDuplicationTarget target,
+            Size output, CancellationToken cancellationToken)
+        {
+            var key = (path, target.AdapterIndex, target.Bounds.Size, output);
+            var measurement = _measurements.GetOrAdd(key, static (k, probe) =>
+                new Lazy<Task<SdrVideoColorSpace?>>(() => probe(k.Path, k.Adapter, k.Source, k.Output)), measure);
+            try
+            {
+                var color = await measurement.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (color is null) _measurements.TryRemove(new(key, measurement));
+                return color;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // One cancelled caller must not discard another session's in-flight probe.
+                throw;
+            }
+            catch
+            {
+                _measurements.TryRemove(new(key, measurement));
+                throw;
+            }
+        }
+
+        internal bool HasResult(string path, WindowsDesktopDuplicationTarget target, Size output)
+        {
+            var key = (path, target.AdapterIndex, target.Bounds.Size, output);
+            // Do not trigger or block on a lazy probe just to order candidates.
+            return _measurements.TryGetValue(key, out var value) && value.IsValueCreated &&
+                value.Value.IsCompletedSuccessfully && value.Value.Result is not null;
+        }
+
+        // Run only the bounded synthetic filter test, never a second capture or
+        // encoder. If DDA is needed concurrently it awaits the same measurement.
+        internal Task PrepareAsync(FfmpegDesktopH264CaptureOptions options,
+            Func<IReadOnlyList<string>> paths, CancellationToken cancellationToken)
+        {
+            if (options.Backend != FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor ||
+                options.DesktopDuplicationTarget is not { CanCaptureWithoutRotation: true } target ||
+                target.Bounds != options.TargetBounds || cancellationToken.IsCancellationRequested)
+                return Task.CompletedTask;
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    if (cancellationToken.IsCancellationRequested) return;
+                    var candidates = GetStartupPaths(options.ForDesktopDuplication(), paths(), this);
+                    // The companion and the system FFmpeg may both expose
+                    // scale_d3d11 but only one can create this GPU's textures.
+                    // Bound speculation and never run two probes in parallel here.
+                    foreach (var path in candidates.Take(2))
+                    {
+                        if (cancellationToken.IsCancellationRequested) return;
+                        // Once started the shared measurement owns its 900ms timeout.
+                        if (await GetAsync(path, target, options.OutputSize, CancellationToken.None)
+                            .ConfigureAwait(false) is not null) return;
+                    }
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // Optional preparation cannot take down a working WGC stream.
+                    // A later DDA startup will retry failed probes normally.
+                }
+            });
+        }
     }
 
     private static async Task<SdrVideoColorSpace?> MeasureColorAsync(string path, int adapter, Size source, Size output)

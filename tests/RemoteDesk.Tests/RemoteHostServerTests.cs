@@ -2323,6 +2323,40 @@ public sealed class RemoteHostServerTests
             withoutDda.Select(attempt => attempt.Backend));
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void BackgroundDdaRecoveryMatchesColdStartupAfterSilentWgcFallback(int gopLength)
+    {
+        var bounds = new Rectangle(-3840, 0, 3840, 2160);
+        var wgc = new WindowsGraphicsCaptureTarget(0, 1, FfmpegDesktopH264Capture.NvidiaVendorId,
+            "NVIDIA", @"\\.\DISPLAY2", bounds, IsMonitorOwningAdapter: false);
+        var dda = new WindowsDesktopDuplicationTarget(2, 1, FfmpegDesktopH264Capture.AmdVendorId,
+            "AMD", wgc.DeviceName, bounds);
+        var source = new FfmpegDesktopH264CaptureOptions(
+            FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor, bounds, new Size(1920, 1080), 60,
+            GopLength: gopLength, BitrateFramesPerSecond: 30, GraphicsCaptureTarget: wgc,
+            DesktopDuplicationTarget: dda, AllowStaticFrameSilence: true,
+            DesktopDuplicationColors: SdrVideoColorSpace.NativeDesktop);
+        var attempts = RemoteHostServer.CreateHardwareH264StartupOptions(source, [wgc], 30);
+        var cold = Assert.Single(attempts, a => a.Backend == FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0);
+
+        // The GDI loop retains the original WGC options for its background probe.
+        // DDA must use its own adapter/output and must never inherit static silence.
+        var retry = source.ForDesktopDuplication();
+        Assert.Equal(cold, retry);
+        Assert.Equal(source with
+        {
+            Backend = FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0,
+            GraphicsCaptureTarget = null,
+            AllowStaticFrameSilence = false
+        }, retry);
+        Assert.True(source.AllowStaticFrameSilence);
+        var arguments = FfmpegDesktopH264Capture.BuildArguments(retry, FfmpegH264Encoder.MediaFoundation);
+        Assert.Contains("d3d11va=dda:2", arguments);
+        Assert.Contains(arguments, arg => arg.StartsWith("ddagrab=output_idx=1:", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void WgcRuntimeIsIsolatedFromDdaRecoveryAndCircuitState()
     {
@@ -2811,6 +2845,29 @@ public sealed class RemoteHostServerTests
         Assert.Throws<ArgumentOutOfRangeException>(
             () => RemoteHostServer
                 .CalculateH264RuntimeRestartDelay(0));
+    }
+
+    [Theory]
+    [InlineData(1, 50)]
+    [InlineData(2, 100)]
+    public void OnlySwitchingAwayFromFailedWgcSkipsRuntimeBackoff(int restartNumber, int delayMs)
+    {
+        Assert.Equal(TimeSpan.Zero, RemoteHostServer.CalculateH264RuntimeRestartDelay(
+            restartNumber, FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor));
+        Assert.Equal(TimeSpan.FromMilliseconds(delayMs), RemoteHostServer.CalculateH264RuntimeRestartDelay(
+            restartNumber, FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0));
+        Assert.Equal(TimeSpan.FromMilliseconds(delayMs), RemoteHostServer.CalculateH264RuntimeRestartDelay(
+            restartNumber, FfmpegDesktopCaptureBackend.GdiGrabBounds));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(RemoteHostServer.MaximumH264RuntimeRestarts + 1)]
+    public void ImmediateWgcFallbackStillRequiresAValidRestartNumber(int restartNumber)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => RemoteHostServer.CalculateH264RuntimeRestartDelay(
+            restartNumber, FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor));
     }
 
     [Fact]

@@ -305,17 +305,7 @@ internal sealed partial class RemoteHostServer : IDisposable
 
                 if (desktopDuplicationTarget is not null)
                 {
-                    attempts.Add(
-                        options with
-                        {
-                            Backend =
-                                FfmpegDesktopCaptureBackend
-                                    .DesktopDuplicationOutput0,
-                            GraphicsCaptureTarget = null,
-                            DesktopDuplicationTarget =
-                                desktopDuplicationTarget,
-                            AllowStaticFrameSilence = false
-                        });
+                    attempts.Add(options.ForDesktopDuplication());
                 }
 
                 break;
@@ -324,14 +314,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                 .DesktopDuplicationOutput0:
                 if (desktopDuplicationTarget is not null)
                 {
-                    attempts.Add(
-                        options with
-                        {
-                            GraphicsCaptureTarget = null,
-                            DesktopDuplicationTarget =
-                                desktopDuplicationTarget,
-                            AllowStaticFrameSilence = false
-                        });
+                    attempts.Add(options.ForDesktopDuplication());
                 }
                 break;
 
@@ -2301,7 +2284,9 @@ internal sealed partial class RemoteHostServer : IDisposable
     private readonly record struct H264CaptureLoopResult(
         H264CaptureLoopExit Exit,
         TimeSpan ActiveDuration,
-        FfmpegDesktopCaptureBackend? FailedBackend = null);
+        FfmpegDesktopCaptureBackend? FailedBackend = null,
+        long FailedAt = 0,
+        string? StopSummary = null);
 
     internal readonly record struct DdaRecoveryProbeStart<TCapture>(
         TCapture? Capture,
@@ -2351,6 +2336,7 @@ internal sealed partial class RemoteHostServer : IDisposable
         long hardwareRetryAtMilliseconds =
             long.MaxValue;
         bool suppressWindowsGraphicsCapture = false;
+        H264CaptureLoopResult previousFailure = default;
         long ffmpegAvailabilityVersion = FfmpegH264Decoder.AvailabilityVersion;
         AdaptiveH264ResolutionController? resolutionController = null;
         int lastLoggedEffectiveFramesPerSecond = -1;
@@ -2472,6 +2458,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                 hardwareRetryAtMilliseconds =
                     long.MaxValue;
                 suppressWindowsGraphicsCapture = false;
+                previousFailure = default;
                 resolutionController = null;
             }
 
@@ -2510,8 +2497,10 @@ internal sealed partial class RemoteHostServer : IDisposable
                         interactionActivity,
                         desktopDuplicationCircuitBreaker,
                         suppressWindowsGraphicsCapture,
+                        previousFailure,
                         captureLog,
                         cancellationToken);
+                previousFailure = default;
                 H264CaptureLoopExit exit =
                     captureResult.Exit;
                 if (exit is H264CaptureLoopExit.SelectionChanged or H264CaptureLoopExit.ResolutionChanged)
@@ -2564,9 +2553,10 @@ internal sealed partial class RemoteHostServer : IDisposable
                         MaximumH264RuntimeRestarts)
                     {
                         runtimeRestartCount++;
+                        previousFailure = captureResult;
                         TimeSpan restartDelay =
                             CalculateH264RuntimeRestartDelay(
-                                runtimeRestartCount);
+                                runtimeRestartCount, captureResult.FailedBackend);
                         captureLog(
                             "Windows H.264 运行时中断，" +
                             $"将在 {restartDelay.TotalMilliseconds:0}ms 后" +
@@ -2693,7 +2683,7 @@ internal sealed partial class RemoteHostServer : IDisposable
     }
 
     internal static TimeSpan CalculateH264RuntimeRestartDelay(
-        int restartNumber)
+        int restartNumber, FfmpegDesktopCaptureBackend? failedBackend = null)
     {
         if (restartNumber is < 1 or > MaximumH264RuntimeRestarts)
         {
@@ -2701,6 +2691,10 @@ internal sealed partial class RemoteHostServer : IDisposable
                 nameof(restartNumber));
         }
 
+        // A failed WGC source is excluded on the next attempt. There is no
+        // same-backend retry to throttle. Keep the cap and all other backoffs.
+        if (ShouldSuppressWindowsGraphicsCaptureAfterRuntimeFailure(failedBackend))
+            return TimeSpan.Zero;
         return TimeSpan.FromMilliseconds(
             50 * (1 << (restartNumber - 1)));
     }
@@ -3389,9 +3383,11 @@ internal sealed partial class RemoteHostServer : IDisposable
             DesktopDuplicationCircuitBreaker
                 desktopDuplicationCircuitBreaker,
             bool suppressWindowsGraphicsCapture,
+            H264CaptureLoopResult previousFailure,
             Action<string> captureLog,
             CancellationToken cancellationToken)
     {
+        long startupBeganAt = Stopwatch.GetTimestamp();
         var snapshot = captureState.GetTargetSnapshot();
         ViewerVideoSelection sourceSelection =
             viewerState.GetVideoSelection();
@@ -3631,6 +3627,7 @@ internal sealed partial class RemoteHostServer : IDisposable
         {
             long activeRunStartedAt =
                 Stopwatch.GetTimestamp();
+            bool firstFramePending = true;
             bool stableDdaRunRecorded =
                 activeCapture.Backend !=
                     FfmpegDesktopCaptureBackend
@@ -3669,8 +3666,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                 "Windows 低延迟 H.264 已启用：" +
                 $"{activeCapture.BackendName} → {activeCapture.EncoderName}，" +
                 $"{outputSize.Width}x{outputSize.Height} @ " +
-                $"{activeSourceFramesPerSecond} FPS；FFmpeg " +
-                $"{activeCapture.ExecutablePath}；" +
+                $"{activeSourceFramesPerSecond} FPS；" +
                 (options.GopLength ==
                     FfmpegDesktopH264Capture.ShortGopLength
                         ? "严格 GOP2（IDR/P）、无 B 帧、无 lookahead、清晰关键帧 VBV。"
@@ -3681,11 +3677,12 @@ internal sealed partial class RemoteHostServer : IDisposable
                         fps,
                         activeSourceFramesPerSecond),
                     activeSourceFramesPerSecond);
-            var reliableFramePacer = new ReliableH264FramePacer(
+            ReliableH264FramePacer NewFramePacer() => new(
                 Math.Min(fps, activeSourceFramesPerSecond),
                 enabled: options.GopLength == 1 && ShouldAdaptReliableH264Resolution(
                     adaptiveQuality, viewerState.Capabilities),
                 adaptiveRelay: adaptiveRelay);
+            var reliableFramePacer = NewFramePacer();
             if (adaptiveRelay)
                 captureLog($"中继自适应发送已启用，起始 {reliableFramePacer.FramesPerSecond} FPS，最高 {Math.Min(fps, activeSourceFramesPerSecond)} FPS。");
             if (interactiveFrameController.CanBoost)
@@ -3826,14 +3823,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                         ddaProbeExecutionCancellation.Token;
                     CancellationToken probeLifetimeToken =
                         ddaProbeLifetimeCancellation.Token;
-                    FfmpegDesktopH264CaptureOptions
-                        ddaRecoveryOptions = options with
-                        {
-                            Backend =
-                                FfmpegDesktopCaptureBackend
-                                    .DesktopDuplicationOutput0,
-                            GraphicsCaptureTarget = null
-                        };
+                    var ddaRecoveryOptions = options.ForDesktopDuplication();
                     ddaRecoveryProbeTask =
                         CompleteDdaRecoveryProbeAsync<
                             FfmpegDesktopH264Capture,
@@ -3927,6 +3917,10 @@ internal sealed partial class RemoteHostServer : IDisposable
                         activeCapture = recoveredCapture;
                         activeSourceFramesPerSecond =
                             recoveredCapture.FramesPerSecond;
+                        // The temporary GDI source can be capped at 30 Hz.
+                        // Rebuild its clock for the restored GPU source, but
+                        // preserve connection-level send credit and sequence.
+                        reliableFramePacer = NewFramePacer();
                         activeRunStartedAt =
                             Stopwatch.GetTimestamp();
                         stableDdaRunRecorded = false;
@@ -4041,13 +4035,9 @@ internal sealed partial class RemoteHostServer : IDisposable
                                 activeRunStartedAt));
                     }
 
-                    string detail = string.IsNullOrWhiteSpace(
-                        activeCapture.FailureDetail)
-                            ? "ffmpeg 捕获进程已停止或画面输出超时。"
-                            : activeCapture.FailureDetail;
                     captureLog(
                         "Windows H.264 硬编码中断，正在恢复 H.264：" +
-                        detail);
+                        activeCapture.RuntimeStopSummary);
                     return CreateH264RuntimeFailureResult(
                         activeCapture,
                         activeRunStartedAt,
@@ -4334,6 +4324,23 @@ internal sealed partial class RemoteHostServer : IDisposable
                     Volatile.Write(ref deliveredKeyFrameRequestVersion, requestAtFrameAdmission);
                 awaitingRecoveryHandoff = false;
 
+                if (firstFramePending)
+                {
+                    firstFramePending = false;
+                    if (previousFailure.FailedAt != 0)
+                    {
+                        long sentAt = Stopwatch.GetTimestamp();
+                        captureLog(
+                            $"H.264 恢复首帧已{(queuedForUdp ? "入队" : "发出")}，{previousFailure.StopSummary}，" +
+                            $"{previousFailure.FailedBackend} → {activeCapture.BackendName}，" +
+                            $"中断后总计 {Stopwatch.GetElapsedTime(previousFailure.FailedAt, sentAt).TotalMilliseconds:F0}ms，" +
+                            $"重启前 {Stopwatch.GetElapsedTime(previousFailure.FailedAt, startupBeganAt).TotalMilliseconds:F0}ms，" +
+                            $"启动 {Stopwatch.GetElapsedTime(startupBeganAt, activeRunStartedAt).TotalMilliseconds:F0}ms。");
+                    }
+                    if (activeCapture.Backend == FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor)
+                        _ = FfmpegDesktopH264Capture.PrepareFallbackColorsAsync(options, captureSelectionCancellation.Token);
+                }
+
                 double sendMilliseconds =
                     Stopwatch.GetElapsedTime(
                         sendStartedAt).TotalMilliseconds;
@@ -4598,7 +4605,9 @@ internal sealed partial class RemoteHostServer : IDisposable
         return new H264CaptureLoopResult(
             H264CaptureLoopExit.RuntimeFailed,
             activeDuration,
-            capture.Backend);
+            capture.Backend,
+            Stopwatch.GetTimestamp(),
+            capture.RuntimeStopSummary);
     }
 
     internal static bool SupportsSecureDesktopJpegRecovery(

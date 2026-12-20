@@ -34,7 +34,17 @@ internal sealed record FfmpegDesktopH264CaptureOptions(
     WindowsGraphicsCaptureTarget? GraphicsCaptureTarget = null,
     WindowsDesktopDuplicationTarget? DesktopDuplicationTarget = null,
     bool AllowStaticFrameSilence = false,
-    SdrVideoColorSpace? DesktopDuplicationColors = null);
+    SdrVideoColorSpace? DesktopDuplicationColors = null)
+{
+    // WGC can wait forever for changes. DDA must retain its stall watchdog
+    // whether selected at startup or after a background recovery probe.
+    internal FfmpegDesktopH264CaptureOptions ForDesktopDuplication() => this with
+    {
+        Backend = FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0,
+        GraphicsCaptureTarget = null,
+        AllowStaticFrameSilence = false
+    };
+}
 
 internal sealed class FfmpegDesktopH264Frame : IDisposable
 {
@@ -457,6 +467,7 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
     private readonly long _processStartedAt;
 
     private string _failureReason = string.Empty;
+    private int? _observedExitCode;
     private string _stderrTail = string.Empty;
     private long _lastFrameAt;
     private long _lastRtpFrameAt;
@@ -624,7 +635,7 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
             if (options.Backend == FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0 &&
                 options.DesktopDuplicationTarget is { } dda)
             {
-                options = options with { DesktopDuplicationColors = await GetDesktopDuplicationColorsAsync(
+                options = options with { DesktopDuplicationColors = await DesktopColors.GetAsync(
                     ffmpegPath, dda, options.OutputSize, cancellationToken).ConfigureAwait(false) };
             }
             if (options.Backend ==
@@ -679,27 +690,34 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
     }
 
     internal static IReadOnlyList<string> GetStartupPaths(
-        FfmpegDesktopH264CaptureOptions options, IReadOnlyList<string> paths)
+        FfmpegDesktopH264CaptureOptions options, IReadOnlyList<string> paths, DesktopColorCache? colors = null)
     {
         // Different builds can expose the same filters but fail to create
         // D3D textures on the same adapter. Reuse a proven build across size
         // changes. Never add a cached executable back to the discovery list.
         if (paths.Count < 2 || options.Backend != FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0 ||
-            options.DesktopDuplicationTarget is null ||
-            ReadEncoderPreference(options.Backend) is not { } preferred ||
-            preferred.Options.DesktopDuplicationTarget != options.DesktopDuplicationTarget)
+            options.DesktopDuplicationTarget is not { } target)
             return paths;
 
+        // A real encoded frame is stronger evidence than the filter test.
+        // Without one, prefer an already measured path for this exact geometry.
+        var preferred = ReadEncoderPreference(options.Backend);
+        int measured = -1;
         for (int i = 0; i < paths.Count; i++)
         {
-            if (!PathsEqual(paths[i], preferred.ExecutablePath)) continue;
-            if (i == 0) return paths;
-            var ordered = paths.ToArray();
-            Array.Copy(ordered, 0, ordered, 1, i);
-            ordered[0] = paths[i];
-            return ordered;
+            if (preferred?.Options.DesktopDuplicationTarget == target && PathsEqual(paths[i], preferred.ExecutablePath))
+            {
+                measured = i;
+                break;
+            }
+            if (measured < 0 && (colors ?? DesktopColors).HasResult(paths[i], target, options.OutputSize))
+                measured = i;
         }
-        return paths;
+        if (measured <= 0) return paths;
+        var ordered = paths.ToArray();
+        Array.Copy(ordered, 0, ordered, 1, measured);
+        ordered[0] = paths[measured];
+        return ordered;
     }
 
     internal static Task<FfmpegDesktopH264CaptureStartResult> TryStartAsync(
@@ -2869,11 +2887,29 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
         }
     }
 
+    // Only expose fixed categories and the exit code observed before cleanup.
+    // The full stderr tail can contain filesystem paths or driver diagnostics.
+    internal string RuntimeStopSummary
+    {
+        get
+        {
+            lock (_failureLock)
+            {
+                if (_observedExitCode is int code) return $"FFmpeg 提前结束（退出码 {code}）";
+                if (_failureReason.Contains("stdout ended", StringComparison.Ordinal)) return "FFmpeg 输出提前结束";
+                if (_failureReason.Contains("output stalled", StringComparison.Ordinal)) return "FFmpeg 输出超时";
+                if (_failureReason.Contains("GOP", StringComparison.Ordinal)) return "编码帧序列异常";
+                return "H.264 采集或编码中断";
+            }
+        }
+    }
+
     private string FormatUnexpectedProcessStop(string prefix)
     {
-        return _process.ExitCode is int exitCode
-            ? $"{prefix} Exit code: {exitCode}."
-            : prefix;
+        if (_process.ExitCode is not int exitCode) return prefix;
+        lock (_failureLock)
+            if (string.IsNullOrEmpty(_failureReason)) _observedExitCode = exitCode;
+        return $"{prefix} Exit code: {exitCode}.";
     }
 
     private void TryKillProcess()
