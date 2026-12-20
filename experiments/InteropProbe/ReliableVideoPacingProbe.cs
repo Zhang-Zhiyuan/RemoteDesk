@@ -104,12 +104,13 @@ internal static class ReliableVideoPacingProbe
                 }
                 long producedAt = nextSourceAt + (now - nextSourceAt) / sourceInterval * sourceInterval;
                 nextSourceAt = producedAt + sourceInterval;
-                if (!pacer.ShouldSendFrame(now)) continue;
+                if (!pacer.TryBeginFrame(now)) continue;
                 BinaryPrimitives.WriteInt64LittleEndian(payload, producedAt);
                 BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(8), sent);
                 timings.Record(await Protocol.WriteVideoFrameMessageAsync(sender.GetStream(), 1920, 1080,
                     RemoteFrameEncoding.H264AnnexB, RemoteFrameFlags.KeyFrame | RemoteFrameFlags.CodecConfig,
                     0, 0, payload, writeSession, gate, token));
+                pacer.CommitFrame();
                 sent++;
                 TimeSpan elapsed = Stopwatch.GetElapsedTime(windowAt);
                 if (elapsed.TotalSeconds >= 1)

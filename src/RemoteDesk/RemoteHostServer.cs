@@ -3763,11 +3763,11 @@ internal sealed partial class RemoteHostServer : IDisposable
                 latestNetworkSnapshot = default;
             long inputDesktopCheckedAt = 0;
             using var tail = new StaticH264Tail();
-            void DeferTcpTail(FfmpegDesktopH264Frame candidate)
+            void DeferTcpTail(FfmpegDesktopH264Frame candidate, bool waitForCredit = false)
             {
                 if (StaticH264Tail.CanDefer(activeCapture.Backend, options.GopLength,
                         viewerState.Capabilities, lowLatencyVideo.CanSendVideo))
-                    tail.Defer(candidate);
+                    tail.Defer(candidate, waitForCredit ? viewerState.ReliableVideo.CreditAfterDenial() : default);
             }
 
             while (!cancellationToken.IsCancellationRequested)
@@ -4013,7 +4013,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                     (FfmpegDesktopH264Frame? readFrame,
                         bool selectionChanged) =
                         await ReadH264FrameUntilSelectionChangesAsync<FfmpegDesktopH264Frame>(
-                            ct => activeCapture.ReadLatestFrameAsync(tail.WaitMilliseconds, ct),
+                            ct => tail.ReadLatestAsync(activeCapture, ct),
                             captureSelectionCancellation.Token,
                             cancellationToken);
                     if (selectionChanged)
@@ -4196,7 +4196,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                 // when sustained socket backpressure proves the link is full.
                 // UDP and dependent reference chains retain their own policies.
                 if (!udpVideoActive &&
-                    !reliableFramePacer.ShouldSendFrame(Stopwatch.GetTimestamp(),
+                    !reliableFramePacer.TryBeginFrame(Stopwatch.GetTimestamp(),
                         recoveryRequested: awaitingRecoveryHandoff ||
                             viewerState.KeyFrameRequestVersion != Volatile.Read(ref deliveredKeyFrameRequestVersion)))
                 {
@@ -4283,13 +4283,15 @@ internal sealed partial class RemoteHostServer : IDisposable
                                     stream, viewerState, frame.Width, frame.Height, frame.Flags, 0, 0,
                                     frame.AnnexBBytes, session, writePriority.Lock, token,
                                     independentFrames: options.GopLength == 1,
-                                    highRateTrial: adaptiveRelay && reliableFramePacer.FramesPerSecond > 30);
+                                    highRateTrial: adaptiveRelay && reliableFramePacer.FramesPerSecond > 30,
+                                    retry: !udpVideoActive && reliableFramePacer.IsRetry);
                                 if (writeTimings is null)
                                 {
-                                    DeferTcpTail(frame);
-                                    rejectedByReceiverWindow++;
+                                    DeferTcpTail(frame, waitForCredit: true);
+                                    if (udpVideoActive || !reliableFramePacer.IsRetry) rejectedByReceiverWindow++;
                                     return;
                                 }
+                                if (!udpVideoActive) reliableFramePacer.CommitFrame();
                                 tcpWriteTimings.Record(writeTimings.Value);
                                 frameSent = true;
                             },
@@ -4471,7 +4473,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                     ? viewerState.ReliableVideo.TakeRelayRateSample(feedbackNow) : null;
                 if (resolutionController.Observe(metricsElapsed, actualFps,
                         tcpWriteTimings.AverageSocketWriteMilliseconds, megabitsPerSecond,
-                        reliableVideo: !lowLatencyVideo.IsRouteActive && tcpWriteTimings.Count == framesInWindow,
+                        reliableVideo: !lowLatencyVideo.CanSendVideo && tcpWriteTimings.Count == framesInWindow,
                         confirmedDeliveryBitsPerSecond: delivery.BitsPerSecond, receiverQueueDelayed: delivery.QueueDelayed,
                         rejectedByReceiverWindow: rejectedByReceiverWindow, receiver: receiver))
                 {
@@ -4485,7 +4487,7 @@ internal sealed partial class RemoteHostServer : IDisposable
 
                 if (reliableFramePacer.Observe(metricsElapsed, actualFps,
                         tcpWriteTimings.AverageSocketWriteMilliseconds,
-                        reliableVideo: !lowLatencyVideo.IsRouteActive && tcpWriteTimings.Count == framesInWindow,
+                        reliableVideo: !lowLatencyVideo.CanSendVideo && tcpWriteTimings.Count == framesInWindow,
                         feedback: receiver.GetValueOrDefault()))
                 {
                     captureLog($"TCP 视频发送档调整为 {reliableFramePacer.FramesPerSecond} FPS：" +

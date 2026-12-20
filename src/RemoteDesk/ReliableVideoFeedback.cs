@@ -90,6 +90,8 @@ internal sealed class ReliableVideoSendWindow
     private double _deliveryFloor = double.PositiveInfinity;
     private int _deliverySamples;
     private long _lastAgedDrop = -1;
+    private long _ackedAtDenial;
+    private CancellationTokenSource? _creditSignal;
     private int _rateReceipts, _rateRejected;
     private double _peakRtt, _peakQueue;
 
@@ -129,7 +131,20 @@ internal sealed class ReliableVideoSendWindow
     internal long DroppedFrames { get { lock (_gate) return _dropped; } }
     internal double LastRoundTripMilliseconds { get { lock (_gate) return _lastRtt; } }
 
-    internal bool TryReserve(int bytes, long now, out long sequence, bool highRateTrial = false)
+    // A quiet WGC desktop has no new frames to wake the capture loop. Arm a
+    // one-shot wake only after a denial, accounting for a receipt that raced
+    // registration. Receipt progress is a hint, never a grant of credit.
+    internal CancellationToken CreditAfterDenial()
+    {
+        lock (_gate)
+        {
+            if (_ackedBytes != _ackedAtDenial) return new CancellationToken(true);
+            return (_creditSignal ??= new CancellationTokenSource()).Token;
+        }
+    }
+
+    internal bool TryReserve(int bytes, long now, out long sequence, bool highRateTrial = false,
+        bool retry = false)
     {
         if (bytes <= 0 || now < 0) throw new ArgumentOutOfRangeException(nameof(bytes));
         lock (_gate)
@@ -157,13 +172,21 @@ internal sealed class ReliableVideoSendWindow
             // credit boundary, but never the hard byte/count bounds. Rounding
             // credit down to one whole frame can otherwise halve throughput.
             // One oversized keyframe may pass an empty window only.
-            if (trialFull || _pending.Count >= MaximumFrames ||
+            // Use a spare source frame to fill a missed slot only if the
+            // receipt actually relieved pressure. On a saturated link, first
+            // drain the backlog instead of advancing the next send into it.
+            bool retryBacklog = retry && _pending.Count > 0 &&
+                _lastRtt > _minimumRtt + QueueBudgetMilliseconds;
+            if (trialFull || retryBacklog || _pending.Count >= MaximumFrames ||
                 (_minimumRtt == double.MaxValue && _pending.Count >= 2) || (_pending.Count > 0 &&
                 (aged || paced || bytes > _windowBytes || _sentBytes - _ackedBytes >= _windowBytes ||
                  _sentBytes - _ackedBytes + (long)bytes > MaximumWindowBytes)))
             {
                 _dropped++;
-                _rateRejected++;
+                _ackedAtDenial = _ackedBytes;
+                // Replacements in one target period count as a single lost
+                // opportunity for congestion control, even on a faster source.
+                if (!retry) _rateRejected++;
                 _deliveryFloor = 0;
                 if (aged) _lastAgedDrop = now;
                 return false;
@@ -179,6 +202,7 @@ internal sealed class ReliableVideoSendWindow
 
     internal bool Observe(ReliableVideoReceipt receipt, long now)
     {
+        CancellationTokenSource? signal;
         lock (_gate)
         {
             if (now < _lastAckAt || receipt.Sequence <= 0 || receipt.WireBytes <= _ackedBytes ||
@@ -227,7 +251,12 @@ internal sealed class ReliableVideoSendWindow
                 _windowBytes = Math.Min(MaximumWindowBytes, _windowBytes + Math.Min(exact.Bytes, confirmedBytes * .5));
             _ackedBytes = receipt.WireBytes; _lastAckAt = now;
             while (_pending.TryPeek(out var item) && item.TotalBytes <= _ackedBytes) _pending.Dequeue();
-            return true;
+            signal = _creditSignal;
+            _creditSignal = null;
         }
+        // No callback runs under the send-window lock. The linked reader owns
+        // its registration and may still be attaching it when this is fired.
+        signal?.Cancel();
+        return true;
     }
 }

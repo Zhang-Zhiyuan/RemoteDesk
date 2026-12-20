@@ -6,6 +6,7 @@ namespace RemoteDesk;
 internal sealed class StaticH264Tail : IDisposable
 {
     private FfmpegDesktopH264Frame? _pending;
+    private CancellationToken _credit;
     private int _retryDelay;
     internal bool Retrying { get; private set; }
     internal int WaitMilliseconds => _pending is null ? Timeout.Infinite : _retryDelay;
@@ -36,16 +37,50 @@ internal sealed class StaticH264Tail : IDisposable
             controller.ShouldTransmitFrame(producedAt, lastInputAt, udpVideoActive);
     }
 
-    internal void Defer(FfmpegDesktopH264Frame frame)
+    internal void Defer(FfmpegDesktopH264Frame frame, CancellationToken credit = default)
     {
         _pending = frame;
+        _credit = credit;
         _retryDelay = Retrying ? Math.Min(250, _retryDelay * 2) : 50;
+    }
+
+    internal ValueTask<FfmpegDesktopH264Frame?> ReadLatestAsync(
+        FfmpegDesktopH264Capture capture, CancellationToken ct) =>
+        _credit.CanBeCanceled
+            ? ReadWithCreditAsync(capture.ReadLatestFrameAsync, ct)
+            : capture.ReadLatestFrameAsync(WaitMilliseconds, ct);
+
+    // Only a rejected TCP reservation can wake this wait. Keep one mailbox
+    // reader so a late read cannot consume a new surface after an ACK wins.
+    internal async ValueTask<FfmpegDesktopH264Frame?> ReadWithCreditAsync(
+        Func<int, CancellationToken, ValueTask<FfmpegDesktopH264Frame?>> read, CancellationToken ct)
+    {
+        var credit = _credit;
+        ct.ThrowIfCancellationRequested();
+        FfmpegDesktopH264Frame? fresh;
+        if (credit.IsCancellationRequested)
+            fresh = await read(0, ct).ConfigureAwait(false);
+        else
+        {
+            using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct, credit);
+            try { fresh = await read(WaitMilliseconds, wake.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (credit.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                // The ACK and a newer surface may have arrived together.
+                fresh = await read(0, ct).ConfigureAwait(false);
+            }
+        }
+
+        if (!ct.IsCancellationRequested) return fresh;
+        fresh?.Dispose();
+        throw new OperationCanceledException(ct);
     }
 
     internal FfmpegDesktopH264Frame? Select(FfmpegDesktopH264Frame? fresh, bool running)
     {
         var pending = _pending;
         _pending = null;
+        _credit = default;
         Retrying = pending != null && fresh == null && running;
         if (Retrying) return pending;
         pending?.Dispose();
@@ -56,6 +91,7 @@ internal sealed class StaticH264Tail : IDisposable
     {
         _pending?.Dispose();
         _pending = null;
+        _credit = default;
         Retrying = false;
     }
 

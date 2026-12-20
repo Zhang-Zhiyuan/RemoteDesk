@@ -8,6 +8,107 @@ public sealed class StaticH264RecoveryTests
     private const RemoteDeviceCapabilities DirectViewer = RemoteDeviceCapabilities.ReliableVideoFeedback |
         RemoteDeviceCapabilities.LowLatencyUdpVideo | RemoteDeviceCapabilities.UdpVideoCongestionFeedback;
 
+    private static FfmpegDesktopH264Frame Frame(long stamp) => new(64, 64,
+        RemoteFrameFlags.KeyFrame | RemoteFrameFlags.CodecConfig, H264FrameBufferLease.Wrap([1]), stamp);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreditBeforeOrDuringWaitRetriesTheQuietTailOnlyOnce(bool alreadyAvailable)
+    {
+        using var selection = new CancellationTokenSource();
+        using var credit = new CancellationTokenSource();
+        using var tail = new StaticH264Tail();
+        var last = Frame(1);
+        tail.Defer(last, credit.Token);
+        var delays = new List<int>();
+        async ValueTask<FfmpegDesktopH264Frame?> Read(int delay, CancellationToken token)
+        {
+            delays.Add(delay);
+            if (delay != 0) await Task.Delay(Timeout.Infinite, token);
+            else Assert.Equal(selection.Token, token);
+            return null;
+        }
+        if (alreadyAvailable) credit.Cancel();
+        var pending = tail.ReadWithCreditAsync(Read, selection.Token).AsTask();
+        if (!alreadyAvailable) credit.Cancel();
+        var fresh = await pending.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(alreadyAvailable ? new[] { 0 } : new[] { 50, 0 }, delays);
+        Assert.False(selection.IsCancellationRequested);
+        Assert.Same(last, tail.Select(fresh, running: true));
+        using (tail.Own(last))
+        {
+            Assert.True(tail.Retrying);
+            tail.Defer(last); // A subsequent control write has no credit wake.
+        }
+        Assert.Equal(100, tail.WaitMilliseconds);
+        Assert.Null(await tail.ReadWithCreditAsync((delay, token) =>
+        {
+            Assert.Equal(100, delay);
+            Assert.False(token.IsCancellationRequested);
+            return ValueTask.FromResult<FfmpegDesktopH264Frame?>(null);
+        }, selection.Token));
+        Assert.Null(tail.Select(null, running: false));
+        Assert.True(last.IsDisposed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SurfaceRacingWithCreditAlwaysSupersedesTheDeferredFrame(bool mailboxReadCancelled)
+    {
+        using var credit = new CancellationTokenSource();
+        using var tail = new StaticH264Tail();
+        var last = Frame(1);
+        using var next = Frame(2);
+        tail.Defer(last, credit.Token);
+        int reads = 0;
+        ValueTask<FfmpegDesktopH264Frame?> Read(int delay, CancellationToken token)
+        {
+            reads++;
+            if (delay != 0)
+            {
+                credit.Cancel();
+                if (mailboxReadCancelled) token.ThrowIfCancellationRequested();
+            }
+            return ValueTask.FromResult<FfmpegDesktopH264Frame?>(next);
+        }
+        var fresh = await tail.ReadWithCreditAsync(Read, CancellationToken.None);
+        Assert.Same(next, tail.Select(fresh, running: true));
+        Assert.Equal(mailboxReadCancelled ? 2 : 1, reads);
+        Assert.True(last.IsDisposed);
+        Assert.False(next.IsDisposed);
+        Assert.False(tail.Retrying);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SelectionCancellationWinsOverCreditAndReleasesAnyRacingSurface(bool frameArrived)
+    {
+        using var selection = new CancellationTokenSource();
+        using var credit = new CancellationTokenSource();
+        using var tail = new StaticH264Tail();
+        var last = Frame(1);
+        var next = frameArrived ? Frame(2) : null;
+        tail.Defer(last, credit.Token);
+        ValueTask<FfmpegDesktopH264Frame?> Read(int delay, CancellationToken token)
+        {
+            Assert.NotEqual(0, delay);
+            credit.Cancel();
+            selection.Cancel();
+            if (next is null) token.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(next);
+        }
+        var result = await RemoteHostServer.ReadH264FrameUntilSelectionChangesAsync<FfmpegDesktopH264Frame>(
+            ct => tail.ReadWithCreditAsync(Read, ct), selection.Token, CancellationToken.None);
+        Assert.True(result.SelectionChanged);
+        Assert.Null(result.Frame);
+        if (next is not null) Assert.True(next.IsDisposed);
+        tail.DisposePending();
+        Assert.True(last.IsDisposed);
+    }
+
     [Fact]
     public void StaticTailUsesCurrentVideoRouteInsteadOfAdvertisedUdpSupport()
     {

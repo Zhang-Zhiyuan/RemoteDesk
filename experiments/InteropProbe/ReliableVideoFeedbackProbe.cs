@@ -212,10 +212,11 @@ internal static class ReliableVideoFeedbackProbe
                 long produced = origin + current * Stopwatch.Frequency / sourceHz;
                 if (comparison && now - metricsAt >= Stopwatch.Frequency) Observe(now);
                 if (scenario == Scenario.Fixed30 && current % 2 != 0) continue;
-                if (!pacer.ShouldSendFrame(now)) continue;
+                if (!pacer.TryBeginFrame(now)) continue;
                 long sequence = 0;
                 if (feedbackEnabled && !window.TryReserve(frameBytes + ReliableVideoFeedbackProtocol.FrameOverhead,
-                    VideoFeedbackClock.NowMilliseconds, out sequence, highRateTrial: pacer.FramesPerSecond > 30)) continue;
+                    VideoFeedbackClock.NowMilliseconds, out sequence, highRateTrial: pacer.FramesPerSecond > 30,
+                    retry: pacer.IsRetry)) continue;
                 maxPendingBytes = Math.Max(maxPendingBytes, window.PendingBytes);
                 BinaryPrimitives.WriteInt64LittleEndian(payload, produced);
                 BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(8), sent);
@@ -224,6 +225,7 @@ internal static class ReliableVideoFeedbackProbe
                         RemoteFrameFlags.KeyFrame, 0, 0, payload, sendSession, sendGate, token)
                     : await Protocol.WriteVideoFrameMessageAsync(sendStream, 1920, 1080,
                         RemoteFrameEncoding.H264AnnexB, RemoteFrameFlags.KeyFrame, 0, 0, payload, sendSession, sendGate, token));
+                pacer.CommitFrame();
                 sent++; count++;
                 if (!comparison && Stopwatch.GetTimestamp() - metricsAt >= Stopwatch.Frequency)
                     Observe(Stopwatch.GetTimestamp());

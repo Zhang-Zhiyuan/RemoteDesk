@@ -7,6 +7,32 @@ namespace RemoteDesk.Tests;
 public sealed class ReliableVideoFeedbackTests
 {
     [Fact]
+    public void LateAcknowledgementWakesTheReaderButDoesNotRefillABacklog()
+    {
+        var window = new ReliableVideoSendWindow();
+        for (int i = 1; i <= 5; i++)
+        {
+            Assert.True(window.TryReserve(1000, i * 100, out _));
+            Assert.True(window.Observe(new(i, i * 1000), i * 100 + 25));
+        }
+        Assert.True(window.TryReserve(1000, 600, out _));
+        Assert.True(window.TryReserve(1000, 634, out _));
+        Assert.False(window.TryReserve(1000, 700, out _));
+        var credit = window.CreditAfterDenial();
+        Assert.True(window.Observe(new(6, 6000), 701));
+        Assert.True(credit.IsCancellationRequested);
+        // The remaining frame is only 68ms old, but the ACK took 101ms.
+        Assert.False(window.TryReserve(1000, 702, out _, retry: true));
+        var nextCredit = window.CreditAfterDenial();
+        Assert.False(nextCredit.IsCancellationRequested);
+        Assert.True(window.Observe(new(7, 7000), 710));
+        Assert.True(nextCredit.IsCancellationRequested);
+        Assert.True(window.TryReserve(1000, 711, out long sequence, retry: true));
+        Assert.Equal(8, sequence);
+        Assert.Equal(1, window.TakeRelayRateSample(711).Rejected);
+    }
+
+    [Fact]
     public void CapacityEvidenceIncludesTheWholeRoundTripAndExpiresAfterSampling()
     {
         var window = new ReliableVideoSendWindow();

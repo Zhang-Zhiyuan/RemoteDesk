@@ -42,8 +42,10 @@ public sealed class ReliableH264FramePacerTests
         for (int i = 0; i < 30; i++)
         {
             Assert.False(Observe(disabled));
-            Assert.True(disabled.ShouldSendFrame(1));
-            Assert.True(healthy.ShouldSendFrame(1));
+            Assert.True(disabled.TryBeginFrame(1));
+            disabled.CommitFrame();
+            Assert.True(healthy.TryBeginFrame(1));
+            healthy.CommitFrame();
         }
     }
 
@@ -65,12 +67,92 @@ public sealed class ReliableH264FramePacerTests
         var p = Reduced();
         long start = Stopwatch.Frequency;
         long interval = Stopwatch.Frequency / p.FramesPerSecond;
-        Assert.True(p.ShouldSendFrame(start));
-        Assert.False(p.ShouldSendFrame(start + interval / 2));
-        Assert.True(p.ShouldSendFrame(start + interval / 2, recoveryRequested: true));
-        Assert.False(p.ShouldSendFrame(start + interval));
-        Assert.True(p.ShouldSendFrame(start + interval * 20));
-        Assert.False(p.ShouldSendFrame(start + interval * 20 + 1));
+        Assert.True(p.TryBeginFrame(start));
+        p.CommitFrame();
+        Assert.False(p.TryBeginFrame(start + interval / 2));
+        Assert.True(p.TryBeginFrame(start + interval / 2, recoveryRequested: true));
+        p.CommitFrame();
+        Assert.False(p.TryBeginFrame(start + interval));
+        Assert.True(p.TryBeginFrame(start + interval * 20));
+        p.CommitFrame();
+        Assert.False(p.TryBeginFrame(start + interval * 20 + 1));
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(45)]
+    public void SubMillisecondSourceJitterKeepsTheTargetCadence(int target)
+    {
+        var p = new ReliableH264FramePacer(60, true, adaptiveRelay: true);
+        if (target == 45)
+            for (int i = 0; i < 4; i++)
+                p.Observe(TimeSpan.FromSeconds(1), 30, .1, true, new(30, 0, 30, 10, true));
+        Assert.Equal(target, p.FramesPerSecond);
+        var random = new Random(9);
+        int sent = 0, previous = -1;
+        for (int i = 0; i < 3600; i++)
+        {
+            long at = Stopwatch.Frequency + (long)(Stopwatch.Frequency *
+                (i / 60d + (random.NextDouble() - .5) * .0008));
+            if (!p.TryBeginFrame(at)) continue;
+            Assert.False(p.IsRetry);
+            if (previous != -1) Assert.InRange(i - previous, target == 30 ? 2 : 1, 2);
+            previous = i;
+            p.CommitFrame();
+            sent++;
+        }
+        Assert.Equal(target * 60, sent);
+    }
+
+    [Fact]
+    public void ANewPeriodAfterARefusalDoesNotCountAsAnotherReplacement()
+    {
+        var p = new ReliableH264FramePacer(60, true, adaptiveRelay: true);
+        long start = Stopwatch.Frequency;
+        Assert.True(p.TryBeginFrame(start));
+        Assert.True(p.TryBeginFrame(start + Stopwatch.Frequency / 60));
+        Assert.True(p.IsRetry);
+        Assert.True(p.TryBeginFrame(start + Stopwatch.Frequency * 33 / 1000));
+        Assert.False(p.IsRetry);
+        p.CommitFrame();
+        Assert.False(p.TryBeginFrame(start + Stopwatch.Frequency * 34 / 1000));
+    }
+
+    [Fact]
+    public void ReleasedCreditAdmitsTheNextFreshFrameWithoutBurstOrDuplicatePressure()
+    {
+        var p = new ReliableH264FramePacer(60, true, adaptiveRelay: true);
+        var w = new ReliableVideoSendWindow();
+        static long At(int ms) => Stopwatch.Frequency * ms / 1000;
+        bool TrySend(int ms)
+        {
+            if (!p.TryBeginFrame(At(ms))) return false;
+            if (!w.TryReserve(1000, ms, out _, retry: p.IsRetry)) return false;
+            p.CommitFrame();
+            return true;
+        }
+        for (int i = 1; i <= 6; i++)
+        {
+            Assert.True(w.TryReserve(1000, i * 100, out _));
+            Assert.True(w.Observe(new(i, i * 1000), i * 100 + 10));
+        }
+        Assert.True(TrySend(1000));
+        Assert.True(TrySend(1034));
+        Assert.True(TrySend(1067));
+        Assert.False(TrySend(1100)); // Oldest frame exceeds the latency budget.
+        var credit = w.CreditAfterDenial();
+        Assert.False(w.Observe(new(9, 8999), 1101));
+        Assert.False(credit.IsCancellationRequested);
+        Assert.False(TrySend(1102));
+        Assert.True(p.IsRetry);
+        Assert.True(w.Observe(new(9, 9000), 1105));
+        Assert.True(credit.IsCancellationRequested);
+        Assert.True(w.CreditAfterDenial().IsCancellationRequested);
+        Assert.True(TrySend(1117));
+        Assert.False(TrySend(1134));
+        Assert.True(TrySend(1150));
+        Assert.Equal(2, w.DroppedFrames);
+        Assert.Equal(1, w.TakeRelayRateSample(1150).Rejected);
     }
 
     [Fact]

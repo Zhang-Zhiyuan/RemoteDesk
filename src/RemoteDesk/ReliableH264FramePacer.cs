@@ -15,7 +15,7 @@ internal sealed class ReliableH264FramePacer(int configuredFps, bool enabled, bo
     private readonly int _maximumFps = Math.Clamp(configuredFps, 1, 60);
     private double _pressureSeconds;
     private double _comfortableSeconds;
-    private long _nextFrameAt, _lastSourceAt;
+    private long _nextFrameAt, _lastSourceAt, _proposedNextAt, _retryUntil;
     private readonly bool _probeRelay = enabled && adaptiveRelay && configuredFps > 30;
     private double _cooldownSeconds;
     private int _failedProbes;
@@ -94,7 +94,12 @@ internal sealed class ReliableH264FramePacer(int configuredFps, bool enabled, bo
         return _comfortableSeconds >= RecoverySeconds && ChangeRate(FramesPerSecond + 1);
     }
 
-    internal bool ShouldSendFrame(long timestamp, bool recoveryRequested = false)
+    // Only the single capture loop owns this clock. A candidate may still lose
+    // admission to control traffic or the receiver window. Only CommitFrame
+    // consumes its slot. A fresh frame may replace it without waiting a period.
+    internal bool IsRetry { get; private set; }
+
+    internal bool TryBeginFrame(long timestamp, bool recoveryRequested = false)
     {
         if (_probeRelay)
         {
@@ -104,21 +109,35 @@ internal sealed class ReliableH264FramePacer(int configuredFps, bool enabled, bo
         }
         if (!IsLimited) return true; // Healthy capture clocks are not paced twice.
         if (timestamp <= 0) throw new ArgumentOutOfRangeException(nameof(timestamp));
-        if (!recoveryRequested && timestamp < _nextFrameAt) return false;
+        // A 60 Hz capture clock can straddle every other 30 Hz deadline by
+        // fractions of a millisecond. Keep the phase instead of alternating
+        // 16 and 50 ms gaps. Never add the tolerance to the next deadline.
+        long tolerance = _probeRelay && FramesPerSecond >= 30 ? Stopwatch.Frequency / 1000 : 0;
+        if (!recoveryRequested && _nextFrameAt - timestamp > tolerance) return false;
         long interval = Math.Max(1, Stopwatch.Frequency / FramesPerSecond);
-        if (recoveryRequested || _nextFrameAt == 0)
-            _nextFrameAt = timestamp + interval;
-        else
-            // No catch-up burst after a slow write or a static desktop.
-            _nextFrameAt += ((timestamp - _nextFrameAt) / interval + 1) * interval;
+        IsRetry = _retryUntil - timestamp > tolerance;
+        if (!IsRetry) _retryUntil = timestamp + interval;
+        // After a refusal or a long gap, start a new period at the accepted
+        // frame. Never spend accumulated credit in a burst.
+        bool rebase = recoveryRequested || _nextFrameAt == 0 || _proposedNextAt != 0 ||
+            timestamp - _nextFrameAt >= interval;
+        _proposedNextAt = (rebase ? timestamp : _nextFrameAt) + interval;
         return true;
+    }
+
+    internal void CommitFrame()
+    {
+        _nextFrameAt = _proposedNextAt;
+        _proposedNextAt = _retryUntil = 0;
+        IsRetry = false;
     }
 
     private bool ChangeRate(int fps)
     {
         FramesPerSecond = Math.Clamp(fps, 1, _maximumFps);
         _pressureSeconds = _comfortableSeconds = 0;
-        _nextFrameAt = 0;
+        _nextFrameAt = _proposedNextAt = _retryUntil = 0;
+        IsRetry = false;
         return true;
     }
 }

@@ -102,13 +102,16 @@ public sealed class AdaptiveRelayVideoTests
     {
         var p = new ReliableH264FramePacer(60, true, adaptiveRelay: true);
         long now = Stopwatch.Frequency;
-        Assert.True(p.ShouldSendFrame(now));
+        Assert.True(p.TryBeginFrame(now));
+        p.CommitFrame();
         Step(p, 8, Good);
         Assert.Equal(60, p.FramesPerSecond);
-        Assert.True(p.ShouldSendFrame(now * 60));
+        Assert.True(p.TryBeginFrame(now * 60));
+        p.CommitFrame();
         Assert.Equal(30, p.FramesPerSecond);
-        Assert.False(p.ShouldSendFrame(now * 60 + 1));
-        Assert.True(p.ShouldSendFrame(now * 60 + 2, recoveryRequested: true));
+        Assert.False(p.TryBeginFrame(now * 60 + 1));
+        Assert.True(p.TryBeginFrame(now * 60 + 2, recoveryRequested: true));
+        p.CommitFrame();
     }
 
     [Fact]
