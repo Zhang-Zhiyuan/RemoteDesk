@@ -30,7 +30,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.76"
+RELAY_RELEASE_VERSION = "1.0.77"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -45,6 +45,7 @@ WRITE_BUFFER_LOW_BYTES = 16 * 1024
 TCP_NOTSENT_LOWAT_BYTES = 64 * 1024
 BRIDGE_WRITE_TIMEOUT_SECONDS = 30
 STREAM_CLOSE_TIMEOUT_SECONDS = 2
+UPDATE_FINISH_TIMEOUT_SECONDS = 30
 MAX_DIRECT_ADDRESSES = 8
 MAX_DEVICE_NAMES = 4096
 MAX_DEVICE_NAMES_BYTES = 1024 * 1024
@@ -68,6 +69,8 @@ class UpdateChannel:
         self.tickets = {}
         self.next_read = 0.0
         self.slots = asyncio.Semaphore(3)
+        # A wave of large desktop downloads must leave room for a small package.
+        self.small_slot = asyncio.Semaphore(1)
 
     def refresh(self, force=False):
         now = time.monotonic()
@@ -110,17 +113,18 @@ class UpdateChannel:
             return {"update": candidate}
         return {}
 
-    async def download(self, writer, hello):
+    async def download(self, writer, hello, reader):
         self.refresh()
         platform = hello.get("updatePlatform")
         ticket = self.tickets.get(platform) if isinstance(platform, str) else None
         if not ticket or ticket["sha256"] != hello.get("sha256"):
             await write_error(writer, "更新版本已变更，请等待下一次通知。")
             return
-        if self.slots.locked():
+        slot = self.small_slot if self.slots.locked() and ticket["size"] <= 1024 * 1024 else self.slots
+        if slot.locked():
             await write_error(writer, "更新下载繁忙，请稍后重试。")
             return
-        async with self.slots:
+        async with slot:
             path = self.directory / (ticket["sha256"] + ".bin")
             try:
                 fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -141,6 +145,11 @@ class UpdateChannel:
                     writer.write(chunk)
                     await asyncio.wait_for(writer.drain(), 15)
                     remaining -= len(chunk)
+            # drain() may return with encrypted bytes still queued. All clients
+            # read the advertised length and close, so let the receiver finish
+            # before applying the short, interactive-stream shutdown deadline.
+            with contextlib.suppress(asyncio.TimeoutError, ConnectionError):
+                await asyncio.wait_for(reader.read(1), UPDATE_FINISH_TIMEOUT_SECONDS)
 
 
 def normalize_services(value):
@@ -380,7 +389,12 @@ class RelayServer:
             elif role == "directory":
                 await self.handle_directory(writer, hello)
             elif role == "update-package":
-                await asyncio.wait_for(self.updates.download(writer, hello), 600)
+                # Once the size header has been sent, a JSON error would be
+                # interpreted as package bytes. A partial stream must end at EOF.
+                try:
+                    await asyncio.wait_for(self.updates.download(writer, hello, reader), 600)
+                except (asyncio.TimeoutError, OSError) as exc:
+                    print(f"update download interrupted: {type(exc).__name__}", file=sys.stderr, flush=True)
             elif role == "update-check" and ("updatePlatform" in hello or "appVersion" in hello):
                 platform = hello.get("updatePlatform")
                 if not isinstance(platform, str) or platform not in UPDATE_PLATFORMS or not update_version(hello.get("appVersion")):

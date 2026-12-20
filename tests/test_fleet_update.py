@@ -41,10 +41,10 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp.name)
         self.channel = self.root / "updates"
 
-    def release(self, version):
+    def release(self, version, *, overrides=None):
         manifest, blob = {}, {}
         for platform in sorted(server.UPDATE_PLATFORMS):
-            data = (platform + version).encode() * 2000
+            data = (overrides or {}).get(platform, (platform + version).encode() * 2000)
             sha = hashlib.sha256(data).hexdigest()
             fields = ["RemoteDesk/fleet/v1", version, "20261120000000", platform, str(len(data)), sha]
             signature = self.key.sign("\n".join(fields).encode(), padding.PKCS1v15(), hashes.SHA256())
@@ -81,6 +81,90 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
         for platform, version in [("win-x64", "1.0.55"), ("linux-python", "1.0.56"), ("linux-python", "2.0.0")]:
             with self.assertRaises(ValueError):
                 update.verify(ticket, platform, version, self.cert)
+
+    def package_peer(self, ticket):
+        hello = json.dumps(dict(version=1, token="a" * 64, role="update-package",
+                                updatePlatform=ticket["platform"], sha256=ticket["sha256"])).encode()
+        reader = asyncio.StreamReader()
+        reader.feed_data(len(hello).to_bytes(4, "big") + hello)
+        writer = mock.Mock(spec=asyncio.StreamWriter)
+        writer.get_extra_info.return_value = None
+        return reader, writer
+
+    def package_reply(self, writer):
+        wire = b"".join(call.args[0] for call in writer.write.call_args_list)
+        end = 4 + int.from_bytes(wire[:4], "big")
+        return json.loads(wire[4:end]), wire[end:]
+
+    async def test_package_reserves_one_small_slot_until_receiver_closes(self):
+        limit = 1024 * 1024
+        tickets, files, data = self.release("1.0.55", overrides={
+            "linux-python": b"s" * limit, "linux-amd64": b"L" * (limit + 1)})
+        server.publish_updates(self.channel, io.BytesIO(data))
+        relay = server.RelayServer(dict(access_token="a" * 64, cert_file=str(self.root / "cert"), key_file="unused"))
+
+        async def assert_busy(platform):
+            reader, writer = self.package_peer(tickets[platform])
+            reader.feed_eof()
+            await asyncio.wait_for(relay.handle_connection(reader, writer), 2)
+            reply, body = self.package_reply(writer)
+            self.assertFalse(reply["ok"])
+            self.assertEqual(b"", body)
+
+        async with relay.updates.slots, relay.updates.slots, relay.updates.slots:
+            await assert_busy("linux-amd64")
+            reader, writer = self.package_peer(tickets["linux-python"])
+            waiting = asyncio.Event()
+            original_read = reader.read
+
+            async def wait_for_close(count):
+                self.assertEqual(1, count)
+                waiting.set()
+                return await original_read(count)
+
+            reader.read = wait_for_close
+            task = asyncio.create_task(relay.handle_connection(reader, writer))
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                writer.close.assert_not_called()
+                self.assertTrue(relay.updates.small_slot.locked())
+                await assert_busy("linux-python")
+            finally:
+                reader.feed_eof()
+                await asyncio.wait_for(task, 2)
+            writer.close.assert_called_once()
+            self.assertFalse(relay.updates.small_slot.locked())
+            self.assertEqual(({"ok": True, "size": limit}, files["linux-python"]), self.package_reply(writer))
+
+    async def test_package_finish_timeout_keeps_exact_body_and_releases_slot(self):
+        tickets, files, data = self.release("1.0.55")
+        server.publish_updates(self.channel, io.BytesIO(data))
+        relay = server.RelayServer(dict(access_token="a" * 64, cert_file=str(self.root / "cert"), key_file="unused"))
+        reader, writer = self.package_peer(tickets["linux-python"])
+        async with relay.updates.slots, relay.updates.slots, relay.updates.small_slot:
+            with mock.patch.object(server, "UPDATE_FINISH_TIMEOUT_SECONDS", 0.01):
+                await asyncio.wait_for(relay.handle_connection(reader, writer), 2)
+            self.assertFalse(relay.updates.slots.locked())
+        writer.close.assert_called_once()
+        body = files["linux-python"]
+        self.assertEqual(({"ok": True, "size": len(body)}, body), self.package_reply(writer))
+
+    async def test_package_drain_failure_ends_binary_stream_without_json(self):
+        tickets, files, data = self.release("1.0.55", overrides={"linux-python": b"x" * 300000})
+        server.publish_updates(self.channel, io.BytesIO(data))
+        relay = server.RelayServer(dict(access_token="a" * 64, cert_file=str(self.root / "cert"), key_file="unused"))
+        for exc in (asyncio.TimeoutError(), OSError("interrupted")):
+            with self.subTest(error=type(exc).__name__):
+                reader, writer = self.package_peer(tickets["linux-python"])
+                reader.feed_eof()
+                # Header succeeds, then drain fails after the first binary chunk.
+                writer.drain.side_effect = [None, exc, None]
+                await asyncio.wait_for(relay.handle_connection(reader, writer), 2)
+                writer.close.assert_called_once()
+                reply, body = self.package_reply(writer)
+                self.assertEqual({"ok": True, "size": len(files["linux-python"])}, reply)
+                self.assertTrue(0 < len(body) < reply["size"])
+                self.assertEqual(files["linux-python"][:len(body)], body)
 
     async def test_online_trigger_offline_catchup_and_bounded_download(self):
         tickets, files, data = self.release("1.0.55")
