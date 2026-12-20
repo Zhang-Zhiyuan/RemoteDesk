@@ -45,8 +45,34 @@ public sealed class NativeDetailCadenceTests
         Ack(cadence, 3 * Second, 1);
         Assert.False(cadence.ShouldPublish(Static, 3 * Second, 0));
         Assert.False(cadence.RepeatDue(3 * Second, 3 * Second - Second / 10, 0));
-        Assert.True(cadence.RepeatDue(3 * Second, 3 * Second - Second / 4, 0));
+        Assert.False(cadence.RepeatDue(3 * Second, 3 * Second - Second / 4, 0));
+        Assert.True(cadence.RepeatDue(3 * Second + Second / 4, 3 * Second, 0));
         Assert.True(cadence.ShouldPublish(Static, 3 * Second + Second / 4, 0));
+    }
+
+    [Fact]
+    public void ASlowerPreviousEncodeCannotCauseTheNextHeartbeatToBeDropped()
+    {
+        var cadence = Settle(Full);
+        long submitted = 3 * Second;
+        long published = submitted + 12 * Second / 1000;
+        Ack(cadence, submitted, 1);
+        Assert.True(cadence.ShouldPublish(Static, published, 0));
+        Assert.False(cadence.RepeatDue(submitted + Second / 4, submitted, 0));
+        long next = published + Second / 4;
+        Assert.True(cadence.RepeatDue(next, submitted, 0));
+        Assert.True(cadence.ShouldPublish(Static, next + 5 * Second / 1000, 0));
+    }
+
+    [Fact]
+    public void DroppedIdenticalRedrawDoesNotPostponeTheNextStaticHeartbeat()
+    {
+        var cadence = Settle(Full);
+        long published = 2 * Second - 1;
+        long next = published + Second / 4;
+        Assert.False(cadence.ShouldPublish(Static, next - 1, 0));
+        Assert.True(cadence.RepeatDue(next, next - Second / 50, 0));
+        Assert.True(cadence.ShouldPublish(Static, next + Second / 100, 0));
     }
 
     [Fact]

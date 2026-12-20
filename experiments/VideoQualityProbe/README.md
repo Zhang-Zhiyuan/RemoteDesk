@@ -286,6 +286,11 @@ dotnet run --project experiments/VideoQualityProbe -c Release -- --native-detail
 Use a visible 1080p or larger desktop. Keep the centered fixture unobstructed.
 The probe uses the production capture helper and tile cache, simulates presentation
 receipts locally, and counts H.264 payload bytes for three seconds after warm-up.
+Run each build in a fresh process. Compare first-base delivery and the longest
+gap **during** the 135-tile fill separately. After fill, a quiet desktop can
+intentionally wait about 250 ms between base frames. A long gap partway through
+fill can be investigated by matching the helper's .NET MethodJittingStarted and
+MethodLoadVerbose events for NativeDetailCaptureWorker.Capture to that gap.
 Compare runs with full cache coverage separately from cache invalidations. The
 final timing runs from a test edit to the first changed center tile version at
 the capture helper output. It excludes the network and display.

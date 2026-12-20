@@ -202,6 +202,16 @@ internal sealed class MediaFoundationD3D11H264Encoder : IDisposable
         }
     }
 
+    // The owner polls before acquiring a desktop change. A HaveOutput event
+    // can precede the next NeedInput. Leave DXGI's latest update intact until
+    // we can submit it, and keep unused credit without polling the event queue.
+    internal bool TryPrepareInput()
+    {
+        if (_disposed || _failed || _pendingSourceTime.HasValue || _ready is not null) return false;
+        if (_inputCredit == 0) Pump();
+        return !_failed && _inputCredit > 0 && _ready is null;
+    }
+
     // false without IsFailed means ordinary backpressure: retain/drop only the
     // caller's newest base frame; never build another input queue here.
     public bool TrySubmit(ID3D11Texture2D immutableNativeTexture, long sourceTime100Nanoseconds)
@@ -209,8 +219,7 @@ internal sealed class MediaFoundationD3D11H264Encoder : IDisposable
         if (_disposed || _failed) return false;
         if (sourceTime100Nanoseconds < 0 || sourceTime100Nanoseconds <= _lastSourceTime)
             throw new ArgumentOutOfRangeException(nameof(sourceTime100Nanoseconds));
-        Pump();
-        if (_failed || _pendingSourceTime.HasValue || _ready is not null || _inputCredit == 0) return false;
+        if (!TryPrepareInput()) return false;
         Texture2DDescription description = immutableNativeTexture.Description;
         if (description.Width != _options.NativeSize.Width || description.Height != _options.NativeSize.Height ||
             description.Format != Format.B8G8R8A8_UNorm || description.ArraySize != 1 ||

@@ -63,6 +63,7 @@ internal static class NativeDetailIdleProbe
         cache.BeginRequest(request);
         var input = new RemoteInteractionActivity();
         NativeDetailFeedback? receipt = null;
+        long started = Stopwatch.GetTimestamp();
         var worker = new NativeDetailCaptureWorker(new(target, 1, crop.Size, 60, 18_000_000, crop), 0,
             () => request, () => true, () => true, () => Volatile.Read(ref receipt), _ => { }, () => { }, input);
         try
@@ -72,7 +73,7 @@ internal static class NativeDetailIdleProbe
             int page = 0, repeats = 0, minCache = 135, versionChanges = 0;
             int center = request.Context.TileCount / 2;
             long previousVersion = 0, lastCapture = 0;
-            double longestGapMs = 0;
+            double longestGapMs = 0, longestFillGapMs = 0;
             while (Environment.TickCount64 - start < 35_000)
             {
                 Application.DoEvents();
@@ -93,8 +94,14 @@ internal static class NativeDetailIdleProbe
                     Console.WriteLine($"Edit painted in {Stopwatch.GetElapsedTime(input.LastActivityAt).TotalMilliseconds:F1} ms.");
                 }
                 if (worker.TakeLatest() is not { } frame) { Thread.Sleep(1); continue; }
-                if (lastCapture > 0 && completeAt != 0)
-                    longestGapMs = Math.Max(longestGapMs, Stopwatch.GetElapsedTime(lastCapture, frame.CapturedAt).TotalMilliseconds);
+                if (lastCapture == 0)
+                    Console.WriteLine($"First base delivered in {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms.");
+                else
+                {
+                    double gap = Stopwatch.GetElapsedTime(lastCapture, frame.CapturedAt).TotalMilliseconds;
+                    if (completeAt == 0) longestFillGapMs = Math.Max(longestFillGapMs, gap);
+                    else longestGapMs = Math.Max(longestGapMs, gap);
+                }
                 lastCapture = frame.CapturedAt;
                 var identity = new NativeDetailFrameIdentity(frame.Manifest, frame.Video.SourceTime100Nanoseconds);
                 cache.ObserveNativeBase(identity);
@@ -112,7 +119,7 @@ internal static class NativeDetailIdleProbe
                 {
                     completeAt = now;
                     previousVersion = frame.Manifest[center];
-                    Console.WriteLine($"Cached {counts.Sum()} tiles at {now - start} ms.");
+                    Console.WriteLine($"Cached {counts.Sum()} tiles at {now - start} ms. Longest capture gap during fill {longestFillGapMs:F1} ms.");
                 }
                 if (changedAt == 0 && completeAt > 0)
                 {

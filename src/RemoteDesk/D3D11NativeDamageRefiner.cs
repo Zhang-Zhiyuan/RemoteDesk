@@ -98,14 +98,17 @@ internal sealed class D3D11NativeDamageRefiner : IDisposable
             throw new ArgumentException("Expected an immutable native BGRA texture on the owning device.", nameof(immutableSource));
         _candidate = immutableSource.QueryInterface<ID3D11Texture2D>();
         _pending = manifest; _comparedTiles = null; _proof = null;
-        if (IsFailed || _reference is null || requestedTiles.IsEmpty || !budget.Allows(Stopwatch.GetTimestamp())) return false;
+        if (IsFailed || _reference is null || requestedTiles.IsEmpty) return false;
         // DXGI timeout/cursor-only repeats lease the same immutable snapshot. Both leases
-        // are alive here. This is exact source identity, independent of dirty rectangles.
+        // are alive here. Even a slow encoder submit cannot invalidate this identity.
+        // The proof costs no GPU work, so only the time limit can be waived.
         if (repeatedImmutableSource && _reference.NativePointer == _candidate.NativePointer)
         {
+            if (!budget.AllowsWithoutGpuWork) return false;
             _proof = new(manifest.Sequence, _versions.Current!.Sequence, _requestedTiles);
             return true;
         }
+        if (!budget.Allows(Stopwatch.GetTimestamp())) return false;
         try
         {
             int columns = (manifest.Size.Width + 127) / 128;

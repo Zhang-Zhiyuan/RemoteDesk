@@ -12,6 +12,57 @@ public sealed class NativeDetailClientLoopbackTests
     private const string Password = "native-detail-isolated-loopback";
 
     [Fact]
+    public async Task BusyCachePreservesOnlyTheLastMatchingPageAndARealEmptyPageStillEvicts()
+    {
+        using var receiver = new NativeDetailViewerSession();
+        var context = new DetailContext(1, 1, 1920, 1080);
+        var request = new NativeDetailRequest(context, new(0, 0, 1920, 1080), true, true);
+        receiver.BeginRequest(request);
+        var versions = Enumerable.Repeat(1L, context.TileCount).ToArray();
+        var manifest = new DetailManifest(context, 1, versions);
+        object gate = typeof(NativeDetailViewerSession).GetField("_cacheGate",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(receiver)!;
+        lock (gate) receiver.TryPresent(new(manifest, 100), 100, default);
+        int tile = NativeDetailCaptureWorker.SelectTiles(request)[64];
+        DetailRect bounds = context.Tile(tile);
+        var transfer = DetailTransfer.Encode(manifest, tile, new byte[bounds.Width * bounds.Height * 4]);
+        Assert.True(receiver.TryQueueChunk(transfer.Chunk(0)));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (receiver.ReadReceipt(context, 1).Tiles != 1UL) await Task.Delay(5, timeout.Token);
+
+        var latest = new NativeDetailFeedback(context, 2, 0, 5000) { LocalReceivedAt = 123 };
+        var previous = new NativeDetailFeedback(context, 1, 1, 2000, 1) { TilePage = 1 };
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Task holder = Task.Run(() => { lock (gate) { entered.Set(); release.Wait(TimeSpan.FromSeconds(5)); } });
+        NativeDetailFeedback busy;
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+            busy = RemoteViewerClient.BuildNativeFeedback(receiver, latest, previous);
+            Assert.Equal(latest with { PresentedSequence = 1, CachedTileMask = 1, TilePage = 1 }, busy);
+            Assert.Equal(latest, RemoteViewerClient.BuildNativeFeedback(receiver, latest, null));
+            var other = latest with { Context = context with { Request = 2 } };
+            Assert.Equal(other, RemoteViewerClient.BuildNativeFeedback(receiver, other, previous));
+        }
+        finally { release.Set(); await holder; }
+
+        lock (gate)
+        {
+            // Page 2 was skipped while inflating. Read it now, then rotate to 0.
+            var empty = RemoteViewerClient.BuildNativeFeedback(receiver, latest, busy);
+            Assert.Equal(latest with { PresentedSequence = 1, TilePage = 2 }, empty);
+            var pageZero = RemoteViewerClient.BuildNativeFeedback(receiver, latest, empty);
+            versions[tile] = 2;
+            receiver.TryPresent(new(new(context, 2, versions), 200), 200, default);
+            var evicted = RemoteViewerClient.BuildNativeFeedback(receiver, latest, pageZero);
+            Assert.Equal(latest with { PresentedSequence = 2, TilePage = 1, CachedTileMask = 0 }, evicted);
+            receiver.Invalidate();
+            Assert.Equal(latest, RemoteViewerClient.BuildNativeFeedback(receiver, latest, previous));
+        }
+    }
+
+    [Fact]
     public async Task AuthenticatedRequestBasePatchAndChineseInputUseTheRealClientAndLifecycle()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));

@@ -12,8 +12,9 @@ internal readonly record struct NativeDetailRenderBudget(
     bool TransportCongested = false)
 {
     internal const double MinimumHeadroomMilliseconds = 2;
-    internal bool Allows(long nowTimestamp) => DeadlineTimestamp > 0 && nowTimestamp >= 0 &&
-        !InputPending && !BaseFrameBacklogged && !TransportCongested &&
-        DeadlineTimestamp > nowTimestamp &&
+    internal bool AllowsWithoutGpuWork =>
+        DeadlineTimestamp > 0 && !InputPending && !BaseFrameBacklogged && !TransportCongested;
+    internal bool Allows(long nowTimestamp) =>
+        AllowsWithoutGpuWork && nowTimestamp >= 0 && DeadlineTimestamp > nowTimestamp &&
         (DeadlineTimestamp - nowTimestamp) / (double)Stopwatch.Frequency * 1000 >= MinimumHeadroomMilliseconds;
 }

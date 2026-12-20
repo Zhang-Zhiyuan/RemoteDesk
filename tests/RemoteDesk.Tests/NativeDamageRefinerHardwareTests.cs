@@ -34,6 +34,37 @@ public sealed class NativeDamageRefinerHardwareTests
 
     [Fact]
     [Trait("Category", "HardwareSmoke")]
+    public void ExpiredGpuBudgetStillAcceptsOnlyAnExplicitRepeatOfTheSameImmutableLease()
+    {
+        if (!Enabled) return;
+        using var device = Device();
+        using var refiner = new D3D11NativeDamageRefiner(device);
+        using var texture = Texture(device, new byte[257 * 259 * 4]);
+        using var same = texture.QueryInterface<ID3D11Texture2D>();
+        var expired = new NativeDetailRenderBudget(1);
+        Assert.False(refiner.Begin(texture, Coarse(1), [0, 8], Budget()));
+        refiner.Complete(1, Budget());
+        Assert.True(refiner.Begin(same, Coarse(2), [0, 8], expired, repeatedImmutableSource: true));
+        Assert.Equal(new long[] { 1, 2, 2, 2, 2, 2, 2, 2, 1 }, refiner.Complete(2, expired).CopyVersions());
+
+        Assert.False(refiner.Begin(same, Coarse(3), [8], expired));
+        Assert.Equal(3, refiner.Complete(3, expired)[8]);
+        using var other = Texture(device, new byte[257 * 259 * 4]);
+        Assert.False(refiner.Begin(other, Coarse(4), [8], expired, repeatedImmutableSource: true));
+        Assert.Equal(4, refiner.Complete(4, expired)[8]);
+
+        long sequence = 4;
+        foreach (var denied in new[] { default, Budget() with { InputPending = true },
+            Budget() with { BaseFrameBacklogged = true }, Budget() with { TransportCongested = true } })
+        {
+            Assert.False(refiner.Begin(other, Coarse(++sequence), [8], denied, repeatedImmutableSource: true));
+            Assert.Equal(sequence, refiner.Complete(sequence, Budget())[8]);
+        }
+        Assert.Equal(0, refiner.SubmittedComparisons);
+    }
+
+    [Fact]
+    [Trait("Category", "HardwareSmoke")]
     public void ExactGpuComparisonDetectsOneBitChangesEdgesAndRestoresNoOldVersions()
     {
         if (!Enabled) return;

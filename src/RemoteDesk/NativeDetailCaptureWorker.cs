@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using RemoteDesk.NativeDetail;
 
@@ -133,6 +134,9 @@ internal sealed partial class NativeDetailCaptureWorker
     private bool IsCurrent(DetailManifest manifest, int tile) => _request()?.Context == manifest.Context &&
         LatestManifest is { } current && current.Context == manifest.Context && current[tile] == manifest[tile];
 
+    // A single long-running call owns the GPU. On-stack replacement in the
+    // tile loop can otherwise stop this thread mid-session for a full re-JIT.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Capture(long sequenceSeed)
     {
         NativeDesktopSurface? pending = null;
@@ -186,7 +190,7 @@ internal sealed partial class NativeDetailCaptureWorker
                 // prevents any region from reaching its 250 ms stable age.
                 var trackingBudget = new NativeDetailRenderBudget(deadline, InputPending: !_allowContentTracking());
                 if (pending is not null) refiner.TryPoll(trackingBudget);
-                HardwareEncodedSourceFrame? encoded = encoder.TryRead();
+                HardwareEncodedSourceFrame? encoded = pending is null ? null : encoder.TryRead();
                 if (encoder.IsFailed) throw new IOException(encoder.Failure);
                 if (encoded is not null)
                 {
@@ -243,7 +247,8 @@ internal sealed partial class NativeDetailCaptureWorker
                 // neither consume the input trigger nor move the regularly scheduled frame.
                 bool earlyInput = active.Extended && inputAt > handledInputAt && now - inputAt < Stopwatch.Frequency / 10 &&
                     now - lastSubmitAt >= Math.Max(Stopwatch.Frequency / 60, period / 2);
-                if (pending is null && ((scheduled && now >= nextIdlePollAt) || earlyInput))
+                if (pending is null && ((scheduled && now >= nextIdlePollAt) || earlyInput) &&
+                    encoder.TryPrepareInput())
                 {
                     // A static desktop still needs periodic base presentations for later patches.
                     // Poll for real desktop changes independently of these duplicate IDRs.

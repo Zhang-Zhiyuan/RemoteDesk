@@ -241,11 +241,32 @@ internal sealed partial class RemoteViewerClient
             { LocalReceivedAt = Stopwatch.GetTimestamp() });
     }
 
+    internal static NativeDetailFeedback BuildNativeFeedback(NativeDetailViewerSession session,
+        NativeDetailFeedback latest, NativeDetailFeedback? previous)
+    {
+        if (previous?.Context != latest.Context) previous = null;
+        int nextPage = previous is { PresentedSequence: > 0 } ? previous.TilePage + 1 : 0;
+        var receipt = session.ReadReceipt(latest.Context, nextPage);
+        long presented = Math.Min(latest.ReceivedSequence, receipt.Sequence);
+        if (previous is not null && presented < previous.PresentedSequence && session.IsEnabled &&
+            session.RequestedContext == latest.Context)
+        {
+            // ReadReceipt is nonblocking. A busy cache has no new bitmap, so
+            // acknowledge fresh wire bytes with the last exact presentation.
+            // A successful read with an empty page must still report eviction.
+            if (previous.PresentedSequence <= latest.ReceivedSequence)
+                return latest with { PresentedSequence = previous.PresentedSequence,
+                    CachedTileMask = previous.CachedTileMask, TilePage = previous.TilePage };
+            presented = latest.ReceivedSequence;
+        }
+        return latest with { PresentedSequence = presented,
+            CachedTileMask = receipt.Sequence == presented ? receipt.Tiles : 0,
+            TilePage = receipt.Sequence == presented ? receipt.Page : 0 };
+    }
+
     private async Task SendNativeFeedbackAsync(NativeFeedbackOwner feedback)
     {
-        long sent = 0, receivedSequence = 0, presentedSequence = 0;
-        DetailContext sentContext = default;
-        int nextPage = 0;
+        NativeDetailFeedback? sent = null;
         long receivedAt = 0;
         Protocol.PayloadFinalizer finishDelivery = payload => NativeDetailSessionProtocol.WriteAcknowledgementDelay(
             payload, Stopwatch.GetElapsedTime(receivedAt).TotalMilliseconds);
@@ -256,24 +277,17 @@ internal sealed partial class RemoteViewerClient
                 await Task.Delay(30, feedback.Connection.Token).ConfigureAwait(false);
                 NativeDetailFeedback? latest = Volatile.Read(ref feedback.Latest);
                 if (latest is null) continue;
-                bool sameContext = latest.Context == sentContext;
-                bool delivery = latest.ReceivedWireBytes > sent ||
-                    (feedback.DatagramBase && (!sameContext || latest.ReceivedSequence != receivedSequence));
+                bool sameContext = latest.Context == sent?.Context;
+                long presentedSequence = sent?.PresentedSequence ?? 0;
+                bool delivery = latest.ReceivedWireBytes > (sent?.ReceivedWireBytes ?? 0) ||
+                    (feedback.DatagramBase && (!sameContext || latest.ReceivedSequence != sent?.ReceivedSequence));
                 // The last frame can leave the decoder after all the wire bytes have been
                 // acknowledged. Report that advance once, even on an idle desktop.
                 if (!delivery && (!sameContext || presentedSequence >= latest.ReceivedSequence ||
                     NativeDetails.LastPresentedSequence <= presentedSequence || !NativeDetails.IsEnabled ||
                     NativeDetails.RequestedContext != latest.Context)) continue;
-                var receipt = NativeDetails.ReadReceipt(latest.Context, nextPage);
-                long presented = Math.Min(latest.ReceivedSequence, receipt.Sequence);
-                if (!delivery && presented <= presentedSequence) continue;
-                if (sameContext && presented < presentedSequence && NativeDetails.IsEnabled &&
-                    NativeDetails.RequestedContext == latest.Context)
-                    presented = Math.Min(latest.ReceivedSequence, presentedSequence);
-                nextPage = receipt.Page + 1;
-                var message = latest with { PresentedSequence = presented,
-                    CachedTileMask = receipt.Sequence == presented ? receipt.Tiles : 0,
-                    TilePage = receipt.Sequence == presented ? receipt.Page : 0 };
+                var message = BuildNativeFeedback(NativeDetails, latest, sent);
+                if (!delivery && message.PresentedSequence <= presentedSequence) continue;
                 // Only wire delivery carries a delay. Presentation-only notices
                 // must always stay at zero, even behind a large file write.
                 receivedAt = latest.LocalReceivedAt;
@@ -281,10 +295,7 @@ internal sealed partial class RemoteViewerClient
                 if (!await SendControlAsync(NativeDetailSessionProtocol.EncodeFeedback(message, feedback.DatagramBase, extendedViewport: message.TilePage != 0), feedback.Connection,
                         feedback.DatagramBase ? MessageType.NativeDetailUdpFeedback : MessageType.NativeDetailFeedback,
                         finalizePayload: delivery ? finishDelivery : null).ConfigureAwait(false)) return;
-                sent = latest.ReceivedWireBytes;
-                receivedSequence = latest.ReceivedSequence;
-                presentedSequence = presented;
-                sentContext = latest.Context;
+                sent = message;
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }

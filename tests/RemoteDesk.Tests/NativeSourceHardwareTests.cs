@@ -112,9 +112,12 @@ public sealed class NativeSourceHardwareTests
             WaitUntil(() =>
             {
                 Assert.False(encoder.IsFailed, encoder.Failure);
-                return encoder.TrySubmit(texture, pts);
+                return encoder.TryPrepareInput();
             });
+            Assert.True(encoder.TryPrepareInput()); // Checking readiness does not spend credit.
+            Assert.True(encoder.TrySubmit(texture, pts));
             Assert.True(encoder.HasInFlightFrame);
+            Assert.False(encoder.TryPrepareInput());
             Assert.False(encoder.TrySubmit(texture, pts + 1)); // Never queue a second input.
             Assert.Throws<ArgumentOutOfRangeException>(() => encoder.TrySubmit(texture, pts));
             Assert.True(readback.TryEnqueue(texture, pts, new(128, 128, 128, 128), Budget()));

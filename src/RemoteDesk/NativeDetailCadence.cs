@@ -31,8 +31,15 @@ internal sealed class NativeDetailCadence(NativeDetailRequest request)
         _completeSince != 0 && inputAt < _completeSince &&
         now - _completeSince >= Stopwatch.Frequency && now - _lastReceipt <= Stopwatch.Frequency;
 
-    internal bool RepeatDue(long now, long lastSubmitAt, long inputAt) =>
-        !Request.Extended || now - lastSubmitAt >= Stopwatch.Frequency / (Settled(now, inputAt) ? 4 : 11);
+    internal bool RepeatDue(long now, long lastSubmitAt, long inputAt)
+    {
+        if (!Request.Extended) return true;
+        // Use the same clock as ShouldPublish. A discarded identical redraw
+        // must not defer the next heartbeat by a second interval.
+        return Settled(now, inputAt)
+            ? now - _publishedAt >= Stopwatch.Frequency / 4
+            : now - lastSubmitAt >= Stopwatch.Frequency / 11;
+    }
 
     internal bool ShouldPublish(NativeSurfaceManifest frame, long now, long inputAt)
     {
