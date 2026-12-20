@@ -67,7 +67,7 @@ internal static class NativeDetailSessionProbe
         NativeDetailRequest? request = null;
         int paused = 0, inputs = 0;
         long sentFrames = 0, nativeDraws = 0, nativeReceived = 0;
-        int respondToOneRefresh = 0;
+        int respondToOneRefresh = 0, refreshRequests = 0;
         int extendedRequested = 0;
         async Task Host()
         {
@@ -94,9 +94,12 @@ internal static class NativeDetailSessionProbe
                         Volatile.Write(ref request, NativeDetailSessionProtocol.DecodeRequest(message.PayloadSpan));
                     else if (message.Type == MessageType.Input) Interlocked.Increment(ref inputs);
                     else if (message.Type == MessageType.Control && message.PayloadSpan.Length == 1 &&
-                        message.PayloadSpan[0] == (byte)RemoteControlKind.VideoKeyFrameRequest &&
-                        Interlocked.CompareExchange(ref respondToOneRefresh, 0, 1) == 1)
-                        await Protocol.WriteMessageAsync(stream, MessageType.VideoFrame, legacy, session, write, token);
+                        message.PayloadSpan[0] == (byte)RemoteControlKind.VideoKeyFrameRequest)
+                    {
+                        Interlocked.Increment(ref refreshRequests);
+                        if (Interlocked.CompareExchange(ref respondToOneRefresh, 0, 1) == 1)
+                            await Protocol.WriteMessageAsync(stream, MessageType.VideoFrame, legacy, session, write, token);
+                    }
                     else if (message.Type == MessageType.Ping)
                         await Protocol.WriteMessageAsync(stream, MessageType.Pong, ReadOnlyMemory<byte>.Empty, session, write, token);
                 }
@@ -234,9 +237,37 @@ internal static class NativeDetailSessionProbe
             window.SetUpscalingFilter(ExperimentalUpscalingAlgorithm.Nis);
             PumpUntil(() => Volatile.Read(ref respondToOneRefresh) == 0 && Presenter().ExperimentalUpscalingDetail == "NIS");
             checks.Add("cold NIS toggle on an idle desktop succeeded with one H.264 response");
+            phase = "resize idle GPU viewer";
+            long beforeResize = window.CollectRenderTelemetrySnapshot().DirectHardwarePresentedFrames;
+            int requests = Volatile.Read(ref refreshRequests);
+            Size previousSize = window.ClientSize;
+            Volatile.Write(ref respondToOneRefresh, 1);
+            for (int i = 1; i <= 8; ++i)
+            {
+                window.ClientSize = new(previousSize.Width - 10 * i, previousSize.Height - 5 * i);
+                Application.DoEvents();
+            }
+            long resizedAt = Environment.TickCount64;
+            PumpUntil(() => Environment.TickCount64 - resizedAt > RemoteViewerWindow.H264KeyFrameRequestMinIntervalMs + 500);
+            Check(Volatile.Read(ref refreshRequests) == requests + 1 &&
+                window.CollectRenderTelemetrySnapshot().DirectHardwarePresentedFrames > beforeResize,
+                "Resizing an idle GPU viewer did not produce exactly one refresh and a new presentation.");
+            checks.Add("idle resize burst refreshed the final GPU surface with one H.264 request");
+            window.ClientSize = previousSize;
             window.SetUpscalingFilter(null);
             window.SetDisplayScaleMode(false);
             Volatile.Write(ref paused, 0);
+            phase = "resize live GPU viewer";
+            // Filter/scale changes above request their own throttled refresh.
+            long scaleAt = Environment.TickCount64;
+            PumpUntil(() => Environment.TickCount64 - scaleAt > RemoteViewerWindow.H264KeyFrameRequestMinIntervalMs + 150);
+            long liveAt = Environment.TickCount64;
+            requests = Volatile.Read(ref refreshRequests);
+            window.ClientSize = new(previousSize.Width - 30, previousSize.Height - 20);
+            PumpUntil(() => Environment.TickCount64 - liveAt > RemoteViewerWindow.H264KeyFrameRequestMinIntervalMs + 300);
+            Check(Volatile.Read(ref refreshRequests) == requests, "Live resize requested an unnecessary keyframe.");
+            window.ClientSize = previousSize;
+            checks.Add("live GPU resize used the next ordinary frame without requesting a keyframe");
             Save("base.png");
             Presenter().NativeDetailAfterDrawForTests = () => Interlocked.Increment(ref nativeDraws);
             phase = "native";

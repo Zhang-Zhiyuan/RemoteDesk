@@ -199,6 +199,8 @@ internal sealed partial class RemoteViewerWindow : Form
     private long _lastMouseMoveAt;
     private long _lastFileDragStatusAt;
     private long _lastH264KeyFrameRequestAt;
+    private readonly System.Windows.Forms.Timer _resizeRefresh = new();
+    private long _resizeConnection, _resizePresentedFrames;
     private long _nextH264SubmissionId;
     private long _nextMediaFoundationDecoderGeneration;
     private long _activeMediaFoundationDecoderGeneration;
@@ -486,6 +488,7 @@ internal sealed partial class RemoteViewerWindow : Form
         _pictureBox.DragOver += RemoteViewerFileDragOver;
         _pictureBox.DragDrop += RemoteViewerFileDragDrop;
         _pictureBox.DragLeave += RemoteViewerFileDragLeave;
+        _resizeRefresh.Tick += RefreshIdleResizedViewer;
         _pictureBox.ClientSizeChanged += PictureBox_ClientSizeChanged;
         _pictureBox.HandleCreated +=
             PictureBox_HandleCreated;
@@ -1531,9 +1534,8 @@ internal sealed partial class RemoteViewerWindow : Form
             try { await D3D11ExperimentalUpscaler.PrepareShadersAsync(algorithm).ConfigureAwait(false); }
             catch (Exception) { /* Present the ordinary fallback on the refreshed frame. */ }
         }
-        long previous = Interlocked.Read(ref _lastH264KeyFrameRequestAt);
-        long delay = H264KeyFrameRequestMinIntervalMs - (Environment.TickCount64 - previous);
-        if (previous != 0 && delay > 0) await Task.Delay((int)delay).ConfigureAwait(false);
+        int delay = KeyFrameRequestDelay();
+        if (delay > 0) await Task.Delay(delay).ConfigureAwait(false);
         if (!_isClosing && _client.IsConnected && connection == _client.InputConnectionGeneration &&
             enabled == Volatile.Read(ref _experimentalUpscaling) &&
             (!enabled || (int)algorithm == Volatile.Read(ref _experimentalUpscalingAlgorithm)))
@@ -2245,6 +2247,7 @@ internal sealed partial class RemoteViewerWindow : Form
         if (disposing)
         {
             DisposeAutomaticClipboard();
+            _resizeRefresh.Dispose();
             _privacyScreenTimer.Dispose();
             ReleaseAllRemoteInputs();
             UninstallSystemKeyboardCapture();
@@ -4613,6 +4616,13 @@ internal sealed partial class RemoteViewerWindow : Form
             frame.Flags.HasFlag(RemoteFrameFlags.CodecConfig);
     }
 
+    private int KeyFrameRequestDelay()
+    {
+        long previous = Interlocked.Read(ref _lastH264KeyFrameRequestAt);
+        return previous == 0 ? 0 :
+            (int)Math.Max(0, H264KeyFrameRequestMinIntervalMs - (Environment.TickCount64 - previous));
+    }
+
     private void RequestH264KeyFrameIfDue()
     {
         long now = Environment.TickCount64;
@@ -5505,6 +5515,8 @@ internal sealed partial class RemoteViewerWindow : Form
         object? sender,
         EventArgs args)
     {
+        if (_isClosing || IsDisposed) return;
+        _resizeRefresh.Stop();
         _client.InvalidateNativeDetails();
         Size clientSize =
             CachePictureBoxClientSize();
@@ -5539,17 +5551,39 @@ internal sealed partial class RemoteViewerWindow : Form
             presenter.Resize(
                 Math.Max(0, _pictureBox.ClientSize.Width),
                 Math.Max(0, _pictureBox.ClientSize.Height));
-        if (result.Status is
-                D3D11HwndVideoPresenterStatus
-                    .SkippedMinimized or
-            D3D11HwndVideoPresenterStatus.Resized)
+        if (result.Status == D3D11HwndVideoPresenterStatus.SkippedMinimized) return;
+        if (result.Status == D3D11HwndVideoPresenterStatus.Resized)
         {
+            // ResizeBuffers discarded the last picture. Give live video a chance
+            // to repaint first, and coalesce an entire drag on a quiet desktop.
+            _resizeConnection = _client.InputConnectionGeneration;
+            _resizePresentedFrames = Interlocked.Read(ref _directHardwarePresentedFrameCount);
+            _resizeRefresh.Interval = 150;
+            _resizeRefresh.Start();
             return;
         }
 
         HandleDirectPresentationFailure(
             result,
             presenterDecoderGeneration);
+    }
+
+    private void RefreshIdleResizedViewer(object? sender, EventArgs args)
+    {
+        _resizeRefresh.Stop();
+        if (_isClosing || IsDisposed || WindowState == FormWindowState.Minimized ||
+            !_pictureBox.DirectPresentationActive || !_client.IsConnected ||
+            _resizeConnection != _client.InputConnectionGeneration ||
+            _resizePresentedFrames != Interlocked.Read(ref _directHardwarePresentedFrameCount)) return;
+
+        int wait = KeyFrameRequestDelay();
+        if (wait > 0)
+        {
+            _resizeRefresh.Interval = wait;
+            _resizeRefresh.Start();
+            return;
+        }
+        RequestH264KeyFrameIfDue();
     }
 
     private void PictureBox_HandleDestroyed(

@@ -26,6 +26,13 @@ if (args.ElementAtOrDefault(0) == "--native-detail-vectors")
     NativeDetailGolden.Write(args[1]);
     return;
 }
+if (args.ElementAtOrDefault(0) == "--native-detail-idle")
+{
+    if (args.Length != 2) throw new ArgumentException("Usage: --native-detail-idle <text-fixtures>");
+    try { NativeDetailIdleProbe.Run(args[1]); }
+    catch (IOException e) { Console.Error.WriteLine(e.Message); Environment.ExitCode = 1; }
+    return;
+}
 if (args.ElementAtOrDefault(0) == "--native-detail-host")
 {
     if (args.Length != 3) throw new ArgumentException("Usage: --native-detail-host <text-fixtures> <new-output-directory>");

@@ -110,15 +110,17 @@ internal sealed class WindowsRelayNetworkOptimizer : IDisposable
             SetStatus("正在比较中继线路；首次连接最多增加 8 秒...");
             // Handshake probes never send an access token or register a device.
             var probeOptions = options with { AccessToken = string.Empty, DeviceId = string.Empty };
+            // A single slow handshake must not start route trials. Keep the
+            // better system sample and require both candidate samples to win.
+            const double trialThresholdMs = 200;
             double baseline = await MeasureAsync(probeOptions, null, deadline.Token).ConfigureAwait(false);
-            if (baseline < 200)
+            if (baseline >= trialThresholdMs)
+                baseline = Math.Min(baseline, await MeasureAsync(probeOptions, null, deadline.Token).ConfigureAwait(false));
+            if (baseline < trialThresholdMs)
             {
                 SetStatus($"中继系统线路正常（TLS {baseline:F0} ms），无需临时路由");
                 return;
             }
-            // Use the better baseline and the worse candidate sample, so a
-            // transient slow handshake cannot trigger a route change.
-            baseline = Math.Min(baseline, await MeasureAsync(probeOptions, null, deadline.Token).ConfigureAwait(false));
             foreach (RelayNetworkPath path in paths.Take(4))
             {
                 deadline.Token.ThrowIfCancellationRequested();

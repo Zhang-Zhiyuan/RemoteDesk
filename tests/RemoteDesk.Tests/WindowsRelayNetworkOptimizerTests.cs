@@ -124,8 +124,10 @@ public sealed class WindowsRelayNetworkOptimizerTests
     public async Task FastDefaultNeverNeedsRouteChanges()
     {
         var backend = new Backend();
-        using var optimizer = Create(backend, (_, _, _) => Task.FromResult(60d));
+        int calls = 0;
+        using var optimizer = Create(backend, (_, _, _) => { calls++; return Task.FromResult(60d); });
         await optimizer.OptimizeAsync(Options, true, default);
+        Assert.Equal(1, calls);
         Assert.Empty(backend.Leases);
     }
 
@@ -146,16 +148,40 @@ public sealed class WindowsRelayNetworkOptimizerTests
         Assert.Equal(4, backend.Leases.Count);
     }
 
+    [Theory]
+    [InlineData(650, 80)]
+    [InlineData(double.PositiveInfinity, 80)]
+    [InlineData(200, 199)]
+    public async Task DefaultLatencySpikeDoesNotTriggerRouteTrials(double first, double second)
+    {
+        var backend = new Backend();
+        int baselineCalls = 0, candidateCalls = 0;
+        using var optimizer = Create(backend, (_, path, _) =>
+        {
+            if (path is null) return Task.FromResult(++baselineCalls == 1 ? first : second);
+            candidateCalls++;
+            return Task.FromResult(20d);
+        });
+        await optimizer.OptimizeAsync(Options, true, default);
+        Assert.Equal(2, baselineCalls);
+        Assert.Equal(0, candidateCalls);
+        Assert.Empty(backend.Leases);
+        Assert.Null(optimizer.ActivePath);
+    }
+
     [Fact]
-    public async Task DefaultLatencySpikeDoesNotTriggerSwitch()
+    public async Task TwoDefaultSamplesAtThresholdStillAllowFasterRoute()
     {
         var backend = new Backend();
         int baselineCalls = 0;
-        using var optimizer = Create(backend, (_, path, _) => Task.FromResult(path is null ?
-            ++baselineCalls == 1 ? 650d : 80d : 60d));
+        using var optimizer = Create(backend, (_, path, _) =>
+        {
+            if (path is null) baselineCalls++;
+            return Task.FromResult(path is null ? 200d : 20d);
+        });
         await optimizer.OptimizeAsync(Options, true, default);
-        Assert.Null(optimizer.ActivePath);
-        Assert.All(backend.Leases, lease => Assert.Equal(1, lease.Disposals));
+        Assert.Equal(2, baselineCalls);
+        Assert.Equal(Wifi, optimizer.ActivePath);
     }
 
     [Fact]

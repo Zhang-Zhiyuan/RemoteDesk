@@ -92,18 +92,32 @@ public sealed class DualStackNetworkTests
     }
 
     [Fact]
-    public async Task ExplicitIpv6UdpDiscoveryPreservesIdentityAndCustomPort()
+    public async Task ExplicitIpv6UdpDiscoveryPreservesIdentityAndCustomPortAlongsideTcpBanner()
     {
+        const string deviceId = "80a98dda-5f32-492a-8bed-1b50883d5247";
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var listener = new TcpListener(IPAddress.IPv6Loopback, 0);
+        listener.Start();
+        int hostPort = ((IPEndPoint)listener.LocalEndpoint).Port;
         using var responder = Ipv6Discovery.OpenResponder(0);
         Assert.NotNull(responder);
         int port = ((IPEndPoint)responder.Client.LocalEndPoint!).Port;
         Task<IReadOnlyList<DiscoveredHost>> scan = NetworkDiscoveryService.DiscoverAsync(TimeSpan.FromMilliseconds(400),
-            timeout.Token, ["::1"], discoveryPort: port, hostProbePort: 12345, includeBroadcast: false);
+            timeout.Token, ["::1"], discoveryPort: port, hostProbePort: hostPort, includeBroadcast: false);
+        using TcpClient server = await listener.AcceptTcpClientAsync(timeout.Token);
+        await server.GetStream().WriteAsync("RDK1"u8.ToArray(), timeout.Token);
         UdpReceiveResult request = await responder.ReceiveAsync(timeout.Token);
         Assert.Equal("RemoteDesk.Discover.v1", Encoding.UTF8.GetString(request.Buffer));
-        await responder.SendAsync(Encoding.UTF8.GetBytes("{\"Type\":\"RemoteDesk.Discover.Response.v1\",\"MachineName\":\"IPv6 fixture\",\"Port\":12345,\"Platform\":\"Linux\",\"DeviceId\":\"80a98dda-5f32-492a-8bed-1b50883d5247\"}"), request.RemoteEndPoint, timeout.Token);
-        Assert.Contains(await scan, host => host.Address == "::1" && host.Port == 12345 && host.Platform == "Linux");
+        byte[] response = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Type = "RemoteDesk.Discover.Response.v1", MachineName = "IPv6 fixture",
+            Port = hostPort, Platform = "Linux", DeviceId = deviceId
+        });
+        await responder.SendAsync(response, request.RemoteEndPoint, timeout.Token);
+        DiscoveredHost host = Assert.Single(await scan, h => h.Address == "::1" && h.Port == hostPort);
+        Assert.Equal(deviceId, host.DeviceId);
+        Assert.Equal("IPv6 fixture", host.MachineName);
+        Assert.Equal("Linux", host.Platform);
     }
 
     [Theory]

@@ -151,10 +151,9 @@ internal sealed partial class NativeDetailCaptureWorker
             using var timer = new WindowsHighResolutionPacingWaiter();
             var manifests = new Dictionary<long, DetailManifest>();
             var stability = new Dictionary<int, (long Version, long At, long QueuedAt)>();
-            var confirmed = new Dictionary<int, long>();
-            NativeDetailRequest? active = null, submittedRequest = null;
+            NativeDetailCadence? cadence = null;
+            NativeDetailRequest? submittedRequest = null;
             NativeDetailFeedback? processedReceipt = null;
-            int[] tiles = [];
             long nextFrameAt = 0, nextIdlePollAt = 0, lastSubmitAt = 0, handledInputAt = 0, startedAt = Stopwatch.GetTimestamp();
             long period = Stopwatch.Frequency / Profile.FramesPerSecond;
 
@@ -164,19 +163,20 @@ internal sealed partial class NativeDetailCaptureWorker
                 NativeDetailRequest? request = _request();
                 if (request is not { Enabled: true } || request.Context.Width != Profile.NativeSize.Width ||
                     request.Context.Height != Profile.NativeSize.Height) break;
-                if (active?.Context != request.Context)
+                if (cadence?.Request.Context != request.Context)
                 {
-                    active = request; tiles = SelectTiles(request);
-                    stability.Clear(); manifests.Clear(); confirmed.Clear(); readback.Clear();
+                    cadence = new(request);
+                    stability.Clear(); manifests.Clear(); readback.Clear();
                 }
+                var active = cadence.Request;
+                int[] tiles = cadence.Tiles;
                 bool allowed = _allowDetail();
-                if (_receipt() is { } receipt && !ReferenceEquals(receipt, processedReceipt) && receipt.Context == active.Context &&
+                if (_receipt() is { } receipt && receipt != processedReceipt && receipt.Context == active.Context &&
                     receipt.PresentedSequence <= long.MaxValue / 166_667L &&
                     manifests.TryGetValue(receipt.PresentedSequence * 166_667L, out var acknowledged))
                 {
                     processedReceipt = receipt;
-                    for (int i = receipt.TilePage * 64; i < Math.Min(tiles.Length, (receipt.TilePage + 1) * 64); i++)
-                        if ((receipt.CachedTileMask & (1UL << (i % 64))) != 0) confirmed[tiles[i]] = acknowledged[tiles[i]];
+                    cadence.Acknowledge(receipt, acknowledged, now);
                 }
                 long deadline = pending is null ? nextFrameAt : pending.CapturedAtTimestamp + period;
                 var budget = new NativeDetailRenderBudget(deadline, TransportCongested: !allowed);
@@ -200,7 +200,8 @@ internal sealed partial class NativeDetailCaptureWorker
                     if (refiner.IsFailed) throw new IOException(refiner.Failure);
                     // A request may have advanced while the encoder was busy.
                     // Drop that old optional envelope, never re-label it.
-                    if (submittedRequest?.Context == active.Context)
+                    if (submittedRequest?.Context == active.Context &&
+                        cadence.ShouldPublish(refined, now, _input.LastActivityAt))
                     {
                         var manifest = new DetailManifest(active.Context, refined.Sequence, refined.CopyVersions());
                         PublishFrame(new(manifest, encoded, surface.CapturedAtTimestamp));
@@ -211,7 +212,7 @@ internal sealed partial class NativeDetailCaptureWorker
                         {
                             if (!stability.TryGetValue(tile, out var stable) || stable.Version != manifest[tile])
                             { stability[tile] = stable = (manifest[tile], now, 0); Interlocked.Increment(ref _contentChanges); }
-                            if (confirmed.TryGetValue(tile, out long confirmedVersion) && confirmedVersion == manifest[tile]) continue;
+                            if (cadence.Confirmed(tile, manifest[tile])) continue;
                             if (!allowed || Volatile.Read(ref _sendQueueFull) || Volatile.Read(ref _compressedCount) >= 2 ||
                                 Stopwatch.GetElapsedTime(stable.At, now).TotalMilliseconds < 250 ||
                                 (stable.QueuedAt != 0 && Stopwatch.GetElapsedTime(stable.QueuedAt, now).TotalSeconds < 2)) continue;
@@ -246,7 +247,7 @@ internal sealed partial class NativeDetailCaptureWorker
                 {
                     // A static desktop still needs periodic base presentations for later patches.
                     // Poll for real desktop changes independently of these duplicate IDRs.
-                    bool repeatDue = !active.Extended || now - lastSubmitAt >= Stopwatch.Frequency / 11;
+                    bool repeatDue = cadence.RepeatDue(now, lastSubmitAt, inputAt);
                     var surface = source.TryAcquire(repeatUnchanged: scheduled && repeatDue);
                     if (surface is null && scheduled) nextIdlePollAt = now + Stopwatch.Frequency / 120;
                     if (source.IsFailed) throw new IOException(source.Failure);

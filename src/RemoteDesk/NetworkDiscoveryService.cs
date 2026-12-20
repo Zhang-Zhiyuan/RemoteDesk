@@ -619,14 +619,12 @@ internal static class NetworkDiscoveryService
                 RemoteDeviceIdentity.Normalize(response.DeviceId)) { WindowsSshPort = response.ValidWindowsSshPort };
         }
 
-        foreach (DiscoveredHost host in (await tcpProbeTask.ConfigureAwait(false))
-            .Concat(await ipv6Task.ConfigureAwait(false)))
+        // Both UDP families report device identity and capabilities. The TCP
+        // banner only confirms the endpoint, so use it to fill gaps last.
+        foreach (DiscoveredHost host in (await ipv6Task.ConfigureAwait(false))
+            .Concat(await tcpProbeTask.ConfigureAwait(false)))
         {
-            string key = $"{host.Address}:{host.Port}";
-            if (!discovered.ContainsKey(key))
-            {
-                discovered[key] = host;
-            }
+            discovered.TryAdd($"{host.Address}:{host.Port}", host);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
