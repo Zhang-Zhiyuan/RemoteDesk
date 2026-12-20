@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import socket
 import struct
 import sys
+import tempfile
 import unittest
 import uuid
 from unittest import mock
@@ -108,6 +110,25 @@ class RelayServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(response["ok"])
         self.assertNotIn("serverVersion", response)
         self.assertNotIn("serverSourceSha256", response)
+
+    async def test_multichunk_update_download_without_asyncio_to_thread(self):
+        # The relay installer accepts Python 3.8, which lacks asyncio.to_thread.
+        body = bytes(range(251)) * 1100
+        digest = hashlib.sha256(body).hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            (directory / (digest + ".bin")).write_bytes(body)
+            self.relay.updates = relay.UpdateChannel(directory)
+            self.relay.updates.tickets["linux-python"] = dict(size=len(body), sha256=digest)
+            reader, writer = await self.connect()
+            with mock.patch.object(self.relay.updates, "refresh"), \
+                    mock.patch.object(asyncio, "to_thread", None, create=True):
+                await write_json(writer, dict(version=1, role="update-package", token=TOKEN,
+                                               updatePlatform="linux-python", sha256=digest))
+                self.assertEqual({"ok": True, "size": len(body)}, await read_json(reader))
+                self.assertEqual(body, await asyncio.wait_for(reader.readexactly(len(body)), 5))
+                writer.close()
+                await writer.wait_closed()
 
     async def test_health_includes_pending_sessions(self):
         with mock.patch.dict(self.relay.pending, {"pending": object()}):

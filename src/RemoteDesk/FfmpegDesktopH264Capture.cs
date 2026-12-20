@@ -617,9 +617,8 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
         }
 
         var failures = new List<string>();
-        bool useEncoderPreferenceCache = true;
         bool startupDeadlineExpired = false;
-        foreach (string ffmpegPath in ffmpegPaths)
+        foreach (string ffmpegPath in GetStartupPaths(options, ffmpegPaths))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (options.Backend == FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0 &&
@@ -656,7 +655,7 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
                         DefaultStartupTimeout,
                         GetProductionStallTimeout(options.Backend),
                         cancellationToken,
-                        useEncoderPreferenceCache,
+                        useEncoderPreferenceCache: true,
                         useEncoderSpecificStartupTimeouts: true)
                     .ConfigureAwait(false);
             if (start.Started)
@@ -668,10 +667,6 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
                 $"{ffmpegPath}: {start.FailureDetail}");
             startupDeadlineExpired |=
                 start.StartupDeadlineExpired;
-            // A preference learned with one FFmpeg build must not prevent a
-            // later PATH candidate from exploring all of its encoder
-            // implementations.
-            useEncoderPreferenceCache = false;
         }
 
         return new FfmpegDesktopH264CaptureStartResult(
@@ -681,6 +676,30 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
                 : string.Join(" | ", failures),
             StartupDeadlineExpired:
                 startupDeadlineExpired);
+    }
+
+    internal static IReadOnlyList<string> GetStartupPaths(
+        FfmpegDesktopH264CaptureOptions options, IReadOnlyList<string> paths)
+    {
+        // Different builds can expose the same filters but fail to create
+        // D3D textures on the same adapter. Reuse a proven build across size
+        // changes. Never add a cached executable back to the discovery list.
+        if (paths.Count < 2 || options.Backend != FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0 ||
+            options.DesktopDuplicationTarget is null ||
+            ReadEncoderPreference(options.Backend) is not { } preferred ||
+            preferred.Options.DesktopDuplicationTarget != options.DesktopDuplicationTarget)
+            return paths;
+
+        for (int i = 0; i < paths.Count; i++)
+        {
+            if (!PathsEqual(paths[i], preferred.ExecutablePath)) continue;
+            if (i == 0) return paths;
+            var ordered = paths.ToArray();
+            Array.Copy(ordered, 0, ordered, 1, i);
+            ordered[0] = paths[i];
+            return ordered;
+        }
+        return paths;
     }
 
     internal static Task<FfmpegDesktopH264CaptureStartResult> TryStartAsync(
@@ -976,6 +995,7 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
             bool candidateFailed = false;
             bool candidateStartupDeadlineExpired =
                 false;
+            bool invalidDuplicationTexture = false;
             long candidateStartedAt = Stopwatch.GetTimestamp();
             try
             {
@@ -1033,9 +1053,17 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
                         usedVerifiedEncoderFastPath);
                 }
 
+                string detail = capture.FailureDetail;
                 failures.Add(
                     $"hardware encoder {GetEncoderName(encoder)}: " +
-                    NormalizeFailure(capture.FailureDetail));
+                    NormalizeFailure(detail));
+                // Every encoder below consumes the same scale_d3d11 NV12
+                // texture. E_INVALIDARG at this filter occurs before the
+                // encoder opens. Move on to the next FFmpeg build directly.
+                invalidDuplicationTexture =
+                    options.Backend == FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0 &&
+                    detail.Contains("Could not create the texture (80070057)", StringComparison.Ordinal) &&
+                    detail.Contains("Failed to configure output pad on Parsed_scale_d3d11_", StringComparison.Ordinal);
                 candidateStartupDeadlineExpired =
                     capture.StartupDeadlineExpired;
                 startupDeadlineExpired |=
@@ -1088,6 +1116,7 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
                     preferredEncoder);
             }
 
+            if (invalidDuplicationTexture) break;
             if (ShouldStopDdaDiscoveryAfterStartupDeadline(
                     options.Backend,
                     useEncoderSpecificStartupTimeouts,

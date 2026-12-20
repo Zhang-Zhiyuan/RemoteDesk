@@ -46,23 +46,33 @@ public sealed partial class MainForm
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromMinutes(10));
             await update.DownloadAsync(options, file, timeout.Token);
-            if (token.IsCancellationRequested || !CanApplyFleetUpdate(options)) return;
-            int port = _hostServer.IsRunning ? _hostServer.ListeningPort : 0;
-            string marker = Path.Combine(directory, $"{Guid.NewGuid():N}.tmp");
-            try
+            if (token.IsCancellationRequested) return;
+            void ShowDeferred()
             {
-                using (var writer = new StreamWriter(new FileStream(marker, FileMode.CreateNew))) writer.Write(update.Sha256);
-                File.Move(marker, retry, overwrite: true);
+                if (!_isClosing && !IsDisposed && _settings.Relay.AutoUpdate)
+                    SetRelayStatus($"已暂缓安装 RemoteDesk {update.Version}，空闲后将重新检查。", MutedTextColor);
             }
-            finally { File.Delete(marker); }
+            if (!CanApplyFleetUpdate(options))
+            {
+                ShowDeferred();
+                return;
+            }
+            int port = _hostServer.IsRunning ? _hostServer.ListeningPort : 0;
+            // The helper has already received its health check and resume
+            // arguments. Don't resume a listener the user has since stopped.
             bool Idle() => !token.IsCancellationRequested && !IsDisposed &&
-                (bool)Invoke(new Func<bool>(() => CanApplyFleetUpdate(options)));
+                (bool)Invoke(new Func<bool>(() => !token.IsCancellationRequested && CanApplyFleetUpdate(options) &&
+                    (_hostServer.IsRunning ? _hostServer.ListeningPort : 0) == port));
             try
             {
                 await Task.Run(() => RemoteUpdater.ScheduleApplyAndRestart(file, target, Environment.ProcessId, port,
-                    msg => _diagnosticLog.Append("UPDATE", msg), Environment.Exit, update.Sha256, update.Build, Idle), token);
+                    msg => _diagnosticLog.Append("UPDATE", msg), Environment.Exit, update.Sha256, update.Build, Idle, retry), token);
             }
-            catch (OperationCanceledException) { File.Delete(retry); throw; }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                ShowDeferred();
+                return;
+            }
             file = null; // The updater now owns this file, including rollback and cleanup.
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }

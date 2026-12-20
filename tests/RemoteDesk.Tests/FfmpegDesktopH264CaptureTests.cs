@@ -1720,6 +1720,56 @@ public sealed class FfmpegDesktopH264CaptureTests
             frame.Flags);
     }
 
+    [Theory]
+    [InlineData("Could not create the texture (80070057)\nFailed to configure output pad on Parsed_scale_d3d11_1", true)]
+    [InlineData("Could not create the texture (80070057)", false)]
+    [InlineData("Could not create the texture (8007000E)\nFailed to configure output pad on Parsed_scale_d3d11_1", false)]
+    public async Task DdaSkipsRemainingEncodersOnlyOnInvalidSharedScaleTexture(string error, bool skip)
+    {
+        int attempts = 0;
+        var result = await FfmpegDesktopH264Capture.TryStartAsync(
+            CreateOptions(FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0), "fake.exe",
+            (_, _) => ++attempts == 1
+                ? FakeFfmpegProcess.Exited(error)
+                : FakeFfmpegProcess.Streaming([BuildProbeStream(0xB3)]),
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), CancellationToken.None);
+        using var capture = result.Capture;
+        Assert.Equal(skip ? 1 : 2, attempts);
+        Assert.Equal(!skip, result.Started);
+    }
+
+    [Fact]
+    public async Task DdaPrefersSuccessfulExecutableAcrossResizesOnlyForSameTargetAndAvailablePath()
+    {
+        FfmpegDesktopH264Capture.ResetEncoderPreferenceCacheForTests();
+        try
+        {
+            var options = CreateOptions(FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0);
+            string[] paths = ["first.exe", "second.exe", "working.exe", "last.exe"];
+            var result = await FfmpegDesktopH264Capture.TryStartAsync(options, paths[2],
+                (_, _) => FakeFfmpegProcess.Streaming([BuildProbeStream(0xB3)]),
+                TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), CancellationToken.None,
+                useEncoderPreferenceCache: true);
+            using var capture = result.Capture;
+            Assert.True(result.Started, result.FailureDetail);
+            var resized = options with { OutputSize = new Size(3840, 2160) };
+            Assert.Equal(["working.exe", "first.exe", "second.exe", "last.exe"],
+                FfmpegDesktopH264Capture.GetStartupPaths(resized, paths));
+            Assert.Equal("first.exe", paths[0]);
+            var other = options with
+            {
+                DesktopDuplicationTarget = options.DesktopDuplicationTarget! with { AdapterIndex = 7 }
+            };
+            Assert.Same(paths, FfmpegDesktopH264Capture.GetStartupPaths(other, paths));
+            string[] remaining = paths[..2];
+            Assert.Same(remaining, FfmpegDesktopH264Capture.GetStartupPaths(resized, remaining));
+        }
+        finally
+        {
+            FfmpegDesktopH264Capture.ResetEncoderPreferenceCacheForTests();
+        }
+    }
+
     [Fact]
     public async Task VerifiedDdaReconnectTriesOnlyLastKnownGoodEncoder()
     {

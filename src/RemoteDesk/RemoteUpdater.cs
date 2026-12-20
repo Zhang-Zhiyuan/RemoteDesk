@@ -110,7 +110,8 @@ internal static class RemoteUpdater
         Action<int> exitProcess,
         string? publisherSha256 = null,
         string? publisherBuild = null,
-        Func<bool>? canApply = null)
+        Func<bool>? canApply = null,
+        string? attemptPath = null)
     {
         ArgumentNullException.ThrowIfNull(log);
         ArgumentNullException.ThrowIfNull(exitProcess);
@@ -147,7 +148,7 @@ internal static class RemoteUpdater
         int updaterProcessId;
         try
         {
-            using Process process = StartUpdaterProcess(
+            ProcessStartInfo startInfo = CreateUpdaterProcessStartInfo(
                 scriptPath,
                 processId,
                 packageFullPath,
@@ -159,6 +160,7 @@ internal static class RemoteUpdater
                 trustedPackage.FileSha256,
                 trustedPackage.SignerCertificateSha256,
                 trustedPackage.AuthenticodeRequired);
+            using Process process = StartAndCommitUpdater(startInfo, updateLogPath, canApply, attemptPath, publisherSha256);
             updaterProcessId = process.Id;
         }
         catch
@@ -185,9 +187,15 @@ internal static class RemoteUpdater
             // of its script or received package.
         }
 
+        if (publisherSha256 is not null)
+        {
+            // Don't queue an extra worker between the last idle check and exit.
+            exitProcess(0);
+            return;
+        }
         _ = Task.Run(async () =>
         {
-            if (publisherSha256 is null) await Task.Delay(ExitDelayMilliseconds).ConfigureAwait(false);
+            await Task.Delay(ExitDelayMilliseconds).ConfigureAwait(false);
             exitProcess(0);
         });
     }
@@ -546,8 +554,12 @@ internal static class RemoteUpdater
             }
         }
 
+        # The parent may become busy while PowerShell starts. Until it commits
+        # through our private stdin pipe, even a startup failure must not run
+        # the installer or the rollback that relaunches the old executable.
+        Write-RemoteDeskUpdateLog "updater ready: PID=$PID"
+        if ([Console]::ReadLine() -cne 'apply') { exit 0 }
         try {
-            Write-RemoteDeskUpdateLog "updater ready: PID=$PID"
             Write-RemoteDeskUpdateLog "waiting for process $ProcessId to exit"
             for ($i = 0; $i -lt 120; $i++) {
                 $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
@@ -566,9 +578,8 @@ internal static class RemoteUpdater
                 (Test-RemoteDeskTargetProcess `
                     -CandidateProcessId $ProcessId `
                     -ExpectedPath $TargetPath)) {
-                Write-RemoteDeskUpdateLog "process did not exit in time, stopping it"
-                Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
-                Start-Sleep -Milliseconds 500
+                Write-RemoteDeskUpdateLog "process did not exit in time, leaving it running"
+                exit 1
             }
 
             if (-not (Test-Path -LiteralPath $PackagePath -PathType Leaf)) {
@@ -727,35 +738,46 @@ internal static class RemoteUpdater
         }
         """;
 
-    private static Process StartUpdaterProcess(
-        string scriptPath,
-        int processId,
-        string packagePath,
-        string targetPath,
-        string backupPath,
-        string logPath,
-        string targetDirectory,
-        int healthPort,
-        string expectedPackageSha256,
-        string expectedSignerCertificateSha256,
-        bool authenticodeRequired)
+    internal static Process StartAndCommitUpdater(ProcessStartInfo startInfo, string logPath,
+        Func<bool>? canApply, string? attemptPath, string? publisherSha256)
     {
-        ProcessStartInfo startInfo = CreateUpdaterProcessStartInfo(
-            scriptPath, processId, packagePath, targetPath, backupPath, logPath,
-            targetDirectory, healthPort, expectedPackageSha256,
-            expectedSignerCertificateSha256, authenticodeRequired);
         Process process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("启动远程更新脚本失败，现有程序保持运行。");
+        string? marker = null;
+        bool recorded = false;
         try
         {
             WaitForUpdaterReady(process, logPath, TimeSpan.FromSeconds(10));
+            if (attemptPath is not null)
+            {
+                ArgumentNullException.ThrowIfNull(publisherSha256);
+                marker = $"{attemptPath}.{Guid.NewGuid():N}.tmp";
+                using var writer = new StreamWriter(new FileStream(marker, FileMode.CreateNew));
+                writer.Write(publisherSha256);
+            }
+            if (canApply is not null && !canApply())
+                throw new OperationCanceledException("设备正在使用或自动更新已关闭。");
+            if (process.HasExited)
+                throw new InvalidOperationException("远程更新脚本已退出，现有程序保持运行。");
+            // Publish the one-hour rollback guard only at handoff. A busy
+            // device must not replace an earlier package's rollback guard.
+            if (marker is not null)
+            {
+                File.Move(marker, attemptPath!, overwrite: true);
+                recorded = true;
+            }
+            process.StandardInput.WriteLine("apply");
             return process;
         }
         catch
         {
-            // Until the ready acknowledgement the parent has not scheduled its
-            // exit, so this owned child cannot have begun replacing the EXE.
-            try { if (!process.HasExited) process.Kill(); }
+            // EOF without an explicit commit leaves the current app in charge,
+            // even if terminating this owned helper fails.
+            if (recorded) TryDeleteFile(attemptPath!);
+            else if (marker is not null) TryDeleteFile(marker);
+            try { process.StandardInput.Close(); }
+            catch (IOException) { }
+            try { if (!process.WaitForExit(1000)) process.Kill(); }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
             process.Dispose();
@@ -797,6 +819,8 @@ internal static class RemoteUpdater
         bool authenticodeRequired)
     {
         var startInfo = CreateWindowsPowerShellStartInfo(targetDirectory);
+        startInfo.RedirectStandardInput = true;
+        startInfo.StandardInputEncoding = Encoding.ASCII;
         startInfo.ArgumentList.Add("-NoProfile");
         startInfo.ArgumentList.Add("-NonInteractive");
         startInfo.ArgumentList.Add("-ExecutionPolicy");

@@ -30,7 +30,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.77"
+RELAY_RELEASE_VERSION = "1.0.78"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -138,8 +138,9 @@ class UpdateChannel:
                     return
                 await write_json(writer, {"ok": True, "size": ticket["size"]})
                 remaining = info.st_size
+                loop = asyncio.get_running_loop()
                 while remaining:
-                    chunk = await asyncio.to_thread(source.read, min(128 * 1024, remaining))
+                    chunk = await loop.run_in_executor(None, source.read, min(128 * 1024, remaining))
                     if not chunk:
                         return
                     writer.write(chunk)

@@ -353,8 +353,94 @@ public sealed class RemoteUpdaterTests
     {
         string script = RemoteUpdater.CreateUpdaterScript();
         int acknowledgement = script.IndexOf("Write-RemoteDeskUpdateLog \"updater ready: PID=$PID\"", StringComparison.Ordinal);
+        int approval = script.IndexOf("[Console]::ReadLine()", StringComparison.Ordinal);
         int wait = script.IndexOf("Write-RemoteDeskUpdateLog \"waiting for process", StringComparison.Ordinal);
-        Assert.True(acknowledgement >= 0 && acknowledgement < wait);
+        Assert.True(acknowledgement >= 0 && acknowledgement < approval && approval < wait);
+        Assert.DoesNotContain("Stop-Process -Id $ProcessId", script, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("startup-failure")]
+    [InlineData("busy")]
+    [InlineData("busy-after-rollback")]
+    [InlineData("callback-failure")]
+    [InlineData("eof")]
+    [InlineData("idle")]
+    [InlineData("manual")]
+    public async Task UpdaterRequiresFinalApprovalBeforeTakingOwnership(string state)
+    {
+        string directory = Directory.CreateTempSubdirectory("RemoteDesk.Handoff.").FullName;
+        try
+        {
+            string script = Path.Combine(directory, "handoff.ps1");
+            string log = Path.Combine(directory, "handoff.log");
+            string attempt = Path.Combine(directory, "attempt");
+            string hash = new('a', 64);
+            string previous = new('b', 64);
+            if (state == "busy-after-rollback") File.WriteAllText(attempt, previous);
+            // Keep the production startup and handoff only. No executable
+            // replacement, restart, rollback or process inspection can run.
+            string production = RemoteUpdater.CreateUpdaterScript();
+            int ready = production.IndexOf("Write-RemoteDeskUpdateLog \"updater ready:", StringComparison.Ordinal);
+            int wait = production.IndexOf("Write-RemoteDeskUpdateLog \"waiting for process", StringComparison.Ordinal);
+            int installer = production.LastIndexOf("try {", wait, StringComparison.Ordinal);
+            Assert.True(ready > 0 && installer > ready);
+            string fixture = state == "startup-failure" ? production[..ready] + "exit 42" :
+                production[..installer] + "Write-RemoteDeskUpdateLog 'fixture committed'";
+            File.WriteAllText(script, fixture);
+            ProcessStartInfo info = RemoteUpdater.CreateUpdaterProcessStartInfo(
+                script, int.MaxValue, Path.Combine(directory, "received.exe"), Path.Combine(directory, "RemoteDesk.exe"),
+                Path.Combine(directory, "previous.old"), log, AppContext.BaseDirectory, 56565, hash, new string('0', 64), false);
+            bool inspected = false;
+            bool IsIdle()
+            {
+                Assert.Contains("updater ready:", File.ReadAllText(log), StringComparison.Ordinal);
+                inspected = true;
+                if (state == "callback-failure") throw new IOException("fixture error");
+                return state == "idle";
+            }
+            Process Start() => state == "manual" ? RemoteUpdater.StartAndCommitUpdater(info, log, null, null, null) :
+                RemoteUpdater.StartAndCommitUpdater(info, log, IsIdle, attempt, hash);
+            if (state == "startup-failure")
+            {
+                Assert.Throws<InvalidOperationException>(() => Start());
+                Assert.False(inspected);
+            }
+            else if (state is "busy" or "busy-after-rollback")
+            {
+                Assert.Throws<OperationCanceledException>(() => Start());
+                Assert.True(inspected);
+            }
+            else if (state == "callback-failure")
+            {
+                Assert.Throws<IOException>(() => Start());
+                Assert.True(inspected);
+            }
+            else
+            {
+                using Process child = state == "eof" ? Process.Start(info)! : Start();
+                try
+                {
+                    if (state == "eof")
+                    {
+                        RemoteUpdater.WaitForUpdaterReady(child, log, TimeSpan.FromSeconds(10));
+                        child.StandardInput.Close();
+                    }
+                    await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.Equal(0, child.ExitCode);
+                }
+                finally
+                {
+                    if (!child.HasExited) { child.Kill(); await child.WaitForExitAsync(); }
+                }
+            }
+            Assert.Equal(state is "idle" or "busy-after-rollback", File.Exists(attempt));
+            Assert.Equal(state is "idle" or "manual", File.Exists(log) && File.ReadAllText(log).Contains("fixture committed"));
+            if (state == "idle") Assert.Equal(hash, File.ReadAllText(attempt));
+            if (state == "busy-after-rollback") Assert.Equal(previous, File.ReadAllText(attempt));
+            Assert.Empty(Directory.GetFiles(directory, "*.tmp"));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 
     [Theory]
