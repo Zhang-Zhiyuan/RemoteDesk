@@ -38,11 +38,26 @@ internal static class NativeDetailIdleProbe
         {
             AutoScaleMode = AutoScaleMode.None, FormBorderStyle = FormBorderStyle.None,
             StartPosition = FormStartPosition.Manual, Location = location,
-            ClientSize = crop.Size, TopMost = true, ShowInTaskbar = false
+            ClientSize = crop.Size, ShowInTaskbar = false
         };
-        canvas.Show(); canvas.Refresh(); Application.DoEvents();
+        canvas.Show();
+        canvas.TopMost = true;
+        canvas.BringToFront();
+        canvas.Refresh();
+        Application.DoEvents();
         if (canvas.RectangleToScreen(canvas.ClientRectangle) != new Rectangle(location, crop.Size))
             throw new IOException("Fixture does not cover the crop.");
+        // The shell's opening animation can briefly leave the old window as
+        // the hit-test target. Start the capture worker only after it settles.
+        Point sample = canvas.PointToScreen(new(960, 540));
+        long opening = Environment.TickCount64;
+        while (WindowFromPoint(sample) != canvas.Handle)
+        {
+            if (!canvas.Visible || Environment.TickCount64 - opening > 1500)
+                throw new IOException("Fixture obscured before capture.");
+            Thread.Sleep(10);
+            Application.DoEvents();
+        }
         var request = new NativeDetailRequest(new(1, 1, crop.Width, crop.Height), new(0, 0, crop.Width, crop.Height), true, true);
         using var cache = new NativeDetailViewerSession();
         cache.BeginRequest(request);
@@ -56,13 +71,14 @@ internal static class NativeDetailIdleProbe
             int[] counts = new int[3];
             int page = 0, repeats = 0, minCache = 135, versionChanges = 0;
             int center = request.Context.TileCount / 2;
-            long previousVersion = 0;
+            long previousVersion = 0, lastCapture = 0;
+            double longestGapMs = 0;
             while (Environment.TickCount64 - start < 35_000)
             {
                 Application.DoEvents();
                 if (worker.Completion.IsCompleted || !canvas.Visible || canvas.WindowState != FormWindowState.Normal)
                     throw new IOException(worker.Failure ?? "Fixture stopped.");
-                if (WindowFromPoint(canvas.PointToScreen(new(960, 540))) != canvas.Handle)
+                if (WindowFromPoint(sample) != canvas.Handle)
                     throw new IOException("Fixture obscured.");
                 while (worker.TryTakeTransfer(out var patch) && patch is not null)
                     for (int offset = 0; offset < patch.Encoded.Length; offset += DetailWire.ChunkBytes)
@@ -77,6 +93,9 @@ internal static class NativeDetailIdleProbe
                     Console.WriteLine($"Edit painted in {Stopwatch.GetElapsedTime(input.LastActivityAt).TotalMilliseconds:F1} ms.");
                 }
                 if (worker.TakeLatest() is not { } frame) { Thread.Sleep(1); continue; }
+                if (lastCapture > 0 && completeAt != 0)
+                    longestGapMs = Math.Max(longestGapMs, Stopwatch.GetElapsedTime(lastCapture, frame.CapturedAt).TotalMilliseconds);
+                lastCapture = frame.CapturedAt;
                 var identity = new NativeDetailFrameIdentity(frame.Manifest, frame.Video.SourceTime100Nanoseconds);
                 cache.ObserveNativeBase(identity);
                 cache.TryPresent(identity, identity.DecoderSampleTime, new(Stopwatch.GetTimestamp() + Stopwatch.Frequency));
@@ -106,7 +125,10 @@ internal static class NativeDetailIdleProbe
                     double capture = Stopwatch.GetElapsedTime(input.LastActivityAt, frame.CapturedAt).TotalMilliseconds;
                     double delivered = Stopwatch.GetElapsedTime(input.LastActivityAt).TotalMilliseconds;
                     Console.WriteLine($"Minimum cached {minCache}; center changed {versionChanges} times before edit. {worker.Diagnostics}");
-                    Console.WriteLine($"Static 3 s: {repeats} bases, {steadyBytes} H.264 bytes. Changed base captured at {capture:F1} ms, arrived at {delivered:F1} ms.");
+                    string coverage = minCache == request.Context.TileCount && versionChanges == 0
+                        ? "Full cache" : "Cache invalidated during sample";
+                    Console.WriteLine($"{coverage}, 3 s: {repeats} bases, {steadyBytes} H.264 bytes. Longest capture gap after fill {longestGapMs:F1} ms.");
+                    Console.WriteLine($"Changed center version captured at {capture:F1} ms, arrived at {delivered:F1} ms.");
                     return;
                 }
                 if (changedAt > 0 && now - changedAt > 1000)

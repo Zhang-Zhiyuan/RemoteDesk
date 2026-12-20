@@ -277,6 +277,19 @@ times 6/64-tile GPU comparisons and checks one-bit changes in all 64 tiles; its
 GPU query waits belong only to that microbenchmark. See
 [fixes, retained failures and timing scope](../../docs/NativeDetailRefinement-20260914.md).
 
+## Windows static desktop traffic
+
+```powershell
+dotnet run --project experiments/VideoQualityProbe -c Release -- --native-detail-idle artifacts/text-clarity-new
+```
+
+Use a visible 1080p or larger desktop. Keep the centered fixture unobstructed.
+The probe uses the production capture helper and tile cache, simulates presentation
+receipts locally, and counts H.264 payload bytes for three seconds after warm-up.
+Compare runs with full cache coverage separately from cache invalidations. The
+final timing runs from a test edit to the first changed center tile version at
+the capture helper output. It excludes the network and display.
+
 ## Actual Windows viewer session
 
 ```powershell
