@@ -435,6 +435,32 @@ public sealed class LowLatencyVideoTransportTests
     }
 
     [Fact]
+    public void ViewerBindBudgetIncludesSlowSocketRotationsWithoutBurstingOrSendingLate()
+    {
+        TimeSpan elapsed = TimeSpan.Zero;
+        int attempts = 0;
+        while (elapsed < LowLatencyVideoBindPolicy.ViewerTimeout)
+        {
+            if (attempts > 0 && attempts % LowLatencyVideoViewerTransport.BindProbeAttemptsPerSocket == 0)
+                elapsed += TimeSpan.FromMilliseconds(180);
+            if (elapsed >= LowLatencyVideoBindPolicy.ViewerTimeout) break;
+            var delay = LowLatencyVideoBindPolicy.NextProbeDelay(++attempts, elapsed);
+            Assert.InRange(attempts, 1, LowLatencyVideoBindPolicy.NominalProbeAttemptBudget);
+            if (elapsed + delay < LowLatencyVideoBindPolicy.ViewerTimeout)
+                Assert.InRange(delay.TotalMilliseconds, 150, 200);
+            elapsed += delay;
+        }
+
+        Assert.InRange(attempts, 12, LowLatencyVideoBindPolicy.NominalProbeAttemptBudget);
+        Assert.Equal(TimeSpan.FromMilliseconds(180),
+            LowLatencyVideoBindPolicy.NextProbeDelay(3, TimeSpan.FromMilliseconds(420)));
+        Assert.Equal(TimeSpan.FromMilliseconds(10),
+            LowLatencyVideoBindPolicy.NextProbeDelay(12, TimeSpan.FromMilliseconds(2990)));
+        Assert.Equal(TimeSpan.Zero,
+            LowLatencyVideoBindPolicy.NextProbeDelay(12, TimeSpan.FromMilliseconds(3100)));
+    }
+
+    [Fact]
     public void BindRetryPolicyProvidesTwoStageHostDeadlinesAndProbeBudget()
     {
         Assert.Equal(

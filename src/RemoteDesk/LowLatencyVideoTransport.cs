@@ -111,6 +111,20 @@ internal static class LowLatencyVideoBindPolicy
         TimeSpan.FromMilliseconds(HostReadyTimeoutMilliseconds);
     internal static readonly TimeSpan ProbeInterval =
         TimeSpan.FromMilliseconds(ProbeIntervalMilliseconds);
+
+    // Count socket setup and send time against the current interval instead
+    // of adding 200 ms after each operation. Never burst after a long stall.
+    internal static TimeSpan NextProbeDelay(int attempts, TimeSpan elapsed)
+    {
+        int elapsedMs = (int)Math.Min(ViewerTimeoutMilliseconds, elapsed.TotalMilliseconds);
+        int remaining = ViewerTimeoutMilliseconds - elapsedMs;
+        if (attempts >= NominalProbeAttemptBudget)
+            return TimeSpan.FromMilliseconds(remaining);
+
+        const int minSpacing = ProbeIntervalMilliseconds * 3 / 4;
+        int untilDue = attempts * ProbeIntervalMilliseconds - elapsedMs;
+        return TimeSpan.FromMilliseconds(Math.Min(remaining, Math.Max(minSpacing, untilDue)));
+    }
 }
 
 internal static class LowLatencyVideoFeedbackPolicy
@@ -4121,6 +4135,7 @@ internal sealed partial class LowLatencyVideoViewerTransport : IAsyncDisposable
     private async Task FeedbackLoopAsync(CancellationToken cancellationToken)
     {
         int probesOnCurrentSocket = 0;
+        int bindAttempts = 0;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -4145,6 +4160,14 @@ internal sealed partial class LowLatencyVideoViewerTransport : IAsyncDisposable
                         return;
                     }
 
+                    // A system timer can wake slightly early on the last wait.
+                    if (bindAttempts >= LowLatencyVideoBindPolicy.NominalProbeAttemptBudget)
+                    {
+                        await Task.Delay(LowLatencyVideoBindPolicy.NextProbeDelay(
+                            bindAttempts, Stopwatch.GetElapsedTime(_startedAt)), cancellationToken);
+                        continue;
+                    }
+
                     if (probesOnCurrentSocket >=
                         BindProbeAttemptsPerSocket)
                     {
@@ -4159,11 +4182,14 @@ internal sealed partial class LowLatencyVideoViewerTransport : IAsyncDisposable
                         }
                     }
 
-                    if (Volatile.Read(ref _state) != 1)
+                    // Rotating a socket can finish after the handshake deadline.
+                    if (Volatile.Read(ref _state) != 1 ||
+                        Stopwatch.GetElapsedTime(_startedAt) >= BindTimeout)
                     {
                         continue;
                     }
 
+                    bindAttempts++;
                     try
                     {
                         await SendBindProbeAsync(cancellationToken);
@@ -4244,6 +4270,13 @@ internal sealed partial class LowLatencyVideoViewerTransport : IAsyncDisposable
                 else if (state == 4)
                 {
                     return;
+                }
+
+                if (state == 1)
+                {
+                    await Task.Delay(LowLatencyVideoBindPolicy.NextProbeDelay(
+                        bindAttempts, Stopwatch.GetElapsedTime(_startedAt)), cancellationToken);
+                    continue;
                 }
 
                 TimeSpan interval =
