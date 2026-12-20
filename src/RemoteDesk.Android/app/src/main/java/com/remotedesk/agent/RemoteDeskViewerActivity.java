@@ -242,7 +242,7 @@ public final class RemoteDeskViewerActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        acquireViewerWifiLock();
+        if (!sessionEnded) acquireViewerWifiLock();
     }
 
     private void buildViewerUi(String host, int port) {
@@ -422,21 +422,23 @@ public final class RemoteDeskViewerActivity extends Activity {
     }
 
     private final AtomicLong localClipboardRevision = new AtomicLong();
-    private boolean clipboardForeground;
+    private volatile boolean clipboardForeground;
     private android.content.ClipboardManager localClipboard;
     private final android.content.ClipboardManager.OnPrimaryClipChangedListener clipboardChanged =
         () -> localClipboardRevision.incrementAndGet();
 
     private boolean sendKeyboard(String text, int... keys) {
+        ViewerConnectionOwner owner = connectionOwner;
+        long generation = owner == null ? 0 : owner.inputCapabilityGeneration.get();
         if (text == null && keys.length == 2 && keys[0] == 0x11) {
-            if (keys[1] == 0x56) return requestClipboard(false, true, false);
+            if (keys[1] == 0x56) return requestClipboard(owner, false, true, false, null);
             if (keys[1] == 0x43 || keys[1] == 0x58) {
-                if (!sendKeyboardRaw(null, keys)) return false;
-                requestClipboard(true, false, true);
+                if (!sendKeyboardForOwner(owner, generation, null, keys)) return false;
+                requestClipboard(owner, true, false, true, null);
                 return true;
             }
         }
-        return sendKeyboardRaw(text, keys);
+        return sendKeyboardForOwner(owner, generation, text, keys);
     }
 
     private void sendPhoneNavigation(int key) {
@@ -455,12 +457,12 @@ public final class RemoteDeskViewerActivity extends Activity {
         if (!queued) toast("手机导航未发送：连接已变化、仅观看或输入队列繁忙");
     }
 
-    private boolean sendKeyboardRaw(String text, int... keys) {
-        ViewerConnectionOwner owner = connectionOwner;
+    private boolean sendKeyboardForOwner(ViewerConnectionOwner owner, long expectedGeneration, String text, int... keys) {
         if (!inputReady(owner)) { toast("当前仅观看或连接尚未就绪"); return false; }
         boolean queued;
         synchronized (owner.inputRoutingLock) {
             long route = owner.mouseRouteGeneration.get(), generation = owner.inputCapabilityGeneration.get();
+            if (generation != expectedGeneration || !inputReady(owner)) return false;
             List<AndroidViewerInputQueue.Command> batch = text == null
                 ? AndroidViewerKeyboard.shortcut(route, generation, keys)
                 : AndroidViewerKeyboard.text(text, route, generation, owner.remotePlatform);
@@ -810,7 +812,7 @@ public final class RemoteDeskViewerActivity extends Activity {
             canWrite ? "写入远端剪贴板后，请在远端终端粘贴、回车，按提示完成官方授权。" : "远端登录需要可写剪贴板的 Windows 或 Linux 桌面。",
             canWrite ? command -> {
                 if (!isCurrentConnectionOwner(owner)) { toast("远端连接已更换，请重新选择"); return; }
-                requestClipboard(false, false, false, command);
+                requestClipboard(owner, false, false, false, command);
             } : null,
             (capabilities & RemoteDeskProtocol.CAPABILITY_FILE_RECEIVE) != 0 ? () -> {
                 if (isCurrentConnectionOwner(owner)) pickTransferFile(true);
@@ -818,11 +820,10 @@ public final class RemoteDeskViewerActivity extends Activity {
     }
 
     private boolean requestClipboard(boolean read, boolean paste, boolean afterCopy) {
-        return requestClipboard(read, paste, afterCopy, null);
+        return requestClipboard(connectionOwner, read, paste, afterCopy, null);
     }
 
-    private boolean requestClipboard(boolean read, boolean paste, boolean afterCopy, String explicitText) {
-        ViewerConnectionOwner owner = connectionOwner;
+    private boolean requestClipboard(ViewerConnectionOwner owner, boolean read, boolean paste, boolean afterCopy, String explicitText) {
         if (owner == null || !isCurrentConnectionOwner(owner) ||
             (owner.remoteCapabilities.get() & RemoteDeskProtocol.CAPABILITY_CLIPBOARD_TEXT) == 0) {
             toast("连接尚未就绪，或远端未提供文本剪贴板功能"); return false;
@@ -859,20 +860,23 @@ public final class RemoteDeskViewerActivity extends Activity {
             synchronized (owner.writeLock) {
                 // Recheck after waiting behind file/network writes. A queued
                 // clipboard SET or delayed paste may have been revoked meanwhile.
-                if (!isCurrentConnectionOwner(owner) || ((!request.read || afterCopy) &&
-                    (localInputPaused || owner.inputCapabilityGeneration.get() != inputGeneration))) return;
-                if (SystemClock.elapsedRealtime() >= request.deadlineMillis) {
-                    updateStatus(owner, "剪贴板请求已超时，未发送，请重试。"); return;
+                if (!isCurrentConnectionOwner(owner)) return;
+                if ((owner.remoteCapabilities.get() & RemoteDeskProtocol.CAPABILITY_CLIPBOARD_TEXT) == 0 ||
+                    ((!request.read || afterCopy) && (localInputPaused || owner.inputCapabilityGeneration.get() != inputGeneration))) {
+                    updateStatus(owner, "远端剪贴板或输入状态已变化，未发送。请重试。"); return;
+                }
+                if (!owner.clipboard.maySend(request, localClipboardRevision.get(), SystemClock.elapsedRealtime(), clipboardForeground)) {
+                    updateStatus(owner, "剪贴板或前台状态已变化，或请求已超时，未发送。请重试。"); return;
                 }
                 sent = true;
                 if (!sendControlMessageIfCurrent(owner, payload)) return;
             }
             updateStatus(owner, "正在等待远端剪贴板确认…");
             long remaining = Math.max(0, request.deadlineMillis - SystemClock.elapsedRealtime());
-            if (!request.completed.await(remaining, TimeUnit.MILLISECONDS)) {
-                updateStatus(owner, "等待远端剪贴板超时，未覆盖手机内容或触发粘贴；可重新连接后重试。"); return;
-            }
-            if (!request.success || !isCurrentConnectionOwner(owner) || SystemClock.elapsedRealtime() >= request.deadlineMillis) return;
+            request.completed.await(remaining, TimeUnit.MILLISECONDS);
+            if (!isCurrentConnectionOwner(owner)) return;
+            String error = request.resultError(SystemClock.elapsedRealtime());
+            if (error != null) { updateStatus(owner, error); return; }
             if (request.read) {
                 runOnUiThread(() -> {
                     if (!isCurrentConnectionOwner(owner)) return;
@@ -887,7 +891,10 @@ public final class RemoteDeskViewerActivity extends Activity {
                 });
             } else if (paste) {
                 runOnUiThread(() -> {
-                    if (!isCurrentConnectionOwner(owner) || owner.inputCapabilityGeneration.get() != inputGeneration) return;
+                    if (!isCurrentConnectionOwner(owner)) return;
+                    if (owner.inputCapabilityGeneration.get() != inputGeneration) {
+                        updateStatus(owner, "文字已写入远端剪贴板，输入状态已变化，未触发粘贴。"); return;
+                    }
                     if (!clipboardForeground || !owner.clipboard.canApply(request, localClipboardRevision.get(), SystemClock.elapsedRealtime())) {
                         updateStatus(owner, "文字已发送，但剪贴板或当前应用已变化，或请求已超时，未触发粘贴。"); return;
                     }
@@ -895,8 +902,9 @@ public final class RemoteDeskViewerActivity extends Activity {
                         (owner.remoteCapabilities.get() & RemoteDeskProtocol.CAPABILITY_CLIPBOARD_PASTE_SHORTCUT) == 0) {
                         updateStatus(owner, "文字已写入远端剪贴板；此旧版 Android 请长按输入框粘贴，或更新远端后使用快捷粘贴。"); return;
                     }
-                    if (sendKeyboardRaw(null, 0x11, 0x56))
+                    if (sendKeyboardForOwner(owner, inputGeneration, null, 0x11, 0x56))
                         updateStatus(owner, "已写入远端剪贴板，并请求在当前输入框粘贴。");
+                    else updateStatus(owner, "文字已写入远端剪贴板，输入状态已变化或队列忙，未触发粘贴。");
                 });
             } else updateStatus(owner, "已写入远端文本剪贴板。");
         } catch (InterruptedException stopped) {
@@ -1233,10 +1241,11 @@ public final class RemoteDeskViewerActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (sessionEnded) return;
+        localClipboardRevision.incrementAndGet();
         clipboardForeground = true;
         privacyHandler.removeCallbacks(privacyPoll);
         privacyHandler.post(privacyPoll);
-        localClipboardRevision.incrementAndGet();
         if (localClipboard == null) {
             localClipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             if (localClipboard != null) localClipboard.addPrimaryClipChangedListener(clipboardChanged);
@@ -1623,6 +1632,7 @@ public final class RemoteDeskViewerActivity extends Activity {
                 });
             } else if (control.kind == RemoteDeskProtocol.CONTROL_CAPTURE_TARGET_CHANGED &&
                 control.captureTargets.length > 0) {
+                localClipboardRevision.incrementAndGet();
                 owner.presentation.invalidate();
                 owner.displayGeometryReady = false;
                 updateStatus(owner, "正在切换到 " + control.captureTargets[0].displayName + "，等待画面…");
@@ -1669,10 +1679,9 @@ public final class RemoteDeskViewerActivity extends Activity {
                 boolean clipboardReply = false;
                 if (control.kind == RemoteDeskProtocol.CONTROL_CLIPBOARD_STATUS &&
                     !control.statusMessage.contains(AndroidViewerStatusText.CAPTURE_TARGET_TRAILER_PREFIX))
-                    clipboardReply = owner.clipboard.receive(false, control.success, "", SystemClock.elapsedRealtime());
-                // The operation worker reports success after consuming the ack.
-                // Do not race it with the raw host trailer/status on the UI queue.
-                if (!clipboardReply || !control.success)
+                    clipboardReply = owner.clipboard.receive(false, control.success, control.statusMessage, SystemClock.elapsedRealtime());
+                // The worker posts both success and failure after the waiting indicator.
+                if (!clipboardReply)
                     updateStatus(owner, AndroidViewerStatusText.forDisplay(control.statusMessage));
             }
             return;
@@ -2680,6 +2689,9 @@ public final class RemoteDeskViewerActivity extends Activity {
 
     private void updateStatus(String text) {
         runOnUiThread(() -> {
+            if (sessionEnded || isFinishing() || isDestroyed()) return;
+            if (connectionOwner == null && (viewerFullscreen || chrome.keyboardOpen))
+                setViewerFullscreen(false);
             statusView.setText(text);
             AndroidUiTheme.styleViewerStatusIndicator(this, connectionIndicator, text);
             toolbar.post(this::updateViewerToolbarLayout);
@@ -2692,6 +2704,15 @@ public final class RemoteDeskViewerActivity extends Activity {
         runOnUiThread(() -> {
             if (sessionEnded || isFinishing() || isDestroyed() || connectionOwner != null) return;
             sessionEnded = true;
+            running.set(false);
+            clipboardForeground = false;
+            privacyHandler.removeCallbacks(privacyPoll);
+            if (localClipboard != null) {
+                localClipboard.removePrimaryClipChangedListener(clipboardChanged);
+                localClipboard = null;
+            }
+            unregisterDefaultNetworkCallback();
+            releaseViewerWifiLock();
             setViewerFullscreen(false);
             rootLayout.setBackgroundColor(AndroidUiTheme.BACKGROUND);
             AndroidDisplay.configureEdgeToEdge(this, true);

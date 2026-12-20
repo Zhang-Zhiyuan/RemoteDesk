@@ -215,7 +215,11 @@ internal sealed partial class RemoteViewerClient : IDisposable
     private string? _pendingSelfUpdateTransferId;
     private CaptureTargetAvailabilityUpdate?
         _latestCaptureTargetAvailability;
-    private sealed record PendingScreen(CancellationTokenSource Owner, string Id);
+    private sealed record PendingScreen(CancellationTokenSource Owner, string Id)
+    {
+        internal long AdmittedAt = -1;
+        internal int RetryScheduled;
+    }
     private PendingScreen? _pendingScreen;
     private IReadOnlyList<CaptureTargetInfo>? _advertisedScreens;
     internal bool ScreenSelectionPending => Volatile.Read(ref _pendingScreen) is { } change &&
@@ -2605,7 +2609,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
         CancellationTokenSource? expectedConnection,
         MessageType messageType = MessageType.Control,
         long? expectedInputRevision = null,
-        CancellationToken operationCancellation = default)
+        CancellationToken operationCancellation = default,
+        PendingScreen? screenSelection = null)
     {
         TcpClient? tcpClient = _tcpClient;
         NetworkStream? stream = _stream;
@@ -2627,10 +2632,11 @@ internal sealed partial class RemoteViewerClient : IDisposable
         {
             bool admitted = true;
             await Protocol.WriteMessageAsync(stream, messageType, payload, session, _writeLock, cancellationTokenSource.Token,
-                expectedInputRevision.HasValue || operationCancellation.CanBeCanceled
+                expectedInputRevision.HasValue || operationCancellation.CanBeCanceled || screenSelection is not null
                     ? () => admitted = !operationCancellation.IsCancellationRequested &&
                         (expectedInputRevision is not { } revision || IsLocalInputIntentCurrent(revision)) &&
-                        IsCurrentConnection(expectedConnection)
+                        IsCurrentConnection(expectedConnection) &&
+                        (screenSelection is null || AdmitScreenSelection(screenSelection))
                     : null);
             return admitted;
         }
@@ -2640,6 +2646,21 @@ internal sealed partial class RemoteViewerClient : IDisposable
             tcpClient.Close();
             return false;
         }
+    }
+
+    private bool AdmitScreenSelection(PendingScreen selection)
+    {
+        // Only the latest request may enter the wire, including watchdog retries.
+        if (!ReferenceEquals(Volatile.Read(ref _pendingScreen), selection)) return false;
+        Interlocked.Exchange(ref selection.AdmittedAt, Environment.TickCount64);
+        return true;
+    }
+
+    private PendingScreen? AdmittedScreen(CancellationTokenSource owner)
+    {
+        var selection = Volatile.Read(ref _pendingScreen);
+        return selection is not null && ReferenceEquals(selection.Owner, owner) &&
+            Interlocked.Read(ref selection.AdmittedAt) >= 0 ? selection : null;
     }
 
     public async Task SelectCaptureTargetAsync(string targetId)
@@ -2669,7 +2690,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
             // writing the selection, even when another transfer owns the socket.
             await FlushInputAsync(cancellationTokenSource.Token);
             ResetIdleVideoTarget(cancellationTokenSource);
-            sent = await SendControlAsync(payload, cancellationTokenSource);
+            sent = await SendControlAsync(payload, cancellationTokenSource, screenSelection: selection);
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
         {
@@ -3064,12 +3085,21 @@ internal sealed partial class RemoteViewerClient : IDisposable
     {
         bool reportedSlowReceive = false;
         Task lastRefreshWrite = Task.CompletedTask;
+        Task lastSelectionWrite = Task.CompletedTask;
         while (!ownerCancellationTokenSource.IsCancellationRequested)
         {
             await Task.Delay(
                     HeartbeatWatchdogInterval,
                     ownerCancellationTokenSource.Token)
                 .ConfigureAwait(false);
+            if (lastSelectionWrite.IsCompleted && AdmittedScreen(ownerCancellationTokenSource) is { } selection &&
+                Environment.TickCount64 - Interlocked.Read(ref selection.AdmittedAt) >= 3_000 &&
+                Interlocked.Exchange(ref selection.RetryScheduled, 1) == 0)
+            {
+                Log?.Invoke("切屏未确认，正在重试。鼠标定位已暂停，若无响应请重新选屏或重连。");
+                lastSelectionWrite = SendControlAsync(RemoteMessageCodec.EncodeSelectCaptureTarget(selection.Id),
+                    ownerCancellationTokenSource, screenSelection: selection);
+            }
             var refresh = Volatile.Read(ref _idleH264Refresh);
             if (refresh is not null && ReferenceEquals(refresh.Owner, ownerCancellationTokenSource) && lastRefreshWrite.IsCompleted)
             {
@@ -3238,14 +3268,14 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     var target = new CaptureTargetInfo(
                         control.TargetId,
                         control.DisplayName);
-                    var selection = Volatile.Read(ref _pendingScreen);
+                    var selection = AdmittedScreen(ownerConnection);
                     CaptureTargetSelectionChanged?.Invoke(
                         new CaptureTargetChangedUpdate(
                             inputConnectionGeneration,
                             target));
                     // The synchronous presenter callback above clears the old
                     // frame. Ignore older replies if a newer selection is pending.
-                    if (selection is not null && ReferenceEquals(selection.Owner, ownerConnection) &&
+                    if (selection is not null &&
                         (string.Equals(selection.Id, target.Id, StringComparison.OrdinalIgnoreCase) ||
                          selection.Id == ScreenCaptureTarget.AllScreensId ||
                          Volatile.Read(ref _advertisedScreens)?.Any(screen =>
@@ -3299,6 +3329,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     IsCurrentInputConnectionGeneration(
                         inputConnectionGeneration))
                 {
+                    var selection = AdmittedScreen(ownerConnection);
                     var update =
                         new CaptureTargetAvailabilityUpdate(
                             inputConnectionGeneration,
@@ -3312,6 +3343,9 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     if (!update.IsAvailable) ResetIdleVideoTarget(ownerConnection);
                     CaptureTargetAvailabilityChanged?.Invoke(
                         update);
+                    if (update.IsAvailable && selection is not null &&
+                        string.Equals(update.Target.Id, selection.Id, StringComparison.OrdinalIgnoreCase))
+                        Interlocked.CompareExchange(ref _pendingScreen, null, selection);
                 }
                 if (!isCaptureTargetStatus)
                 {

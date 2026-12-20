@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -17,7 +18,12 @@ import tempfile
 
 APP = Path(__file__).resolve().parent
 MAX_SIZE = 256 * 1024 * 1024
+DOWNLOAD_RETRY_DELAYS = (5, 15, 30, 60, 120, 300)
 VERSION = re.compile(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}")
+
+
+class DownloadInterrupted(Exception):
+    """Only a transport failure while fetching an already verified ticket."""
 
 
 def installed(app=APP):
@@ -218,7 +224,12 @@ def apply(options, ticket, idle):
     verify(ticket, platform, current, (APP / "fleet-publisher.cer").read_bytes())
     with tempfile.TemporaryDirectory(prefix="remotedesk-update-") as folder:
         path = Path(folder) / "package"
-        asyncio.run(asyncio.wait_for(download(options, ticket, path), 600))
+        try:
+            asyncio.run(asyncio.wait_for(download(options, ticket, path), 600))
+        except (EOFError, ConnectionError, ssl.SSLEOFError, TimeoutError, asyncio.TimeoutError) as error:
+            # Discard the partial file. A later heartbeat must re-verify the current
+            # offer and re-check idle state, never resume a stale or unsigned blob.
+            raise DownloadInterrupted("更新下载中断。") from error
         if not idle():
             raise BlockingIOError("本机正在使用。")
         if platform != "linux-deb-amd64":

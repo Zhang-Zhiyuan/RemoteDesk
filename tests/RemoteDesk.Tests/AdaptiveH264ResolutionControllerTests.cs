@@ -34,6 +34,39 @@ public sealed class AdaptiveH264ResolutionControllerTests
         new(new Size(3840, 2160), 30, enabled);
 
     [Fact]
+    public void FastFirstHopCannotHideSustainedReceiverDropsAfterOrdinaryPromotion()
+    {
+        var c = new AdaptiveH264ResolutionController(new Size(3840, 2160), 30, true, startReduced: true);
+        for (int i = 0; i < 45; i++) Observe(c, fps: 30, writeMs: .1);
+        Assert.False(c.IsReduced);
+
+        // Representative one-second samples after a 1080p -> 4K relay trial.
+        bool Sample(double fps, double writeMs, int skipped) =>
+            c.Observe(TimeSpan.FromSeconds(1), fps, writeMs, 24, true, rejectedByReceiverWindow: skipped);
+        Assert.False(Sample(14.8, 9.73, 22));
+        Assert.False(Sample(12.8, 9.74, 14));
+        Assert.True(Sample(10.8, .14, 18));
+        Assert.True(c.IsReduced);
+        for (int i = 0; i < 120; i++) Assert.False(Sample(30, .1, 0));
+    }
+
+    [Fact]
+    public void ReceiverPressureMustBeSustainedAndSpecificToActiveReliableVideo()
+    {
+        var c = Create();
+        for (int i = 0; i < 15; i++)
+        {
+            Assert.False(c.Observe(TimeSpan.FromSeconds(1), 9, .2, 16, true, rejectedByReceiverWindow: 17));
+            Assert.False(c.Observe(TimeSpan.FromSeconds(1), 9, .2, 16, true, rejectedByReceiverWindow: 18));
+            Assert.False(c.Observe(TimeSpan.FromSeconds(1), 9, .2, 16, true, rejectedByReceiverWindow: 1));
+            Assert.False(c.Observe(TimeSpan.FromSeconds(1), 9, .2, 16, false, rejectedByReceiverWindow: 20));
+            Assert.False(c.Observe(TimeSpan.FromSeconds(1), 24, .2, 16, true, rejectedByReceiverWindow: 6));
+            Assert.False(c.Observe(TimeSpan.FromSeconds(12), 2, .2, 16, true, rejectedByReceiverWindow: 200));
+        }
+        Assert.False(c.IsReduced);
+    }
+
+    [Fact]
     public void SustainedEndToEndHeadroomCanRecoverAtReadingCadenceAndRetryOnceAfterARealLinkChange()
     {
         var c = new AdaptiveH264ResolutionController(new Size(3840, 2160), 30, true, startReduced: true);

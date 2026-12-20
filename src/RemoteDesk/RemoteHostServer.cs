@@ -3722,6 +3722,7 @@ internal sealed partial class RemoteHostServer : IDisposable
             bool tcpDependentFrameAllowed = false;
             bool awaitingRecoveryHandoff = true;
             int framesInWindow = 0;
+            int rejectedByReceiverWindow = 0;
             long bytesInWindow = 0;
             double sourceAgeMillisecondsInWindow = 0;
             double sendMillisecondsInWindow = 0;
@@ -3921,6 +3922,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                         tcpDependentFrameAllowed = false;
                         awaitingRecoveryHandoff = true;
                         framesInWindow = 0;
+                        rejectedByReceiverWindow = 0;
                         bytesInWindow = 0;
                         sourceAgeMillisecondsInWindow = 0;
                         sendMillisecondsInWindow = 0;
@@ -4229,7 +4231,11 @@ internal sealed partial class RemoteHostServer : IDisposable
                                     stream, viewerState, frame.Width, frame.Height, frame.Flags, 0, 0,
                                     frame.AnnexBBytes, session, writePriority.Lock, token,
                                     independentFrames: options.GopLength == 1);
-                                if (writeTimings is null) return;
+                                if (writeTimings is null)
+                                {
+                                    rejectedByReceiverWindow++;
+                                    return;
+                                }
                                 tcpWriteTimings.Record(writeTimings.Value);
                                 frameSent = true;
                             },
@@ -4409,7 +4415,8 @@ internal sealed partial class RemoteHostServer : IDisposable
                 if (resolutionController.Observe(metricsElapsed, actualFps,
                         tcpWriteTimings.AverageSocketWriteMilliseconds, megabitsPerSecond,
                         reliableVideo: !lowLatencyVideo.IsRouteActive && tcpWriteTimings.Count == framesInWindow,
-                        confirmedDeliveryBitsPerSecond: delivery.BitsPerSecond, receiverQueueDelayed: delivery.QueueDelayed))
+                        confirmedDeliveryBitsPerSecond: delivery.BitsPerSecond, receiverQueueDelayed: delivery.QueueDelayed,
+                        rejectedByReceiverWindow: rejectedByReceiverWindow))
                 {
                     Size nextSize = resolutionController.OutputSize;
                     captureLog(resolutionController.IsReduced
@@ -4428,6 +4435,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                 }
 
                 framesInWindow = 0;
+                rejectedByReceiverWindow = 0;
                 bytesInWindow = 0;
                 sourceAgeMillisecondsInWindow = 0;
                 sendMillisecondsInWindow = 0;

@@ -6117,11 +6117,9 @@ class RemoteDeskLinuxApp:
             try:
                 with fleet_update.activity_lock(exclusive=True):
                     pass
-                result.put((fleet_update.apply(connector.options, ticket, idle), ""))
-            except BlockingIOError:
-                result.put((None, "正在使用，将在空闲时重试。"))
+                result.put((fleet_update.apply(connector.options, ticket, idle), None))
             except Exception as error:
-                result.put((None, f"自动更新稍后重试：{error}"))
+                result.put((None, error))
         def finish():
             if self.closing:
                 return
@@ -6134,8 +6132,23 @@ class RemoteDeskLinuxApp:
                 self._restart_updated_app()
             else:
                 self.fleet_busy = False
-                self.fleet_retry_at = time.monotonic() + (15 if "空闲" in error else 300)
-                self.relay_status.configure(text=error)
+                if isinstance(error, fleet_update.DownloadInterrupted):
+                    delays = fleet_update.DOWNLOAD_RETRY_DELAYS
+                    digest, step = getattr(self, "fleet_interrupted", (None, 0))
+                    if digest != ticket["sha256"]:
+                        step = 0
+                    delay = delays[step]
+                    self.fleet_interrupted = (ticket["sha256"], min(step + 1, len(delays) - 1))
+                    message = f"更新下载中断，约 {delay} 秒后在空闲时自动重试。"
+                elif isinstance(error, BlockingIOError):
+                    delay, message = 15, "正在使用，将在空闲时重试。"
+                else:
+                    self.fleet_interrupted = (None, 0)
+                    delay, message = 300, f"自动更新稍后重试：{str(error) or '安装失败'}"
+                # Heartbeats already carry the latest offer. Don't keep a stale
+                # ticket or schedule a second worker while a session is active.
+                self.fleet_retry_at = time.monotonic() + delay
+                self.relay_status.configure(text=message)
         threading.Thread(target=work, name="RemoteDeskUpdate", daemon=True).start()
         self.root.after(200, finish)
 

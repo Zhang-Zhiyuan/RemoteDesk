@@ -4,6 +4,40 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class AndroidViewerClipboardTest {
+    @Test public void queuedWriteIsCancelledOnBackgroundCopyOrDeadline() {
+        AndroidViewerClipboard clipboard = new AndroidViewerClipboard();
+        AndroidViewerClipboard.Request request = clipboard.begin(false, 7, 0);
+        assertTrue(clipboard.maySend(request, 7, 12, true));
+        assertFalse(clipboard.maySend(request, 7, 13, false));
+        assertFalse(clipboard.maySend(request, 8, 14, true));
+        assertFalse(clipboard.maySend(request, 7, request.deadlineMillis, true));
+        clipboard.finish(request, false);
+        assertNotNull(clipboard.begin(false, 7, 20));
+        assertFalse(clipboard.maySend(request, 7, 21, true));
+    }
+
+    @Test public void immediateRejectionIsReportedAndNeverCopiedAsText() {
+        AndroidViewerClipboard clipboard = new AndroidViewerClipboard();
+        AndroidViewerClipboard.Request request = clipboard.begin(true, 1, 0);
+        assertTrue(clipboard.receive(false, false, "远端拒绝读取", 1));
+        assertFalse(clipboard.maySend(request, 1, 2, true));
+        assertEquals("远端拒绝读取", request.resultError(2));
+        assertEquals("", request.text);
+    }
+
+    @Test public void completedWriteCannotTriggerPasteAfterReconnectOrDeadline() {
+        AndroidViewerClipboard clipboard = new AndroidViewerClipboard();
+        AndroidViewerClipboard.Request request = clipboard.begin(false, 1, 0);
+        assertTrue(clipboard.receive(false, true, "ok", 1));
+        clipboard.finish(request, true);
+        assertNull(request.resultError(2));
+        assertTrue(clipboard.canApply(request, 1, 2));
+        AndroidViewerClipboard next = new AndroidViewerClipboard();
+        assertNotNull(next.begin(false, 1, 0));
+        assertFalse(next.canApply(request, 1, 2));
+        assertTrue(request.resultError(request.deadlineMillis).contains("超时"));
+    }
+
     @Test public void laterStatusCannotTurnFailedClipboardSetIntoPaste() {
         AndroidViewerClipboard clipboard = new AndroidViewerClipboard();
         AndroidViewerClipboard.Request request = clipboard.begin(false, 1, 0);

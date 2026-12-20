@@ -16,6 +16,92 @@ public sealed class RemoteViewerClientTransferTaskTests
         RemoteDeviceCapabilities.FileDropPaste;
 
     [Fact]
+    public async Task QueuedSelectionsWriteOnlyLatestTargetAndDisconnectClearsPending()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        await peer.ClientWriteGate.WaitAsync(peer.Token);
+        Task first, last;
+        try
+        {
+            first = peer.Client.SelectCaptureTargetAsync("first");
+            last = peer.Client.SelectCaptureTargetAsync("last");
+        }
+        finally { peer.ClientWriteGate.Release(); }
+        await Task.WhenAll(first, last).WaitAsync(peer.Token);
+        var selected = await peer.WaitControlAsync(RemoteControlKind.SelectCaptureTarget);
+        Assert.Equal("last", selected.TargetId);
+        Assert.True(peer.Client.ScreenSelectionPending);
+        await peer.Client.DisconnectAsync().WaitAsync(peer.Token);
+        Assert.False(peer.Client.ScreenSelectionPending);
+    }
+
+    [Fact]
+    public async Task UnansweredSelectionRetriesWithoutAllowingOldCoordinates()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        var target = new CaptureTargetInfo("portrait", "Portrait");
+        await peer.Client.SelectCaptureTargetAsync(target.Id);
+        await peer.WaitUntilAsync(() => peer.Controls.Count(item =>
+            item.Kind == RemoteControlKind.SelectCaptureTarget) == 2);
+        Assert.True(peer.Client.ScreenSelectionPending);
+        await peer.SendAsync(RemoteMessageCodec.EncodeCaptureTargetChanged(target));
+        await peer.WaitUntilAsync(() => !peer.Client.ScreenSelectionPending);
+        await peer.AssertInputStillWorksAsync();
+    }
+
+    [Fact]
+    public async Task OldSelectionCannotUnlockCoordinatesBeforeNewRequestIsWritten()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        var target = new CaptureTargetInfo("portrait", "Portrait");
+        var observed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.Client.CaptureTargetChanged += _ => observed.TrySetResult(true);
+        await peer.ClientWriteGate.WaitAsync(peer.Token);
+        Task select;
+        try
+        {
+            select = peer.Client.SelectCaptureTargetAsync(target.Id);
+            Assert.True(peer.Client.ScreenSelectionPending);
+            await peer.SendAsync(RemoteMessageCodec.EncodeCaptureTargetChanged(target));
+            await observed.Task.WaitAsync(peer.Token);
+            Assert.True(peer.Client.ScreenSelectionPending);
+        }
+        finally { peer.ClientWriteGate.Release(); }
+        await select.WaitAsync(peer.Token);
+        await peer.WaitControlAsync(RemoteControlKind.SelectCaptureTarget);
+        await peer.SendAsync(RemoteMessageCodec.EncodeCaptureTargetChanged(target));
+        await peer.WaitUntilAsync(() => !peer.Client.ScreenSelectionPending);
+        await peer.AssertInputStillWorksAsync();
+    }
+
+    [Fact]
+    public async Task RecoveredTargetReleasesPointerOnlyAfterMatchingAvailabilityCallback()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        var target = new CaptureTargetInfo("portrait", "Portrait");
+        var observed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var statuses = new List<bool>();
+        peer.Client.CaptureTargetAvailabilityChanged += _ => statuses.Add(peer.Client.ScreenSelectionPending);
+        peer.Client.ClipboardStatusReceived += _ =>
+        {
+            if (statuses.Count == 3) observed.TrySetResult(peer.Client.ScreenSelectionPending);
+        };
+        await peer.Client.SelectCaptureTargetAsync(target.Id);
+        await peer.WaitControlAsync(RemoteControlKind.SelectCaptureTarget);
+        foreach (var status in new[]
+        {
+            CaptureTargetAvailabilityStatusCodec.Create(true, new CaptureTargetInfo("other", "Other")),
+            CaptureTargetAvailabilityStatusCodec.Create(false, target),
+            CaptureTargetAvailabilityStatusCodec.Create(true, target)
+        })
+            await peer.SendAsync(RemoteMessageCodec.EncodeClipboardStatus(status.IsAvailable,
+                CaptureTargetAvailabilityStatusCodec.Encode(status)));
+        Assert.False(await observed.Task.WaitAsync(peer.Token));
+        Assert.Equal(new[] { true, true, true }, statuses);
+        await peer.AssertInputStillWorksAsync();
+    }
+
+    [Fact]
     public async Task UploadCancellationStopsBatchAndKeepsEncryptedInputSessionUsable()
     {
         await using var peer = await Peer.StartAsync(Modern);

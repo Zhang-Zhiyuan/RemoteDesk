@@ -225,6 +225,47 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             await relay.shutdown()
             await listener.wait_closed()
 
+    def test_interrupted_download_discards_partial_package_and_rechecks_ticket(self):
+        tickets, files, _ = self.release("1.0.55")
+        ticket, body = tickets["linux-python"], files["linux-python"]
+        options = client.RelayOptions("127.0.0.1", 1, "a" * 64, "B" * 64, "12345678-1234-4123-8123-123456789012")
+        (self.root / "fleet-publisher.cer").write_bytes(self.cert)
+        replies = iter([body[:37], asyncio.TimeoutError(), ConnectionResetError(), client.RelayIdentityError(),
+                        b"!" * len(body), body])
+
+        async def dial(_options):
+            response = next(replies)
+            if isinstance(response, Exception):
+                raise response
+            reader = asyncio.StreamReader()
+            header = json.dumps(dict(ok=True, size=len(body))).encode()
+            reader.feed_data(len(header).to_bytes(4, "big") + header + response)
+            reader.feed_eof()
+            return reader, mock.Mock(spec=asyncio.StreamWriter)
+
+        def apply(offer):
+            return update.apply(options, offer, lambda: True)
+
+        with mock.patch.object(update, "APP", self.root), mock.patch.object(tempfile, "tempdir", str(self.root)), \
+                mock.patch.object(update, "installed", return_value=("linux-python", "1.0.54")), \
+                mock.patch.object(client, "connect_tls", side_effect=dial) as connect, \
+                mock.patch.object(update, "install_portable", side_effect=lambda path, *_: path.read_bytes()) as install:
+            for reason in (EOFError, asyncio.TimeoutError, ConnectionResetError):
+                with self.assertRaises(update.DownloadInterrupted) as failure:
+                    apply(ticket)
+                self.assertIsInstance(failure.exception.__cause__, reason)
+                self.assertEqual([], list(self.root.glob("remotedesk-update-*")))
+            with self.assertRaises(InvalidSignature):
+                apply(dict(ticket, version="1.0.56"))
+            self.assertEqual(3, connect.await_count)
+            with self.assertRaises(client.RelayIdentityError):
+                apply(ticket)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                apply(ticket)
+            install.assert_not_called()
+            self.assertEqual(body, apply(ticket))
+            install.assert_called_once()
+
     def test_portable_restart_health_failure_and_busy_preserve_old_app(self):
         def make(path, version, healthy=True):
             app = path / "app"

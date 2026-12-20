@@ -48,7 +48,7 @@ internal sealed class AdaptiveH264ResolutionController
     /// <returns>True only when the encoder should restart at OutputSize.</returns>
     internal bool Observe(TimeSpan elapsed, double actualFps, double averageSocketWriteMilliseconds,
         double streamMegabitsPerSecond, bool reliableVideo, double confirmedDeliveryBitsPerSecond = 0,
-        bool receiverQueueDelayed = false)
+        bool receiverQueueDelayed = false, int rejectedByReceiverWindow = 0)
     {
         if (!_enabled) return false;
         double seconds = elapsed.TotalSeconds;
@@ -66,8 +66,15 @@ internal sealed class AdaptiveH264ResolutionController
         // observation windows. Normal samples span roughly one second.
         double evidenceSeconds = Math.Min(seconds, 1.5);
         double frameBudget = 1000d / _targetFps;
+        // A fast first hop can conceal a saturated relay path. Count only
+        // independent frames rejected by receipt-based admission, not idle
+        // capture, control priority, pacing or stale frames. Require substantial
+        // losses in normal-size windows before backing out of a native trial.
+        bool receiverLimited = seconds <= 2 && actualFps < _targetFps * .65 &&
+            rejectedByReceiverWindow >= Math.Max(2, seconds * Math.Max(.25 * _targetFps, .75 * actualFps));
         bool pressure = reliableVideo && actualFps < _targetFps * 0.80 &&
-            (averageSocketWriteMilliseconds > frameBudget * 1.10 || (_receiverConfirmedProfile && receiverQueueDelayed));
+            (averageSocketWriteMilliseconds > frameBudget * 1.10 || (_receiverConfirmedProfile && receiverQueueDelayed)
+             || receiverLimited);
         if (!IsReduced)
         {
             _pressureSeconds = pressure ? _pressureSeconds + evidenceSeconds : 0;
@@ -83,7 +90,7 @@ internal sealed class AdaptiveH264ResolutionController
         // Extrapolate the cost of the native bitrate, not the deliberately
         // smaller current payload. This guides a bounded recovery trial, not
         // a measurement of unused link capacity.
-        bool comfortable = reliableVideo && actualFps >= _targetFps * 0.95 &&
+        bool comfortable = reliableVideo && !receiverQueueDelayed && actualFps >= _targetFps * 0.95 &&
             averageSocketWriteMilliseconds * _nativeRateGrowth < frameBudget * 0.60;
         _comfortableSeconds = comfortable ? _comfortableSeconds + evidenceSeconds : 0;
         bool confirmed = reliableVideo && seconds <= 2 && double.IsFinite(confirmedDeliveryBitsPerSecond) &&
