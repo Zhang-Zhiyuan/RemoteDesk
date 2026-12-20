@@ -3243,10 +3243,11 @@ internal sealed partial class RemoteHostServer : IDisposable
         bool frameOwnershipTransferred = false;
         try
         {
+            // A cached color measurement can complete synchronously. Keep
+            // process creation off the GDI send loop even on that fast path.
             DdaRecoveryProbeStart<TCapture> start =
-                await startCaptureAsync(
-                        probeCancellationToken)
-                    .ConfigureAwait(false);
+                await Task.Run(() => startCaptureAsync(probeCancellationToken),
+                    probeCancellationToken).ConfigureAwait(false);
             candidate = start.Capture;
             if (candidate is null)
             {

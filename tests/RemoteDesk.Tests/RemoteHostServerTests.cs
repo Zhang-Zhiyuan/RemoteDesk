@@ -2972,6 +2972,35 @@ public sealed class RemoteHostServerTests
     }
 
     [Fact]
+    public async Task DdaRecoveryDoesNotStartProcessInlineOnTheVideoLoop()
+    {
+        var circuit = new DesktopDuplicationCircuitBreaker(() => 10_000, timestampFrequency: 1000);
+        Assert.True(circuit.TryBeginProbe(out _));
+        using var onCallerStack = new ThreadLocal<bool>();
+        onCallerStack.Value = true;
+        var probe = RemoteHostServer.CompleteDdaRecoveryProbeAsync<FakeDdaProbeCapture, FakeDdaProbeFrame>(
+            circuit,
+            _ =>
+            {
+                Assert.False(onCallerStack.Value);
+                return Task.FromResult(new RemoteHostServer.DdaRecoveryProbeStart<FakeDdaProbeCapture>(
+                    null, "process unavailable"));
+            },
+            (_, _) => throw new InvalidOperationException("No process was started"),
+            frame => frame.IsIndependent,
+            frame => frame.Dispose(),
+            capture => capture.Dispose(),
+            CancellationToken.None,
+            CancellationToken.None);
+        onCallerStack.Value = false;
+
+        var result = await probe.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.False(result.Recovered);
+        Assert.Equal("process unavailable", result.FailureDetail);
+        Assert.Equal(1, circuit.ConsecutiveFailures);
+    }
+
+    [Fact]
     public async Task DdaRecoveryProbeRetainsRecoveryBeforeOwnershipTransfer()
     {
         long now = 10_000;
