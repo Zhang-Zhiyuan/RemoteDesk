@@ -22,6 +22,7 @@ internal sealed record ReliableVideoReceipt(long Sequence, long WireBytes, int A
 
 internal static class ReliableVideoFeedbackProtocol
 {
+    internal const int ReceiptIntervalMilliseconds = 20;
     internal const int SequenceBytes = 8;
     internal const int ReceiptBytes = 32;
     internal const int FrameOverhead = 25 + RemoteMessageCodec.VideoFrameHeaderLength + SequenceBytes;
@@ -146,8 +147,12 @@ internal sealed class ReliableVideoSendWindow
             bool paced = _pending.Count > 0 && now < _nextSendAt;
             // Bound the extra flight during a 45/60 Hz trial even when the
             // byte window grew very large on a previously fast connection.
+            // The RTT estimate excludes coalescing time, but a receipt still
+            // occupies credit until the viewer's next write. Allow one such
+            // interval so that a 25 ms route can carry three frames in flight.
             bool trialFull = highRateTrial && _minimumRtt != double.MaxValue &&
-                _pending.Count >= Math.Clamp(Math.Ceiling((_minimumRtt + 8) * .060), 1, 5);
+                _pending.Count >= Math.Clamp(Math.Ceiling((_minimumRtt +
+                    ReliableVideoFeedbackProtocol.ReceiptIntervalMilliseconds) * 60 / 1000), 2, 6);
             // Frames are indivisible: allow the last one to cross the soft
             // credit boundary, but never the hard byte/count bounds. Rounding
             // credit down to one whole frame can otherwise halve throughput.

@@ -14,17 +14,19 @@ internal static class ReliableVideoFeedbackProbe
     private const int LimitAt = 14, RestoreAt = 20, EndAt = 46;
     private const int SourceHz = 60, LimitedBytesPerSecond = 1024 * 1024;
 
-    internal static async Task<int> RunAdaptiveAsync(string output)
+    internal static async Task<int> RunAdaptiveAsync(string output, int receiptDelayMs)
     {
+        if (receiptDelayMs is < 0 or > 1000) throw new ArgumentOutOfRangeException(nameof(receiptDelayMs));
         // Give both independent bridges the same period of machine load.
-        var pair = await Task.WhenAll(MeasureAsync(true, Scenario.Fixed30),
-            MeasureAsync(true, Scenario.AdaptiveRelay));
+        var pair = await Task.WhenAll(MeasureAsync(true, Scenario.Fixed30, receiptDelayMs),
+            MeasureAsync(true, Scenario.AdaptiveRelay, receiptDelayMs));
         var fixed30 = pair[0];
         Program.Save(Path.Combine(output, "fixed30.json"), fixed30);
         var adaptive = pair[1];
         var result = new
         {
-            scope = "Encrypted loopback TCP with immediate receipts. Frame age spans scheduled generation to receipt, excluding capture, decode and display.",
+            scope = "Encrypted loopback TCP. Frame age spans scheduled generation to receipt, excluding capture, decode and display.",
+            receiptDelayMs,
             sourceHz = SourceHz, limitAtSeconds = LimitAt, restoreAtSeconds = RestoreAt,
             durationSeconds = EndAt, limitedBytesPerSecond = LimitedBytesPerSecond, fixed30, adaptive
         };
@@ -48,7 +50,7 @@ internal static class ReliableVideoFeedbackProbe
         return 0;
     }
 
-    private static async Task<object> MeasureAsync(bool feedbackEnabled, Scenario scenario)
+    private static async Task<object> MeasureAsync(bool feedbackEnabled, Scenario scenario, int receiptDelayMs = 0)
     {
         bool comparison = scenario is Scenario.Fixed30 or Scenario.AdaptiveRelay;
         bool healthy = scenario == Scenario.Healthy;
@@ -139,18 +141,19 @@ internal static class ReliableVideoFeedbackProbe
                     {
                         receivedBytes += message.PayloadLength + 25;
                         var receipt = new ReliableVideoReceipt(sequence, receivedBytes);
-                        if (comparison)
+                        if (comparison && receiptDelayMs == 0)
                             await Protocol.WriteMessageAsync(receiveStream, MessageType.ReliableVideoFeedback,
                                 ReliableVideoFeedbackProtocol.EncodeReceipt(receipt), receiveSession, ackGate, token);
                         else
-                            ackQueue.Enqueue((receipt, VideoFeedbackClock.NowMilliseconds + (healthy ? 0 : 300)));
+                            ackQueue.Enqueue((receipt, VideoFeedbackClock.NowMilliseconds +
+                                (comparison ? receiptDelayMs : healthy ? 0 : 300)));
                     }
                 }
             }
             catch (EndOfStreamException) { }
         }, token);
         Task sendAcks = Task.Run(async () => {
-            if (!feedbackEnabled || comparison) return;
+            if (!feedbackEnabled || (comparison && receiptDelayMs == 0)) return;
             while (!token.IsCancellationRequested)
             {
                 ReliableVideoReceipt? latest = null;
@@ -159,7 +162,7 @@ internal static class ReliableVideoFeedbackProbe
                 if (latest is not null)
                     await Protocol.WriteMessageAsync(receiveStream, MessageType.ReliableVideoFeedback,
                         ReliableVideoFeedbackProtocol.EncodeReceipt(latest), receiveSession, ackGate, token);
-                await Task.Delay(5, token);
+                await Task.Delay(comparison ? 1 : 5, token);
             }
         }, token);
         Task readAcks = Task.Run(async () => {

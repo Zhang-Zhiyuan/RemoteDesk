@@ -94,14 +94,41 @@ public sealed class AdaptiveRelayVideoTests
             Assert.True(w.Observe(new(seq, seq * 1000), i * 20 + 5));
         }
         Assert.True(w.TryReserve(1000, 400, out _, highRateTrial: true));
-        Assert.False(w.TryReserve(1000, 418, out _, highRateTrial: true));
-        Assert.Equal(1, w.PendingFrames);
+        Assert.True(w.TryReserve(1000, 418, out _, highRateTrial: true));
+        Assert.False(w.TryReserve(1000, 434, out _, highRateTrial: true));
+        Assert.Equal(2, w.PendingFrames);
         var sample = w.TakeRelayRateSample(485);
         Assert.True(sample.Congested);
         Assert.Equal(20, sample.Receipts);
         Assert.Equal(1, sample.Rejected);
         Assert.False(w.TakeRelayRateSample(486).Fresh);
-        Assert.True(w.Observe(new(21, 21000), 490));
+        Assert.True(w.Observe(new(22, 22000), 490));
         Assert.Equal(0, w.PendingFrames);
+    }
+
+    [Fact]
+    public void CoalescedAcknowledgementsCanSustainSixtyHertzAtTwentyFiveMilliseconds()
+    {
+        var w = new ReliableVideoSendWindow();
+        for (int i = 0; i < 12; i++)
+        {
+            Assert.True(w.TryReserve(1000, i * 50, out long seq));
+            Assert.True(w.Observe(new(seq, seq * 1000, 15), i * 50 + 40));
+        }
+        for (int i = 0; i < 120; i++)
+        {
+            long now = 600 + i * 1000 / 60;
+            if (i >= 3 && i % 2 == 1)
+            {
+                long seq = 12 + i - 1;
+                Assert.True(w.Observe(new(seq, seq * 1000, 7), now));
+            }
+            Assert.True(w.TryReserve(1000, now, out _, highRateTrial: true));
+            Assert.InRange(w.PendingFrames, 1, 3);
+        }
+        Assert.Equal(0, w.DroppedFrames);
+        var p = new ReliableH264FramePacer(60, true, adaptiveRelay: true);
+        Step(p, 8, Good with { PeakRoundTripMs = 65, PeakQueueMs = 40 });
+        Assert.Equal(60, p.FramesPerSecond);
     }
 }

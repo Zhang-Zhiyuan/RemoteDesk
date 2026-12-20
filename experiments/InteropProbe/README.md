@@ -74,8 +74,9 @@ Compare the 30 FPS cap with adaptive relay pacing on two encrypted TCP loopback 
 ```
 
 Both 46-second runs generate 48 KiB synthetic independent frames at 60 Hz in parallel. The
-fixed run selects every second source frame. Both runs use the same send window
-and immediate cumulative receipts. The forward bridge is unlimited for 14 seconds,
+fixed run selects every second source frame. Both runs use cumulative receipts.
+Set the optional JSON field `receiptDelayMs` to delay acknowledgements in both
+runs (0 by default, 25 and 180 are useful for comparing routes). The forward bridge is unlimited for 14 seconds,
 limited to 1 MiB/s for 6 seconds, then unlimited for 26 seconds. `comparison.json`
 records pacing changes, actual received FPS, payload volume and frame age by
 arrival phase. Frame age covers scheduled generation through encrypted receipt.

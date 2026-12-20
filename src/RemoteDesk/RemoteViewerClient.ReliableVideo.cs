@@ -52,7 +52,7 @@ internal sealed partial class RemoteViewerClient
     private async Task SendReliableVideoFeedbackAsync(ReliableFeedbackOwner owner)
     {
         long lastSentAt = 0;
-        TimeSpan minimumInterval = TimeSpan.FromMilliseconds(20);
+        TimeSpan minimumInterval = TimeSpan.FromMilliseconds(ReliableVideoFeedbackProtocol.ReceiptIntervalMilliseconds);
         try
         {
             CancellationToken token = owner.Connection.Token;

@@ -54,7 +54,7 @@ internal sealed class ReliableH264FramePacer(int configuredFps, bool enabled, bo
                 bool ready = IsLimited && _cooldownSeconds == 0 && seconds is >= .75 and <= 2 &&
                     actualFps >= FramesPerSecond * .80 && writeOccupancy <= .10 &&
                     feedback.Fresh && feedback.Receipts >= 10 && feedback.Rejected == 0 &&
-                    feedback.PeakRoundTripMs <= 75 && feedback.PeakQueueMs <= 30;
+                    feedback.PeakRoundTripMs <= 75 && feedback.PeakQueueMs <= 50;
                 _pressureSeconds = 0;
                 _comfortableSeconds = ready ? _comfortableSeconds + evidence : 0;
                 return _comfortableSeconds >= 4 && ChangeRate(FramesPerSecond + 15);
