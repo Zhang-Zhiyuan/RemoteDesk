@@ -4,22 +4,30 @@ namespace RemoteDesk;
 
 internal enum NativeDetailMode { Automatic, On, Off }
 
-// Consume the viewer's existing two-second presentation reports. Ignore quiet
-// content, and leave the final wire budget to the sender's receiver receipts.
+// Low video demand alone says nothing about available bandwidth. A quiet report
+// may use recent delivery evidence, but never bypass the host's receipt budget.
 internal sealed class NativeDetailAutoQuality
 {
     private int _healthy, _pressured;
-    private long _lastReport = -1, _retryAt;
+    private long _lastReport = -1, _retryAt, _lastBusyDelivery = -1;
 
     internal bool Observe(bool active, long now, double seconds, double mbps, double fps, double pipelineMs,
-        bool gpu, bool inputChanged)
+        bool gpu, bool inputChanged, bool responsive = false, bool fastPayloads = false)
     {
         if (now < _lastReport || now - _lastReport > 3500 || seconds is < 1.5 or > 3.5)
+        {
             _healthy = _pressured = 0;
+            _lastBusyDelivery = -1;
+        }
         _lastReport = now;
         bool timely = seconds is >= 1.5 and <= 3.5;
-        bool healthy = timely && gpu && mbps >= NativeDetailHeadroom.MinimumDelivery / 1_000_000d &&
-            fps >= 8 && pipelineMs is >= 0 and <= 25;
+        bool smooth = timely && gpu && pipelineMs is >= 0 and <= 25;
+        bool busy = smooth && mbps >= NativeDetailHeadroom.MinimumDelivery / 1_000_000d && fps >= 8;
+        if (busy) _lastBusyDelivery = now;
+        else if (!smooth || inputChanged) _lastBusyDelivery = -1;
+        bool quiet = smooth && !inputChanged && responsive && fps is > 0 and < 8 &&
+            (fastPayloads || (_lastBusyDelivery >= 0 && now - _lastBusyDelivery <= 3500));
+        bool healthy = busy || quiet;
         bool pressured = !gpu || pipelineMs >= 65 || (inputChanged && fps < 8 && mbps < 12);
         _healthy = healthy ? Math.Min(2, _healthy + 1) : 0;
         _pressured = pressured ? Math.Min(2, _pressured + 1) : 0;
@@ -34,6 +42,7 @@ internal sealed partial class RemoteViewerWindow
     private NativeDetailMode _nativeDetailMode;
     private NativeDetailAutoQuality _nativeAutoQuality = new();
     private NativeDetailOffer? _nativeAutoOffer;
+    private long _nativeRoundTripAt = -1;
     private long _nativeAutoInputRevision;
     private System.Windows.Forms.Timer _nativeDetailTimer = null!;
     private bool _nativeDetailWanted, _nativeRequestPending, _nativeStopPending, _nativeStopInFlight;
@@ -62,6 +71,7 @@ internal sealed partial class RemoteViewerWindow
         if (_isClosing || IsDisposed || offer != _client.NativeOffer) return;
         if (_nativeAutoOffer != offer)
         {
+            Interlocked.Exchange(ref _nativeRoundTripAt, -1);
             _nativeAutoOffer = offer;
             _nativeAutoQuality = new();
             if (_nativeDetailMode == NativeDetailMode.Automatic && _nativeDetailWanted)
@@ -93,8 +103,11 @@ internal sealed partial class RemoteViewerWindow
             _client.NativeOffer is not { Extended: true, Available: true } || !_client.IsConnected ||
             Environment.TickCount64 - sampledAt > 1000) return;
         long revision = _client.NativeInputRevision;
+        long lastPing = Interlocked.Read(ref _nativeRoundTripAt);
+        bool responsive = lastPing >= 0 && sampledAt - lastPing is >= 0 and <= 7500 &&
+            Interlocked.Read(ref _roundTripMilliseconds) is >= 0 and <= 80;
         bool wanted = _nativeAutoQuality.Observe(_nativeDetailWanted, sampledAt, elapsed, mbps, fps, pipelineMs,
-            gpu, _nativeAutoInputRevision != revision);
+            gpu, _nativeAutoInputRevision != revision, responsive, _client.HasRecentNativeDelivery(sampledAt));
         _nativeAutoInputRevision = revision;
         if (wanted != _nativeDetailWanted) _ = SetNativeDetailWantedAsync(wanted);
     }
@@ -140,8 +153,10 @@ internal sealed partial class RemoteViewerWindow
         bool paused = _nativeDetailWanted && (!available || _nativeViewportTooSmall);
         _nativeDetailMenuItem.Text = paused ? "静止时补清文字（已暂停）" : "静止时补清文字";
         _nativeDetailMenuItem.ToolTipText = _nativeViewportTooSmall ? "放大窗口后会自动恢复。"
-            : _nativeDetailMode == NativeDetailMode.Automatic && _client.NativeOffer is { Extended: true }
-                ? "带宽充足且显示流畅时，停下操作就会补清文字。"
+            : _nativeDetailMode == NativeDetailMode.Automatic && _client.NativeOffer is { Extended: true } autoOffer
+                ? autoOffer.SupportsFocus
+                    ? "带宽充足时，停下操作后先补清鼠标附近的文字，再补清画面中心。"
+                    : "带宽充足且显示流畅时，停下操作就会补清文字。"
             : _nativeDetailMode == NativeDetailMode.Automatic ? "此被控端支持手动补清，选择“开启”可补清鼠标附近。"
             : _client.NativeOffer is { Extended: true } ? "停下操作后补清可见区域。操作和视频优先。"
             : "此版本的被控端使用可靠视频补清鼠标附近。";
@@ -184,19 +199,26 @@ internal sealed partial class RemoteViewerWindow
         if (now - _nativeIdleSince < 350) return;
         Rectangle viewport = VisibleNativeArea(offer.NativeSize, displayed, _pictureBox.ClientRectangle);
         if (viewport.IsEmpty) return;
-        if (!offer.Extended)
+        if (offer.Extended && _client.NativeDetails.IsEnabled && _nativeRequestedOffer == offer &&
+            _nativeRequestedViewport == viewport) return;
+        Point? focus = null;
+        if (offer.SupportsFocus || !offer.Extended)
         {
             Point pointer = _pictureBox.PointToClient(Cursor.Position);
-            if (!displayed.Contains(pointer)) pointer = new(displayed.Left + displayed.Width / 2, displayed.Top + displayed.Height / 2);
-            Point focus = new((int)((long)(pointer.X - displayed.X) * offer.NativeSize.Width / displayed.Width),
-                              (int)((long)(pointer.Y - displayed.Y) * offer.NativeSize.Height / displayed.Height));
-            viewport = CalculateNativeDetailViewport(offer.NativeSize, focus);
+            if (_pictureBox.ClientRectangle.Contains(pointer) &&
+                TryMapZoomedImagePoint(pointer, offer.NativeSize, displayed, 0, out Point mapped) && viewport.Contains(mapped))
+                focus = mapped;
+            if (!offer.Extended)
+            {
+                viewport = CalculateNativeDetailViewport(offer.NativeSize,
+                    focus ?? new Point(offer.NativeSize.Width / 2, offer.NativeSize.Height / 2));
+                if (_client.NativeDetails.IsEnabled && _nativeRequestedOffer == offer && _nativeRequestedViewport == viewport) return;
+            }
         }
-        if (_client.NativeDetails.IsEnabled && _nativeRequestedOffer == offer && _nativeRequestedViewport == viewport) return;
         _nativeRequestPending = true;
         try
         {
-            if (await _client.RequestNativeDetailsAsync(offer.NativeSize, viewport) && _nativeDetailWanted)
+            if (await _client.RequestNativeDetailsAsync(offer.NativeSize, viewport, focus: focus) && _nativeDetailWanted)
             { _nativeRequestedViewport = viewport; _nativeRequestedOffer = offer; }
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or OperationCanceledException)

@@ -6,6 +6,54 @@ namespace RemoteDesk.Tests;
 public sealed class NativeDetailPresentationTests
 {
     [Fact]
+    public void SparseVideoMayStartWithRecentLargePayloadsButNotLowDemandAlone()
+    {
+        var policy = new NativeDetailAutoQuality();
+        var delivery = new NativeDetailDelivery();
+        bool Sample(int time, bool responsive = true, bool input = false) =>
+            policy.Observe(false, time, 2, 1, 1, 7, true, input, responsive, delivery.IsRecent(time));
+
+        Assert.False(Sample(2000));
+        Assert.False(Sample(4000));
+        for (int t = 4100; t <= 4600; t += 100) delivery.Observe(65000, TimeSpan.FromMilliseconds(3), t);
+        Assert.False(delivery.IsRecent(4600)); // Bursts from a single buffered read do not qualify.
+        delivery.Observe(65000, TimeSpan.FromMilliseconds(80), 5000);
+        for (int t = 5100; t < 10000; t += 1000) delivery.Observe(100000, TimeSpan.FromMilliseconds(10), t);
+        Assert.True(delivery.IsRecent(10000));
+        Assert.False(Sample(10000, responsive: false));
+        delivery.Observe(100000, TimeSpan.FromMilliseconds(10), 11100);
+        Assert.False(Sample(12000));
+        delivery.Observe(100000, TimeSpan.FromMilliseconds(10), 13100);
+        Assert.True(Sample(14000));
+        Assert.False(delivery.IsRecent(15601));
+        Assert.False(Sample(16000));
+        delivery.Observe(100000, TimeSpan.FromMilliseconds(10), 16500);
+        Assert.False(delivery.IsRecent(16500));
+        delivery.Observe(100000, TimeSpan.FromMilliseconds(10), 17500);
+        delivery.Observe(100000, TimeSpan.FromMilliseconds(10), 18500);
+        Assert.True(delivery.IsRecent(18500));
+        delivery.Observe(100000, TimeSpan.FromMilliseconds(100), 18600);
+        Assert.False(delivery.IsRecent(18600));
+    }
+
+    [Fact]
+    public void BusyWindowCanBeFollowedByQuietReadingOnlyWithResponsiveLinkAndGpu()
+    {
+        bool Qualifies(bool responsive = true, bool gpu = true, bool input = false, double pipeline = 7)
+        {
+            var policy = new NativeDetailAutoQuality();
+            Assert.False(policy.Observe(false, 6000, 2, 25, 30, 7, true, true));
+            return policy.Observe(false, 8000, 2, 1, 1, pipeline, gpu, input, responsive);
+        }
+        Assert.True(Qualifies());
+        Assert.False(Qualifies(responsive: false));
+        Assert.False(Qualifies(gpu: false));
+        Assert.False(Qualifies(input: true));
+        Assert.False(Qualifies(pipeline: 40));
+        Assert.False(Qualifies(pipeline: double.NaN));
+    }
+
+    [Fact]
     public void AutomaticQualityNeedsTwoRenderedWindowsAndHoldsOffAfterPressure()
     {
         var policy = new NativeDetailAutoQuality();

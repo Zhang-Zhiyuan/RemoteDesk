@@ -60,6 +60,54 @@ public sealed class IdleH264RefreshTests
     }
 
     [Fact]
+    public void LastInputAfterAFreshFrameStillArmsTheSilenceDeadline()
+    {
+        using var owner = new CancellationTokenSource();
+        var refresh = new IdleH264Refresh(owner);
+        refresh.ObserveFrame(RemoteFrameEncoding.H264AnnexB, 1);
+        refresh.ObserveInput(6_000);
+        refresh.ObserveFrame(RemoteFrameEncoding.H264AnnexB, 6_050);
+        refresh.ObserveInput(6_700);
+        Assert.Equal(0, refresh.TakeDueRequest(9_049));
+        Assert.Equal(1, refresh.TakeDueRequest(9_050));
+    }
+
+    [Fact]
+    public void VideoProgressRearmsRecoveryDuringOneContinuousGesture()
+    {
+        using var owner = new CancellationTokenSource();
+        var refresh = new IdleH264Refresh(owner);
+        refresh.ObserveFrame(RemoteFrameEncoding.H264AnnexB, 1);
+        var attempts = new List<(int time, int attempt)>();
+        for (int t = 10_000; t <= 30_000; t += 500)
+        {
+            if (t is 11_500 or 12_000) refresh.ObserveFrame(RemoteFrameEncoding.H264AnnexB, t);
+            refresh.ObserveInput(t);
+            if (refresh.TakeDueRequest(t) is var attempt && attempt > 0) attempts.Add((t, attempt));
+        }
+        Assert.Equal(new[] { (11_000, 1), (15_000, 1), (18_000, 2) }, attempts);
+    }
+
+    [Theory]
+    [InlineData(11_500, 0, 1)] // One reply.
+    [InlineData(14_500, 15_000, 2)] // Both requested frames arrive together after a slow transfer.
+    [InlineData(11_500, 14_500, 1)] // Sparse frames at the silence threshold.
+    public void RefreshRepliesAloneCannotStartAnotherProbeLoop(int firstFrame, int secondFrame, int expected)
+    {
+        using var owner = new CancellationTokenSource();
+        var refresh = new IdleH264Refresh(owner);
+        refresh.ObserveFrame(RemoteFrameEncoding.H264AnnexB, 1);
+        int attempts = 0;
+        for (int t = 10_000; t <= 30_000; t += 500)
+        {
+            if (t == firstFrame || t == secondFrame) refresh.ObserveFrame(RemoteFrameEncoding.H264AnnexB, t);
+            refresh.ObserveInput(t);
+            if (refresh.TakeDueRequest(t) > 0) attempts++;
+        }
+        Assert.Equal(expected, attempts);
+    }
+
+    [Fact]
     public void FirstLostRefreshRetriesSoonerOnlyWithRecentFastPongsAndAnIdleReceivePath()
     {
         using var owner = new CancellationTokenSource();

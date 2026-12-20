@@ -286,13 +286,26 @@ internal sealed partial class NativeDetailCaptureWorker
 
     internal static int[] SelectTiles(NativeDetailRequest request)
     {
-        request.Context.Validate(); request.Viewport.Validate(request.Context);
-        // The first receipt page keeps the original center-first order for older viewers.
-        double x = request.Viewport.X + request.Viewport.Width / 2d;
-        double y = request.Viewport.Y + request.Viewport.Height / 2d;
-        return Enumerable.Range(0, request.Context.TileCount)
-            .Where(index => request.Context.Tile(index).Intersects(request.Viewport))
-            .OrderBy(index => { var r = request.Context.Tile(index); return Math.Abs(r.X + r.Width / 2d - x) + Math.Abs(r.Y + r.Height / 2d - y); })
-            .Take(request.Extended ? DetailCache.ExtendedMaxCachedTiles : DetailCache.MaxCachedTiles).ToArray();
+        request.Validate();
+        // Compute once per request. Row-major tie breaking is part of the receipt bitmap format.
+        var visible = Enumerable.Range(0, request.Context.TileCount)
+            .Select(index => (Index: index, Rect: request.Context.Tile(index)))
+            .Where(t => t.Rect.Intersects(request.Viewport)).ToArray();
+        IEnumerable<int> Nearest(DetailRect area)
+        {
+            int x = 2 * area.X + area.Width, y = 2 * area.Y + area.Height;
+            return visible.OrderBy(t => Math.Abs(2 * t.Rect.X + t.Rect.Width - x) +
+                Math.Abs(2 * t.Rect.Y + t.Rect.Height - y)).Select(t => t.Index);
+        }
+
+        IEnumerable<int> order = Nearest(request.Viewport);
+        if (request.FocusTile is int focus)
+        {
+            // Reserve only the first third for the active region. Keep the original
+            // center-first order for the rest, and for all peers without focus support.
+            var first = Nearest(request.Context.Tile(focus)).Take(48).ToArray();
+            order = first.Concat(order.Except(first));
+        }
+        return order.Take(request.Extended ? DetailCache.ExtendedMaxCachedTiles : DetailCache.MaxCachedTiles).ToArray();
     }
 }

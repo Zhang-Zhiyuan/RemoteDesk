@@ -15,8 +15,19 @@ internal sealed record NativeDetailFrameIdentity(DetailManifest Manifest, long? 
         explicitSampleTime.HasValue && DecoderSampleTime == explicitSampleTime ? this : null;
 }
 
-internal sealed record NativeDetailRequest(DetailContext Context, DetailRect Viewport, bool Enabled, bool Extended = false);
-internal sealed record NativeDetailOffer(int TargetGeneration, Size NativeSize, bool Available, bool Extended = false);
+internal sealed record NativeDetailRequest(DetailContext Context, DetailRect Viewport, bool Enabled, bool Extended = false,
+    int? FocusTile = null)
+{
+    internal void Validate()
+    {
+        Context.Validate();
+        Viewport.Validate(Context);
+        if (FocusTile is int tile && (!Enabled || !Extended || !Context.Tile(tile).Intersects(Viewport)))
+            throw new InvalidDataException("Invalid native focus tile.");
+    }
+}
+internal sealed record NativeDetailOffer(int TargetGeneration, Size NativeSize, bool Available, bool Extended = false,
+    bool SupportsFocus = false);
 internal sealed record NativeDetailUdpResume(DetailContext Context, ulong ChannelId, uint Epoch, long MinimumFrameSequence);
 internal sealed record NativeDetailFeedback(DetailContext Context, long ReceivedSequence,
     long PresentedSequence, long ReceivedWireBytes, ulong CachedTileMask = 0, int AcknowledgementDelayMilliseconds = 0)
@@ -72,13 +83,15 @@ internal static class NativeDetailSessionProtocol
 
     internal static byte[] EncodeOffer(NativeDetailOffer offer)
     {
-        if (offer.NativeSize.Width is < 48 or > 8192 || offer.NativeSize.Height is < 48 or > 8192 ||
+        if ((offer.SupportsFocus && !offer.Extended) ||
+            offer.NativeSize.Width is < 48 or > 8192 || offer.NativeSize.Height is < 48 or > 8192 ||
             (long)offer.NativeSize.Width * offer.NativeSize.Height > 16_777_216)
             throw new InvalidDataException("Invalid native offer size.");
         byte[] bytes = new byte[OfferBytes];
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, 0x314F444E);
         bytes[4] = offer.Available ? (byte)1 : (byte)0;
         bytes[5] = offer.Extended ? (byte)1 : (byte)0;
+        bytes[6] = offer.SupportsFocus ? (byte)1 : (byte)0;
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(8), offer.TargetGeneration);
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(12), offer.NativeSize.Width);
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(16), offer.NativeSize.Height);
@@ -88,11 +101,12 @@ internal static class NativeDetailSessionProtocol
     internal static NativeDetailOffer DecodeOffer(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length != OfferBytes || BinaryPrimitives.ReadUInt32LittleEndian(bytes) != 0x314F444E ||
-            bytes[4] > 1 || bytes[5] > 1 || bytes[6] != 0 || bytes[7] != 0 ||
+            bytes[4] > 1 || bytes[5] > 1 || bytes[6] > 1 || bytes[7] != 0 ||
             BinaryPrimitives.ReadInt32LittleEndian(bytes[20..]) != 0)
             throw new InvalidDataException("Invalid native offer.");
         var offer = new NativeDetailOffer(BinaryPrimitives.ReadInt32LittleEndian(bytes[8..]),
-            new(BinaryPrimitives.ReadInt32LittleEndian(bytes[12..]), BinaryPrimitives.ReadInt32LittleEndian(bytes[16..])), bytes[4] == 1, bytes[5] == 1);
+            new(BinaryPrimitives.ReadInt32LittleEndian(bytes[12..]), BinaryPrimitives.ReadInt32LittleEndian(bytes[16..])),
+            bytes[4] == 1, bytes[5] == 1, bytes[6] == 1);
         _ = EncodeOffer(offer);
         return offer;
     }
@@ -115,10 +129,13 @@ internal static class NativeDetailSessionProtocol
         BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(40), feedback.PresentedSequence);
         BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(48), feedback.ReceivedWireBytes);
         BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(56), feedback.CachedTileMask);
-        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(64), feedback.AcknowledgementDelayMilliseconds);
+        WriteAcknowledgementDelay(bytes, feedback.AcknowledgementDelayMilliseconds);
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(68), feedback.TilePage);
         return bytes;
     }
+
+    internal static void WriteAcknowledgementDelay(Span<byte> payload, double delayMilliseconds) =>
+        BinaryPrimitives.WriteInt32LittleEndian(payload[64..], (int)Math.Clamp(delayMilliseconds, 0, 500));
 
     internal static NativeDetailFeedback DecodeFeedback(ReadOnlySpan<byte> bytes, bool datagramBase = false, bool extendedViewport = false)
     {
@@ -195,11 +212,14 @@ internal static class NativeDetailSessionProtocol
 
     internal static byte[] EncodeRequest(NativeDetailRequest request)
     {
-        request.Context.Validate(); request.Viewport.Validate(request.Context);
+        request.Validate();
         byte[] result = new byte[RequestBytes];
         BinaryPrimitives.WriteUInt32LittleEndian(result, RequestMagic);
         result[4] = request.Enabled ? (byte)1 : (byte)0;
         result[5] = request.Extended ? (byte)1 : (byte)0;
+        // Zero preserves the original wire layout and the original receipt order.
+        if (request.FocusTile is int tile)
+            BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(6), checked((ushort)(tile + 1)));
         BinaryPrimitives.WriteInt64LittleEndian(result.AsSpan(8), request.Context.Epoch);
         BinaryPrimitives.WriteInt64LittleEndian(result.AsSpan(16), request.Context.Request);
         BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(24), request.Context.Width);
@@ -214,7 +234,7 @@ internal static class NativeDetailSessionProtocol
     internal static NativeDetailRequest DecodeRequest(ReadOnlySpan<byte> payload)
     {
         if (payload.Length != RequestBytes || BinaryPrimitives.ReadUInt32LittleEndian(payload) != RequestMagic ||
-            payload[4] > 1 || payload[5] > 1 || payload[6] != 0 || payload[7] != 0)
+            payload[4] > 1 || payload[5] > 1)
             throw new InvalidDataException("Invalid native detail request.");
         var context = new DetailContext(BinaryPrimitives.ReadInt64LittleEndian(payload[8..]),
             BinaryPrimitives.ReadInt64LittleEndian(payload[16..]),
@@ -222,7 +242,10 @@ internal static class NativeDetailSessionProtocol
         var viewport = new DetailRect(BinaryPrimitives.ReadInt32LittleEndian(payload[32..]),
             BinaryPrimitives.ReadInt32LittleEndian(payload[36..]),
             BinaryPrimitives.ReadInt32LittleEndian(payload[40..]), BinaryPrimitives.ReadInt32LittleEndian(payload[44..]));
-        context.Validate(); viewport.Validate(context);
-        return new(context, viewport, payload[4] == 1, payload[5] == 1);
+        int focus = BinaryPrimitives.ReadUInt16LittleEndian(payload[6..]);
+        var request = new NativeDetailRequest(context, viewport, payload[4] == 1, payload[5] == 1,
+            focus == 0 ? null : focus - 1);
+        request.Validate();
+        return request;
     }
 }

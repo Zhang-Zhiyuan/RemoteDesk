@@ -15,6 +15,92 @@ public sealed class RemoteViewerClientTransferTaskTests
         RemoteDeviceCapabilities.FileTransferCancel | RemoteDeviceCapabilities.FileTransferReceipt |
         RemoteDeviceCapabilities.FileDropPaste;
 
+    [Theory]
+    [InlineData(1, 2048)]
+    [InlineData(5, 8192)]
+    [InlineData(20, 32768)]
+    public void UploadChunksAdaptToSlowWritesButDoNotGrowOnOneFastSample(int mbps, int expectedBytes)
+    {
+        const int full = RemoteMessageCodec.RecommendedFileTransferChunkBytes;
+        var sizing = new RemoteViewerClient.UploadChunkSizer();
+        sizing.Observe(full, TimeSpan.FromMilliseconds(full * 8d / (mbps * 1000)));
+        Assert.Equal(expectedBytes, sizing.ChunkBytes);
+        for (int bytes = 0; bytes < full; bytes += expectedBytes)
+            sizing.Observe(expectedBytes, TimeSpan.Zero);
+        Assert.Equal(expectedBytes, sizing.ChunkBytes);
+        for (int i = 0; i < 256; i++)
+            sizing.Observe(sizing.ChunkBytes, TimeSpan.Zero);
+        Assert.Equal(full, sizing.ChunkBytes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ContendedUploadLetsInputAndLatestTimedFeedbackThroughBeforeNextChunk(bool cancel)
+    {
+        await using var peer = await Peer.StartAsync(Modern | RemoteDeviceCapabilities.ReliableVideoFeedback);
+        var wire = new ConcurrentQueue<ProtocolMessage>();
+        peer.Received += wire.Enqueue;
+        int frames = 0;
+        peer.Client.FrameReceived += _ => Interlocked.Increment(ref frames);
+        var gate = peer.ClientWriteGate;
+        var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.Client.FileTransferStatusReceived += (_, status) =>
+        {
+            if (status.EndsWith(" 25%", StringComparison.Ordinal)) held.TrySetResult(gate.Wait(0));
+        };
+        const int full = RemoteMessageCodec.RecommendedFileTransferChunkBytes;
+        Task send = peer.Client.SendFileToRemoteAsync(peer.CreateFile("priority.bin", full * 4));
+        Assert.True(await held.Task.WaitAsync(peer.Token));
+        try
+        {
+            await peer.SendTrackedFrameAsync(1);
+            await peer.WaitUntilAsync(() => Volatile.Read(ref frames) == 1);
+            await peer.Client.SendInputAsync(RemoteInputCommand.MouseMove(123, 456));
+            await peer.SendTrackedFrameAsync(2);
+            await peer.WaitUntilAsync(() => Volatile.Read(ref frames) == 2);
+            // Deliberately hold the shared writer for a measurable local ACK delay.
+            await Task.Delay(120, peer.Token);
+            if (cancel)
+            {
+                var task = Assert.Single(peer.Client.FileTransferTasks);
+                Assert.True(await peer.Client.CancelFileTransferAsync(task.TaskId, task.ConnectionGeneration));
+            }
+        }
+        finally { gate.Release(); }
+
+        if (cancel)
+        {
+            await Assert.ThrowsAsync<RemoteFileTransferCancelledException>(() => send);
+            await peer.WaitControlAsync(RemoteControlKind.FileTransferCancel);
+            Assert.DoesNotContain(peer.Controls, item => item.Kind == RemoteControlKind.FileTransferComplete);
+        }
+        else
+        {
+            var complete = await peer.WaitControlAsync(RemoteControlKind.FileTransferComplete);
+            await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferReceipt(complete.TransferId!, true, "saved"));
+            await send.WaitAsync(peer.Token);
+        }
+        await peer.WaitUntilAsync(() => peer.Inputs.Count > 0 && wire.Any(m => m.Type == MessageType.ReliableVideoFeedback));
+        var relevant = wire.Where(m => m.Type is MessageType.Input or MessageType.ReliableVideoFeedback ||
+            m.Type == MessageType.Control && m.PayloadSpan[0] == (byte)RemoteControlKind.FileTransferChunk).ToArray();
+        Assert.Equal(MessageType.Control, relevant[0].Type);
+        Assert.Contains(relevant[1..3], m => m.Type == MessageType.Input);
+        var feedback = Assert.Single(relevant, m => m.Type == MessageType.ReliableVideoFeedback);
+        Assert.Contains(feedback, relevant[1..3]);
+        var ack = ReliableVideoFeedbackProtocol.DecodeReceipt(feedback.PayloadSpan);
+        Assert.Equal(2, ack.Sequence);
+        Assert.InRange(ack.AckDelayMilliseconds, 80, 500);
+        var chunks = peer.Controls.Where(item => item.Kind == RemoteControlKind.FileTransferChunk).ToArray();
+        Assert.Equal(cancel ? full : full * 4, chunks.Sum(item => item.FileBytes.Length));
+        if (!cancel)
+        {
+            Assert.Equal(MessageType.Control, relevant[3].Type);
+            Assert.True(chunks[2].FileBytes.Length < full);
+        }
+        await peer.AssertInputStillWorksAsync();
+    }
+
     [Fact]
     public async Task QueuedSelectionsWriteOnlyLatestTargetAndDisconnectClearsPending()
     {
@@ -726,6 +812,7 @@ public sealed class RemoteViewerClientTransferTaskTests
         public string DirectoryPath { get; } = Path.Combine(Path.GetTempPath(), "RemoteDeskTransferTasks-" + Guid.NewGuid().ToString("N"));
         public ConcurrentQueue<RemoteControlMessage> Controls { get; } = new();
         public ConcurrentQueue<RemoteInputCommand> Inputs { get; } = new();
+        public event Action<ProtocolMessage>? Received;
         public int ClipboardCommitCount => _clipboardCommitCount;
         public CancellationToken Token => _lifetime.Token;
         public SemaphoreSlim ClientWriteGate => (SemaphoreSlim)typeof(RemoteViewerClient)
@@ -781,6 +868,7 @@ public sealed class RemoteViewerClientTransferTaskTests
                 while (!Token.IsCancellationRequested)
                 {
                     ProtocolMessage message = await Protocol.ReadMessageAsync(stream, session, Token);
+                    Received?.Invoke(message);
                     if (message.Type == MessageType.Input) Inputs.Enqueue(RemoteMessageCodec.DecodeInput(message.PayloadSpan));
                     else if (message.Type == MessageType.Control)
                         Controls.Enqueue(RemoteMessageCodec.DecodeControl(message.PayloadMemory));
@@ -793,6 +881,10 @@ public sealed class RemoteViewerClientTransferTaskTests
 
         public Task SendAsync(byte[] payload) => Protocol.WriteMessageAsync(_stream!, MessageType.Control,
             payload, _session!, _hostWriteGate, Token);
+
+        public Task SendTrackedFrameAsync(long sequence) =>
+            Protocol.WriteTrackedVideoFrameAsync(_stream!, sequence, 640, 480, RemoteFrameFlags.KeyFrame,
+                0, 0, new byte[] { 0, 0, 0, 1, 0x65, 0x11 }, _session!, _hostWriteGate, Token);
 
         public string CreateFile(string name, int size)
         {

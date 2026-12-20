@@ -225,6 +225,40 @@ internal sealed partial class RemoteViewerClient
         catch (Exception ex) when (RemoteFileTransfer.IsRecoverableTransferException(ex)) { return null; }
     }
 
+    // A TCP record cannot be interrupted by a key release or video receipt once
+    // encryption starts. Shorten subsequent records when local writes stall.
+    // Measure a full buffer at a time to avoid mistaking one buffered write for
+    // end-to-end capacity. Never pace or sleep on a fast link.
+    internal sealed class UploadChunkSizer
+    {
+        private const int Maximum = RemoteMessageCodec.RecommendedFileTransferChunkBytes;
+        private const int Minimum = 2 * 1024;
+        private int _sampleBytes, _fastSamples;
+        private double _sampleMs;
+        internal int ChunkBytes { get; private set; } = Maximum;
+
+        internal void Observe(int bytes, TimeSpan elapsed)
+        {
+            _sampleBytes += bytes;
+            _sampleMs += elapsed.TotalMilliseconds;
+            if (_sampleBytes < Maximum) return;
+            double estimatedMs = _sampleMs * ChunkBytes / _sampleBytes;
+            _sampleBytes = 0;
+            _sampleMs = 0;
+            if (estimatedMs < 7 && ChunkBytes < Maximum)
+            {
+                if (++_fastSamples < 4) return;
+                ChunkBytes *= 2;
+            }
+            while (estimatedMs > 20 && ChunkBytes > Minimum)
+            {
+                ChunkBytes /= 2;
+                estimatedMs /= 2;
+            }
+            _fastSamples = 0;
+        }
+    }
+
     private async Task<bool> SendFileControlAsync(ReadOnlyMemory<byte> payload,
         CancellationTokenSource owner, CancellationToken operationToken)
     {

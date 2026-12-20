@@ -5135,6 +5135,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                             {
                                 var request = NativeDetailSessionProtocol.DecodeRequest(message.PayloadSpan);
                                 if (request.Extended && !viewerState.SupportedVideoCodecs.HasFlag(RemoteVideoCodecs.NativeDetailH264)) break;
+                                if (request.FocusTile.HasValue && !viewerState.SupportedVideoCodecs.HasFlag(RemoteVideoCodecs.NativeDetailFocus)) break;
                                 if (viewerState.NativeDetails?.Accept(request) == true && !request.Enabled &&
                                     lowLatencyVideo.PrepareNativeResume(request.Context) is { } resume)
                                 {

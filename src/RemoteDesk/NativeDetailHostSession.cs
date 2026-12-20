@@ -106,7 +106,7 @@ internal sealed class NativeDetailHostSession : IAsyncDisposable
     internal bool CanEnhance => HandoffWorker is null && !Interacting && DetailBitsPerSecond(VideoFeedbackClock.NowMilliseconds) > 0;
     internal bool Accept(NativeDetailRequest request)
     {
-        request.Context.Validate(); request.Viewport.Validate(request.Context);
+        request.Validate();
         bool resume;
         lock (_requestGate)
         {

@@ -25,10 +25,13 @@ internal sealed class NativeDetailViewerSession : IDisposable
     private long _appliedChunks;
     private long _lastPresented;
 
-    private sealed record RequestState(DetailContext Context, DetailRect Viewport, bool Enabled, bool Extended)
+    private sealed class RequestState(NativeDetailRequest request)
     {
+        internal DetailContext Context => request.Context;
+        internal DetailRect Viewport => request.Viewport;
+        internal bool Enabled => request.Enabled;
         internal int NativeBaseObserved;
-        internal int[] TileOrder { get; } = NativeDetailCaptureWorker.SelectTiles(new(Context, Viewport, true, Extended));
+        internal int[] TileOrder { get; } = request.Enabled ? NativeDetailCaptureWorker.SelectTiles(request) : [];
     }
     private sealed record QueuedChunk(RequestState Owner, byte[] Bytes, long EnqueuedAt);
     private sealed record BaseOnlyGrace(RequestState Previous, RequestState Pending);
@@ -60,7 +63,7 @@ internal sealed class NativeDetailViewerSession : IDisposable
     // packet with another epoch, source size or request never enables itself.
     internal void BeginRequest(NativeDetailRequest request)
     {
-        request.Context.Validate(); request.Viewport.Validate(request.Context);
+        request.Validate();
         lock (_cacheGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -72,7 +75,7 @@ internal sealed class NativeDetailViewerSession : IDisposable
             _tiles.Clear(); _future.Clear();
             lock (_queueGate) _queue.Clear();
             _lastContext = request.Context;
-            var state = new RequestState(request.Context, request.Viewport, request.Enabled, request.Extended);
+            var state = new RequestState(request);
             RequestState? previous = Volatile.Read(ref _requested);
             Volatile.Write(ref _previousBaseOnly, previous is not null &&
                 previous.Context.Epoch == request.Context.Epoch &&

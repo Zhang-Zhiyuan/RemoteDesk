@@ -13,6 +13,17 @@ internal sealed partial class RemoteViewerClient
         internal long WireBytes;
         internal readonly Channel<ReliableVideoReceipt> Receipts = Channel.CreateBounded<ReliableVideoReceipt>(
             new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = true });
+
+        // WaitToReadAsync guarantees one item for this sole reader. Take it only
+        // under the write gate so a file upload cannot age the sequence or make
+        // local queue time look like network RTT.
+        internal void FinishReceipt(Span<byte> payload)
+        {
+            if (!Receipts.Reader.TryRead(out var latest))
+                throw new InvalidDataException("Missing pending video receipt.");
+            int delay = (int)Math.Clamp(Stopwatch.GetElapsedTime(latest.ReceivedAtTimestamp).TotalMilliseconds, 0, 500);
+            ReliableVideoFeedbackProtocol.EncodeReceipt(latest with { AckDelayMilliseconds = delay }).AsSpan().CopyTo(payload);
+        }
     }
 
     private void ReceiveTrackedVideoFrame(CancellationTokenSource owner, ReadOnlyMemory<byte> payload)
@@ -45,6 +56,8 @@ internal sealed partial class RemoteViewerClient
         try
         {
             CancellationToken token = owner.Connection.Token;
+            byte[] envelope = new byte[ReliableVideoFeedbackProtocol.ReceiptBytes];
+            Protocol.PayloadFinalizer finishReceipt = owner.FinishReceipt;
             while (await owner.Receipts.Reader.WaitToReadAsync(token).ConfigureAwait(false))
             {
                 // An isolated frame frees the host's send window immediately. At high
@@ -55,11 +68,8 @@ internal sealed partial class RemoteViewerClient
                     if (remaining > TimeSpan.Zero) await Task.Delay(remaining, token).ConfigureAwait(false);
                 }
                 if (!IsCurrentConnection(owner.Connection) || token.IsCancellationRequested) return;
-                if (!owner.Receipts.Reader.TryRead(out var latest)) continue;
-                var receipt = latest with { AckDelayMilliseconds = Math.Clamp(
-                    (int)Stopwatch.GetElapsedTime(latest.ReceivedAtTimestamp).TotalMilliseconds, 0, 500) };
-                if (!await SendControlAsync(ReliableVideoFeedbackProtocol.EncodeReceipt(receipt), owner.Connection,
-                        MessageType.ReliableVideoFeedback).ConfigureAwait(false)) return;
+                if (!await SendControlAsync(envelope, owner.Connection,
+                        MessageType.ReliableVideoFeedback, finalizePayload: finishReceipt).ConfigureAwait(false)) return;
                 lastSentAt = Stopwatch.GetTimestamp();
             }
         }

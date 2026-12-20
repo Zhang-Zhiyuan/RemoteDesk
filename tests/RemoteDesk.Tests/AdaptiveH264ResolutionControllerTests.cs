@@ -66,6 +66,20 @@ public sealed class AdaptiveH264ResolutionControllerTests
         Assert.False(c.IsReduced);
     }
 
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void FastPartialReceiptsCannotPromoteWhileReceiverWindowIsBackedUp(bool delayed, int rejected)
+    {
+        var c = new AdaptiveH264ResolutionController(new Size(3840, 2160), 30, true, startReduced: true);
+        for (int i = 0; i < 60; i++)
+            Assert.False(c.Observe(TimeSpan.FromSeconds(1), 30, .1, 12, true, 200_000_000, delayed, rejected));
+        Assert.True(c.IsReduced);
+        for (int i = 0; i < 7; i++)
+            Assert.False(c.Observe(TimeSpan.FromSeconds(1), 30, .1, 12, true, 200_000_000));
+        Assert.True(c.Observe(TimeSpan.FromSeconds(1), 30, .1, 12, true, 200_000_000));
+    }
+
     [Fact]
     public void SustainedEndToEndHeadroomCanRecoverAtReadingCadenceAndRetryOnceAfterARealLinkChange()
     {

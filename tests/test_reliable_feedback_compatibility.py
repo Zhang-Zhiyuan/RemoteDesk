@@ -60,14 +60,24 @@ class ReliableFeedbackCompatibilityTests(unittest.TestCase):
             self.assertEqual(i, window.reserve(50_000, i * 100))
             window.acknowledge(self.receipt(i, i * 50_000, 19), i * 100 + 20)
             if i == 3:
-                self.assertEqual((20_000_000, False), window.take_delivery_sample(325))
-                self.assertEqual((0, False), window.take_delivery_sample(325))
-        self.assertEqual((0, False), window.take_delivery_sample(1000))
+                self.assertEqual((20_000_000, False, 0), window.take_delivery_sample(325))
+                self.assertEqual((0, False, 0), window.take_delivery_sample(325))
+        self.assertEqual((0, False, 0), window.take_delivery_sample(1000))
         self.assertIsNotNone(window.reserve(50_000, 1100))
         self.assertIsNotNone(window.reserve(50_000, 1150))
         self.assertIsNone(window.reserve(50_000, 1180))
-        self.assertEqual((0, True), window.take_delivery_sample(1181))
-        self.assertEqual((0, False), window.take_delivery_sample(1181))
+        self.assertEqual((0, True, 1), window.take_delivery_sample(1181))
+        self.assertEqual((0, False, 0), window.take_delivery_sample(1181))
+
+    def test_window_rejections_exclude_normal_pacing(self):
+        window = host.ReliableVideoSendWindow()
+        self.assertEqual(1, window.reserve(1000, 0))
+        window.acknowledge(self.receipt(1, 1000), 400)
+        self.assertEqual(2, window.reserve(1000, 401))
+        self.assertIsNone(window.reserve(1000, 434))
+        self.assertEqual((0, False, 0), window.take_delivery_sample(435))
+        self.assertIsNone(window.reserve(5000, 590))  # More than the remaining credit.
+        self.assertEqual((0, False, 1), window.take_delivery_sample(591))
 
     def test_slow_overlapping_receipts_limit_bursts_then_recover_without_a_restart(self):
         window = host.ReliableVideoSendWindow()

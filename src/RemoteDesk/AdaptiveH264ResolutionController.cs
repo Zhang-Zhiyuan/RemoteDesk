@@ -90,10 +90,12 @@ internal sealed class AdaptiveH264ResolutionController
         // Extrapolate the cost of the native bitrate, not the deliberately
         // smaller current payload. This guides a bounded recovery trial, not
         // a measurement of unused link capacity.
-        bool comfortable = reliableVideo && !receiverQueueDelayed && actualFps >= _targetFps * 0.95 &&
+        // Fast receipts from a subset of frames do not erase a backed-up queue.
+        bool receiverClear = reliableVideo && !receiverQueueDelayed && rejectedByReceiverWindow == 0;
+        bool comfortable = receiverClear && actualFps >= _targetFps * 0.95 &&
             averageSocketWriteMilliseconds * _nativeRateGrowth < frameBudget * 0.60;
         _comfortableSeconds = comfortable ? _comfortableSeconds + evidenceSeconds : 0;
-        bool confirmed = reliableVideo && seconds <= 2 && double.IsFinite(confirmedDeliveryBitsPerSecond) &&
+        bool confirmed = receiverClear && seconds <= 2 && double.IsFinite(confirmedDeliveryBitsPerSecond) &&
             confirmedDeliveryBitsPerSecond >= _nativeBitrate * 1.25 && actualFps >= Math.Min(8, _targetFps * .9) &&
             averageSocketWriteMilliseconds * _nativeRateGrowth < frameBudget * .60;
         _confirmedSeconds = confirmed ? _confirmedSeconds + evidenceSeconds : 0;

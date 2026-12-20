@@ -79,6 +79,11 @@ internal sealed class ProtocolReceiveProgress(TimeProvider? clock = null)
         lock (_sync) _active = false;
     }
 
+    // Read by the receiving loop after End(). Excludes idle time waiting for
+    // the next header, as well as decryption and presentation of the payload.
+    internal TimeSpan PayloadReadTime => _receivedBytes
+        ? _clock.GetElapsedTime(_startedAt, _lastProgressAt) : TimeSpan.Zero;
+
     internal bool IsMakingProgress(TimeSpan idleTimeout)
     {
         lock (_sync)
@@ -202,6 +207,10 @@ internal static class Protocol
         return magic.SequenceEqual(Magic);
     }
 
+    // The finalizer runs synchronously under the write gate and must not retain
+    // access to the pooled plaintext after the record is encrypted.
+    internal delegate void PayloadFinalizer(Span<byte> payload);
+
     public static async Task WriteMessageAsync(
         NetworkStream stream,
         MessageType messageType,
@@ -209,7 +218,9 @@ internal static class Protocol
         SecureSession session,
         SemaphoreSlim writeLock,
         CancellationToken cancellationToken,
-        Func<bool>? shouldSend = null)
+        Func<bool>? shouldSend = null,
+        bool yieldIfContended = false,
+        PayloadFinalizer? finalizePayload = null)
     {
         if (!Enum.IsDefined(messageType))
         {
@@ -232,12 +243,23 @@ internal static class Protocol
             BinaryPrimitives.WriteInt32LittleEndian(plainBuffer.AsSpan(1), payload.Length);
             payload.CopyTo(plainBuffer.AsMemory(HeaderLength, payload.Length));
 
-            await writeLock.WaitAsync(cancellationToken);
+            Task admission = writeLock.WaitAsync(cancellationToken);
+            bool yieldOnce = yieldIfContended && !admission.IsCompletedSuccessfully;
+            await admission.ConfigureAwait(false);
+            if (yieldOnce)
+            {
+                // A queued upload chunk goes to the back once. Input and feedback
+                // already waiting get a turn without starving a busy file sender.
+                // Never yield after checking intent or consuming a session nonce.
+                writeLock.Release();
+                await writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
             try
             {
                 // Revalidate optional UI intent after waiting behind another write, before
                 // consuming an encryption nonce. Never cancel a partially written frame.
                 if (shouldSend?.Invoke() == false) return;
+                finalizePayload?.Invoke(plainBuffer.AsSpan(HeaderLength, payload.Length));
                 BinaryPrimitives.WriteInt32LittleEndian(
                     packetBuffer.AsSpan(0, EncryptedHeaderLength),
                     encryptedLength);
@@ -246,7 +268,7 @@ internal static class Protocol
                     packetBuffer.AsSpan(EncryptedHeaderLength, encryptedLength));
                 await stream.WriteAsync(
                     packetBuffer.AsMemory(0, packetLength),
-                    cancellationToken);
+                    cancellationToken).ConfigureAwait(false);
             }
             finally
             {

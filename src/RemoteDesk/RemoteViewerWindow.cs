@@ -2688,6 +2688,7 @@ internal sealed partial class RemoteViewerWindow : Form
     private void OnRoundTripUpdated(TimeSpan roundTrip)
     {
         Interlocked.Exchange(ref _roundTripMilliseconds, Math.Max(0, (long)Math.Round(roundTrip.TotalMilliseconds)));
+        Interlocked.Exchange(ref _nativeRoundTripAt, Environment.TickCount64);
     }
 
     private void OnFrameReceived(RemoteFrame frame)
@@ -6006,7 +6007,7 @@ internal sealed partial class RemoteViewerWindow : Form
                 _bytesInWindow * 8d /
                 elapsedSeconds /
                 1_000_000d;
-            pipelineMilliseconds = _viewerPipelineTimingSamplesInWindow >= 3
+            pipelineMilliseconds = _viewerPipelineTimingSamplesInWindow >= 2
                 ? _receiveToPresentMillisecondsInWindow / _viewerPipelineTimingSamplesInWindow : double.NaN;
             string encodingName =
                 FormatDecodedVideoName(

@@ -185,8 +185,8 @@ public sealed class NativeDetailClientLoopbackTests
     }
 
     [Theory]
-    [InlineData(false)] [InlineData(true)]
-    public async Task StopSurvivesRevokedAvailabilityAndSupersedesAnEnableWaitingForTheWriter(bool queuedEnable)
+    [InlineData(false, false)] [InlineData(true, false)] [InlineData(false, true)]
+    public async Task StopSurvivesRevokedAvailabilityAndSupersedesAnEnableWaitingForTheWriter(bool queuedEnable, bool focus)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -207,8 +207,13 @@ public sealed class NativeDetailClientLoopbackTests
                 new("stop-test", "Windows", RemoteDeviceCapabilities.RemoteDesktop | RemoteDeviceCapabilities.NativeDetailV1)),
                 session, write, timeout.Token);
             await Protocol.WriteMessageAsync(stream, MessageType.NativeDetailOffer,
-                NativeDetailSessionProtocol.EncodeOffer(new(1, new(256, 128), true)), session, write, timeout.Token);
-            if (!queuedEnable) Assert.True((await ReadRequest(stream, session, [], timeout.Token)).Enabled);
+                NativeDetailSessionProtocol.EncodeOffer(new(1, new(256, 128), true, true, focus)), session, write, timeout.Token);
+            if (!queuedEnable)
+            {
+                var request = await ReadRequest(stream, session, [], timeout.Token);
+                Assert.True(request.Enabled);
+                Assert.Equal(focus ? 1 : (int?)null, request.FocusTile);
+            }
             await revoke.Task.WaitAsync(timeout.Token);
             // A failed target may offer a placeholder size, but stop must
             // retain the old request's real dimensions and advancing context.
@@ -224,7 +229,7 @@ public sealed class NativeDetailClientLoopbackTests
             await client.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, Password,
                 ViewerVideoMode.Automatic, timeout.Token);
             while (client.NativeOffer is not { Available: true }) await Task.Delay(5, timeout.Token);
-            if (!queuedEnable) Assert.True(await client.RequestNativeDetailsAsync(new(256, 128), new(0, 0, 256, 128)));
+            if (!queuedEnable) Assert.True(await client.RequestNativeDetailsAsync(new(256, 128), new(0, 0, 256, 128), focus: new(232, 12)));
             revoke.TrySetResult(true);
             while (client.NativeOffer is not { Available: false }) await Task.Delay(5, timeout.Token);
             if (queuedEnable)
@@ -239,6 +244,7 @@ public sealed class NativeDetailClientLoopbackTests
             }
             else Assert.True(await client.StopNativeDetailsAsync());
             NativeDetailRequest request = await stopped.Task.WaitAsync(timeout.Token);
+            Assert.Null(request.FocusTile);
             Assert.False(request.Enabled);
             Assert.Equal(queuedEnable ? 48 : 256, request.Context.Width);
             Assert.Equal(queuedEnable ? 48 : 128, request.Context.Height);

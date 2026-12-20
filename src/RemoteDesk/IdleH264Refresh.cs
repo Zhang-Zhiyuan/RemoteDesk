@@ -11,7 +11,7 @@ internal sealed class IdleH264Refresh(CancellationTokenSource owner)
     private long? _lastFrame, _lastInput, _pendingSince, _firstRequest;
     private long? _lastPong;
     private int _fastPongs;
-    private bool _probedThisBurst;
+    private int _framesUntilRearm;
     private long? _nextDecoderRetry;
     private int _decoderRetryIntervalMs;
 
@@ -48,6 +48,12 @@ internal sealed class IdleH264Refresh(CancellationTokenSource owner)
     {
         lock (_gate)
         {
+            // Up to two delayed refresh replies can arrive together. Only
+            // rearm a continuous gesture once another frame shows progress
+            // at a cadence faster than the silence threshold.
+            if (_framesUntilRearm > 0 && encoding == RemoteFrameEncoding.H264AnnexB &&
+                (_framesUntilRearm > 1 || (_lastFrame is long previous && now - previous is >= 0 and < QuietMs)))
+                _framesUntilRearm--;
             _lastFrame = encoding == RemoteFrameEncoding.H264AnnexB ? now : null;
             _pendingSince = _firstRequest = null;
         }
@@ -59,9 +65,10 @@ internal sealed class IdleH264Refresh(CancellationTokenSource owner)
         {
             bool newBurst = _lastInput is not long last || now - last >= QuietMs;
             _lastInput = now;
-            if (newBurst) _probedThisBurst = false;
-            if (_lastFrame is long frame && !_probedThisBurst && _pendingSince is null &&
-                (newBurst || now - frame >= QuietMs)) _pendingSince = now;
+            if (newBurst) _framesUntilRearm = 0;
+            // The last click can follow a fresh frame in the same gesture.
+            // Check the silence deadline at watchdog time, not on input.
+            if (_lastFrame.HasValue && _framesUntilRearm == 0) _pendingSince ??= now;
         }
     }
 
@@ -84,12 +91,17 @@ internal sealed class IdleH264Refresh(CancellationTokenSource owner)
         {
             if (_nextDecoderRetry.HasValue || _pendingSince is not long since || _lastFrame is not long frame ||
                 now - since < ResponseGraceMs || now - frame < QuietMs) return 0;
-            _probedThisBurst = true;
-            if (_firstRequest is not long first) { _firstRequest = now; return 1; }
+            if (_firstRequest is not long first)
+            {
+                _framesUntilRearm = 2;
+                _firstRequest = now;
+                return 1;
+            }
             // Only accelerate the second request on an observed responsive
             // connection. A slow transfer may still be delivering the first IDR.
             bool fastRetry = !receivingMessage && _fastPongs >= 2 && now - _lastPong <= PongFreshnessMs;
             if (now - first < (fastRetry ? FastRetryMs : RetryMs)) return 0;
+            _framesUntilRearm = 3;
             _pendingSince = _firstRequest = null;
             return 2;
         }
@@ -101,7 +113,7 @@ internal sealed class IdleH264Refresh(CancellationTokenSource owner)
         {
             _nextDecoderRetry = null;
             _lastFrame = _lastInput = _pendingSince = _firstRequest = null;
-            _probedThisBurst = false;
+            _framesUntilRearm = 0;
         }
     }
 
@@ -110,7 +122,7 @@ internal sealed class IdleH264Refresh(CancellationTokenSource owner)
         lock (_gate)
         {
             _lastInput = _pendingSince = _firstRequest = null;
-            _probedThisBurst = false;
+            _framesUntilRearm = 0;
         }
     }
 }

@@ -2400,6 +2400,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 RemoteMessageCodec.GetFileTransferChunkPayloadLength(
                     transferId,
                     RemoteMessageCodec.RecommendedFileTransferChunkBytes));
+            var upload = new UploadChunkSizer();
             long offset = 0;
             int lastReportedPercent = -1;
             try
@@ -2409,12 +2410,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     cancellationToken.ThrowIfCancellationRequested();
                     if (requireReceipt && receipt.Task.IsCompletedSuccessfully && !receipt.Task.Result.Success)
                         throw new IOException(receipt.Task.Result.StatusMessage ?? "远端拒绝接收文件。");
-                    int bytesToRead = (int)Math.Min(
-                        RemoteMessageCodec.RecommendedFileTransferChunkBytes,
-                        fileLength - offset);
+                    int bytesToRead = (int)Math.Min(upload.ChunkBytes, fileLength - offset);
                     int read = await input.ReadAsync(
                         buffer.AsMemory(0, bytesToRead),
-                        cancellationToken);
+                        cancellationToken).ConfigureAwait(false);
                     if (read == 0)
                     {
                         throw new EndOfStreamException("文件在传输过程中被截断。");
@@ -2426,13 +2425,15 @@ internal sealed partial class RemoteViewerClient : IDisposable
                         offset,
                         buffer.AsSpan(0, read),
                         chunkPayload);
+                    long sendingAt = Stopwatch.GetTimestamp();
                     if (!await SendFileControlAsync(
                             chunkPayload.AsMemory(0, payloadLength),
-                            ownerConnection, cancellationToken))
+                            ownerConnection, cancellationToken).ConfigureAwait(false))
                     {
                         throw new IOException("连接已断开，文件传输中止。");
                     }
 
+                    upload.Observe(read, Stopwatch.GetElapsedTime(sendingAt));
                     offset += read;
                     RecordFileTransferBytes(task, read);
                     int percent = fileLength == 0 ? 100 : (int)Math.Min(100, offset * 100 / fileLength);
@@ -2610,7 +2611,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
         MessageType messageType = MessageType.Control,
         long? expectedInputRevision = null,
         CancellationToken operationCancellation = default,
-        PendingScreen? screenSelection = null)
+        PendingScreen? screenSelection = null,
+        Protocol.PayloadFinalizer? finalizePayload = null)
     {
         TcpClient? tcpClient = _tcpClient;
         NetworkStream? stream = _stream;
@@ -2637,7 +2639,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
                         (expectedInputRevision is not { } revision || IsLocalInputIntentCurrent(revision)) &&
                         IsCurrentConnection(expectedConnection) &&
                         (screenSelection is null || AdmitScreenSelection(screenSelection))
-                    : null);
+                    : null,
+                yieldIfContended: messageType == MessageType.Control && !payload.IsEmpty &&
+                    payload.Span[0] == (byte)RemoteControlKind.FileTransferChunk,
+                finalizePayload: finalizePayload).ConfigureAwait(false);
             return admitted;
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or SocketException or ObjectDisposedException or CryptographicException)
@@ -2745,6 +2750,9 @@ internal sealed partial class RemoteViewerClient : IDisposable
             {
                 ProtocolMessage message = await Protocol.ReadMessageAsync(stream, ownerSession, ownerCancellationTokenSource.Token, receiveProgress);
                 MarkMessageReceived();
+                if (message.Type is MessageType.TrackedVideoFrame or MessageType.VideoFrame &&
+                    Volatile.Read(ref _nativeDelivery) is { } delivery && IsCurrentConnection(ownerCancellationTokenSource))
+                    delivery.Observe(message.PayloadLength, receiveProgress.PayloadReadTime, Environment.TickCount64);
 
                 switch (message.Type)
                 {

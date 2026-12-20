@@ -3,12 +3,45 @@ using System.Diagnostics;
 
 namespace RemoteDesk;
 
+// One TCP receive loop owns the samples. Publish only a short-lived timestamp
+// to the UI. A single buffered keyframe, file traffic or very small records
+// cannot establish a usable rate. No extra probe traffic is sent.
+internal sealed class NativeDetailDelivery
+{
+    private long _first = -1, _last = -1, _confirmed = -1;
+    private int _samples;
+
+    internal void Observe(int bytes, TimeSpan duration, long now)
+    {
+        if (bytes < 32 * 1024) return;
+        bool fast = duration >= TimeSpan.Zero &&
+            bytes * 8000d / Math.Max(2, duration.TotalMilliseconds) >= NativeDetailHeadroom.MinimumDelivery;
+        if (now < _last || now - _last > 2500 || !fast)
+        {
+            _samples = 0;
+            Interlocked.Exchange(ref _confirmed, -1);
+            if (!fast) return;
+        }
+        if (_samples == 0) _first = now;
+        _last = now;
+        _samples = Math.Min(3, _samples + 1);
+        if (_samples == 3 && now - _first >= 1000) Interlocked.Exchange(ref _confirmed, now);
+    }
+
+    internal bool IsRecent(long now)
+    {
+        long confirmed = Interlocked.Read(ref _confirmed);
+        return confirmed >= 0 && now - confirmed is >= 0 and <= 2500;
+    }
+}
+
 internal sealed partial class RemoteViewerClient
 {
     // Capability negotiation is independent of the viewer's quality decision.
     internal bool EnableNativeDetailReception { get; init; } = true;
+    private const RemoteVideoCodecs NativeExtensions = RemoteVideoCodecs.NativeDetailH264 | RemoteVideoCodecs.NativeDetailFocus;
     private byte[] EncodeViewerVideoInfo(RemoteVideoCodecs codecs) => RemoteMessageCodec.EncodeViewerInfo(
-        EnableNativeDetailReception ? codecs | RemoteVideoCodecs.NativeDetailH264 : codecs & ~RemoteVideoCodecs.NativeDetailH264);
+        EnableNativeDetailReception ? codecs | NativeExtensions : codecs & ~NativeExtensions);
     internal NativeDetailViewerSession NativeDetails { get; } = new();
     private readonly SemaphoreSlim _nativeRequestLock = new(1, 1);
     private long _nativeRequestSequence;
@@ -17,6 +50,10 @@ internal sealed partial class RemoteViewerClient
     internal event Action? NativeDetailRequested;
     internal event Action<NativeDetailOffer?>? NativeDetailOfferChanged;
     private NativeDetailOffer? _nativeOffer;
+    private NativeDetailDelivery? _nativeDelivery;
+    internal bool HasRecentNativeDelivery(long now) =>
+        Volatile.Read(ref _nativeDelivery)?.IsRecent(now) == true &&
+        Volatile.Read(ref _lowLatencyVideoTransport)?.ShouldIgnoreTcpFrames != true;
     internal NativeDetailOffer? NativeOffer => Volatile.Read(ref _nativeOffer);
     internal long NativeInputRevision => Interlocked.Read(ref _nativeInputRevision);
     private NativeFeedbackOwner? _nativeFeedbackOwner;
@@ -52,7 +89,8 @@ internal sealed partial class RemoteViewerClient
         return RequestNativeDetailsAsync(size, new(Point.Empty, size), enabled: false);
     }
 
-    internal async Task<bool> RequestNativeDetailsAsync(Size nativeSize, Rectangle viewport, bool enabled = true)
+    internal async Task<bool> RequestNativeDetailsAsync(Size nativeSize, Rectangle viewport, bool enabled = true,
+        Point? focus = null)
     {
         // Local off is immediate even if disconnected, negotiating, or a
         // previous request/control write is still waiting for the network.
@@ -76,9 +114,14 @@ internal sealed partial class RemoteViewerClient
             {
                 if (!CanQueueInput(owner) || _inputQueue.Count != 0 || _inputWriteInProgress) return false;
                 inputRevision = Interlocked.Read(ref _nativeInputRevision);
-                request = new(new(_inputConnectionGeneration, checked(++_nativeRequestSequence),
-                    nativeSize.Width, nativeSize.Height),
-                    new(viewport.X, viewport.Y, viewport.Width, viewport.Height), enabled, NativeOffer is { Extended: true });
+                var offer = NativeOffer;
+                var context = new DetailContext(_inputConnectionGeneration, checked(++_nativeRequestSequence),
+                    nativeSize.Width, nativeSize.Height);
+                int? focusTile = enabled && offer is { Extended: true, SupportsFocus: true } &&
+                    offer.NativeSize == nativeSize && focus is Point p && viewport.Contains(p)
+                    ? p.Y / DetailContext.TileEdge * context.Columns + p.X / DetailContext.TileEdge : null;
+                request = new(context, new(viewport.X, viewport.Y, viewport.Width, viewport.Height),
+                    enabled, offer is { Extended: true }, focusTile);
             }
             // Inflation may hold the cache lock; never hold the input lock
             // while resetting it. A racing input invalidates this request.
@@ -146,6 +189,7 @@ internal sealed partial class RemoteViewerClient
         if (!EnableNativeDetailReception || !IsCurrentConnection(owner) ||
             !_remoteCapabilities.HasFlag(RemoteDeviceCapabilities.NativeDetailV1)) return;
         NativeDetailOffer offer = NativeDetailSessionProtocol.DecodeOffer(payload);
+        Volatile.Write(ref _nativeDelivery, offer is { Available: true, Extended: true } ? new NativeDetailDelivery() : null);
         Volatile.Write(ref _nativeOffer, offer);
         NativeDetailOfferChanged?.Invoke(offer);
     }
@@ -169,6 +213,7 @@ internal sealed partial class RemoteViewerClient
         NativeDetails.ResetConnection();
         Interlocked.Exchange(ref _nativeFeedbackOwner, null);
         Interlocked.Exchange(ref _nativeUdpFeedbackOwner, null);
+        Volatile.Write(ref _nativeDelivery, null);
         Volatile.Write(ref _nativeOffer, null);
         NativeDetailOfferChanged?.Invoke(null);
     }
@@ -201,6 +246,9 @@ internal sealed partial class RemoteViewerClient
         long sent = 0, receivedSequence = 0, presentedSequence = 0;
         DetailContext sentContext = default;
         int nextPage = 0;
+        long receivedAt = 0;
+        Protocol.PayloadFinalizer finishDelivery = payload => NativeDetailSessionProtocol.WriteAcknowledgementDelay(
+            payload, Stopwatch.GetElapsedTime(receivedAt).TotalMilliseconds);
         try
         {
             while (IsCurrentConnection(feedback.Connection) && !feedback.Connection.IsCancellationRequested)
@@ -225,12 +273,14 @@ internal sealed partial class RemoteViewerClient
                 nextPage = receipt.Page + 1;
                 var message = latest with { PresentedSequence = presented,
                     CachedTileMask = receipt.Sequence == presented ? receipt.Tiles : 0,
-                    TilePage = receipt.Sequence == presented ? receipt.Page : 0,
-                    AcknowledgementDelayMilliseconds = delivery
-                        ? Math.Clamp((int)Stopwatch.GetElapsedTime(latest.LocalReceivedAt).TotalMilliseconds, 0, 500) : 0 };
+                    TilePage = receipt.Sequence == presented ? receipt.Page : 0 };
+                // Only wire delivery carries a delay. Presentation-only notices
+                // must always stay at zero, even behind a large file write.
+                receivedAt = latest.LocalReceivedAt;
                 // ReadReceipt assigns a nonzero page only to an explicitly negotiated request.
                 if (!await SendControlAsync(NativeDetailSessionProtocol.EncodeFeedback(message, feedback.DatagramBase, extendedViewport: message.TilePage != 0), feedback.Connection,
-                        feedback.DatagramBase ? MessageType.NativeDetailUdpFeedback : MessageType.NativeDetailFeedback).ConfigureAwait(false)) return;
+                        feedback.DatagramBase ? MessageType.NativeDetailUdpFeedback : MessageType.NativeDetailFeedback,
+                        finalizePayload: delivery ? finishDelivery : null).ConfigureAwait(false)) return;
                 sent = latest.ReceivedWireBytes;
                 receivedSequence = latest.ReceivedSequence;
                 presentedSequence = presented;

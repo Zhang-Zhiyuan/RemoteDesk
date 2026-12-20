@@ -46,7 +46,8 @@ internal enum RemoteVideoCodecs
     Jpeg = 1 << 0,
     H264AnnexB = 1 << 1,
     // Extension of H.264. Old viewers/hosts mask unknown ViewerInfo bits.
-    NativeDetailH264 = 1 << 2
+    NativeDetailH264 = 1 << 2,
+    NativeDetailFocus = 1 << 3
 }
 
 internal enum RemoteFrameEncoding : byte
@@ -1676,6 +1677,8 @@ internal static class RemoteMessageCodec
         RemoteVideoCodecs normalized = codecs & knownCodecs;
         if (normalized.HasFlag(RemoteVideoCodecs.H264AnnexB))
             normalized |= codecs & RemoteVideoCodecs.NativeDetailH264;
+        if (normalized.HasFlag(RemoteVideoCodecs.NativeDetailH264))
+            normalized |= codecs & RemoteVideoCodecs.NativeDetailFocus;
         return normalized == RemoteVideoCodecs.None ? RemoteVideoCodecs.Jpeg : normalized;
     }
 }

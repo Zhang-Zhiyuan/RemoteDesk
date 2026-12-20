@@ -48,7 +48,7 @@ internal sealed partial class RemoteHostServer
         if (!viewer.Capabilities.HasFlag(RemoteDeviceCapabilities.NativeDetailV1)) return;
         Size offeredSize = profile?.NativeSize ?? new Size(48, 48);
         var offer = new NativeDetailOffer(snapshot.Version, offeredSize, profile is not null && native.MayStart,
-            codecs.HasFlag(RemoteVideoCodecs.NativeDetailH264));
+            codecs.HasFlag(RemoteVideoCodecs.NativeDetailH264), codecs.HasFlag(RemoteVideoCodecs.NativeDetailFocus));
         if (viewer.LastNativeOffer == offer) return;
         viewer.LastNativeOffer = offer;
         using (priority.BeginControlWritePriority())

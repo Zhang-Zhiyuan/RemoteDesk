@@ -2211,22 +2211,25 @@ class AdaptiveH264ResolutionController:
             self.target_fps = max(1.0, min(60.0, fps))
             self.pressure_seconds = self.comfortable_seconds = self.confirmed_seconds = 0.0
             self._reset_window(now)
+            if delivery_window:
+                delivery_window.take_delivery_sample(now * 1000)
         self.frames += 1
         self.encoded_bytes += max(0, encoded_bytes)
         self.write_seconds += write_seconds
         elapsed = now - self.window_started
         if elapsed < 1.0:
             return False
-        confirmed_bps, delayed = delivery_window.take_delivery_sample(now * 1000) if delivery_window else (0, False)
+        confirmed_bps, delayed, rejected = (delivery_window.take_delivery_sample(now * 1000)
+                                            if delivery_window else (0, False, 0))
         changed = self.observe(elapsed, self.frames / elapsed,
                                self.write_seconds * 1000 / self.frames,
                                self.encoded_bytes * 8 / elapsed / 1_000_000,
-                               confirmed_bps, delayed)
+                               confirmed_bps, delayed, rejected)
         self._reset_window(now)
         return changed
 
     def observe(self, seconds: float, fps: float, write_ms: float, mbps: float, confirmed_bps: float = 0,
-                receiver_queue_delayed: bool = False) -> bool:
+                receiver_queue_delayed: bool = False, rejected_by_receiver_window: int = 0) -> bool:
         if not self.enabled:
             return False
         if (not all(math.isfinite(value) for value in (seconds, fps, write_ms, mbps))
@@ -2237,8 +2240,13 @@ class AdaptiveH264ResolutionController:
         evidence = min(seconds, 1.5)
         budget = 1000 / self.target_fps
         if self.output_size == self.requested_size:
+            # A fast socket write only proves that the first hop is accepting data.
+            # Match the Windows threshold for sustained receiver-side pressure.
+            receiver_limited = (seconds <= 2 and fps < self.target_fps * .65 and
+                                rejected_by_receiver_window >= max(2, seconds * max(.25 * self.target_fps, .75 * fps)))
             pressure = fps < self.target_fps * 0.80 and (
-                write_ms > budget * 1.10 or (self.receiver_confirmed_profile and receiver_queue_delayed))
+                write_ms > budget * 1.10 or (self.receiver_confirmed_profile and receiver_queue_delayed)
+                or receiver_limited)
             self.pressure_seconds = self.pressure_seconds + evidence if pressure else 0.0
             if self.pressure_seconds < 3:
                 return False
@@ -2248,10 +2256,13 @@ class AdaptiveH264ResolutionController:
         else:
             growth = max(1.0, calculate_h264_bitrate(*self.requested_size, self.target_fps) /
                          calculate_h264_bitrate(*self.reduced_size, self.target_fps))
-            comfortable = fps >= self.target_fps * 0.95 and write_ms * growth < budget * 0.60
+            receiver_clear = not receiver_queue_delayed and rejected_by_receiver_window == 0
+            comfortable = (receiver_clear and fps >= self.target_fps * 0.95
+                           and write_ms * growth < budget * 0.60)
             self.comfortable_seconds = self.comfortable_seconds + evidence if comfortable else 0.0
             native_bps = calculate_h264_bitrate(*self.requested_size, self.target_fps, self.max_bitrate_bps)
-            confirmed = (seconds <= 2 and math.isfinite(confirmed_bps) and confirmed_bps >= native_bps * 1.25
+            confirmed = (receiver_clear and seconds <= 2 and math.isfinite(confirmed_bps)
+                         and confirmed_bps >= native_bps * 1.25
                          and fps >= min(8, self.target_fps * .9) and write_ms * growth < budget * .60)
             self.confirmed_seconds = self.confirmed_seconds + evidence if confirmed else 0.0
             confirmed_trial = self.confirmed_seconds >= 8 and (
@@ -3300,17 +3311,20 @@ class ReliableVideoSendWindow:
         self.last_ack = self.last_reduction = -float("inf")
         self.delivery_floor = float("inf")
         self.delivery_samples = 0
+        self.window_rejections = 0
         self.last_aged_drop = -float("inf")
         self.slow_receipts = self.limited_receipts_left = 0
 
-    def take_delivery_sample(self, now: float) -> tuple[float, bool]:
+    def take_delivery_sample(self, now: float) -> tuple[float, bool, int]:
         with self.lock:
             sample = self.delivery_floor if self.delivery_samples >= 3 and 0 <= now - self.last_ack <= 250 else 0.0
             delayed = 0 <= now - self.last_aged_drop <= 1000
+            rejected = self.window_rejections
             self.delivery_floor = float("inf")
             self.delivery_samples = 0
+            self.window_rejections = 0
             self.last_aged_drop = -float("inf")
-            return sample, delayed
+            return sample, delayed, rejected
 
     def reserve(self, size: int, now: float) -> int | None:
         with self.lock:
@@ -3318,12 +3332,17 @@ class ReliableVideoSendWindow:
                 self.credit = min(self.MAX_BYTES, 2 * size)
             if self.pending:
                 aged = now - self.pending[0].sent_at > self.min_rtt + self.QUEUE_BUDGET_MS
-                if (len(self.pending) >= 128
-                        or ((self.min_rtt == float("inf") or self.limited_receipts_left) and len(self.pending) >= 2)
-                        or aged
-                        or now < self.next_send or size > self.credit or self.sent - self.acked >= self.credit
-                        or self.sent - self.acked + size > self.MAX_BYTES):
+                blocked = (len(self.pending) >= 128
+                           or ((self.min_rtt == float("inf") or self.limited_receipts_left) and len(self.pending) >= 2)
+                           or aged or size > self.credit or self.sent - self.acked >= self.credit
+                           or self.sent - self.acked + size > self.MAX_BYTES)
+                if blocked or now < self.next_send:
                     self.delivery_floor = 0.0
+                    # Ignore ordinary pacing (especially on a long-RTT startup).
+                    # Count it only while recent congested receipts limit credit,
+                    # using the same freshness horizon as idle credit below.
+                    if blocked or now - self.last_reduction <= max(1000, self.min_rtt * 3):
+                        self.window_rejections += 1
                     if aged:
                         self.last_aged_drop = now
                     return None
@@ -3769,10 +3788,12 @@ class LinuxHostSession:
                 sequence = 0
                 recovery_flags = FRAME_FLAG_KEY_FRAME | FRAME_FLAG_CODEC_CONFIG
                 recoverable = h264_frame.flags & recovery_flags == recovery_flags
-                if self.viewer_capabilities & CAPABILITY_RELIABLE_VIDEO_FEEDBACK and recoverable:
+                delivery_window = (self.reliable_video
+                                   if self.viewer_capabilities & CAPABILITY_RELIABLE_VIDEO_FEEDBACK else None)
+                if delivery_window and recoverable:
                     tracked_size = len(h264_frame.encoded) + VIDEO_FRAME_HEADER_BYTES + TRACKED_SEQUENCE_BYTES
                     if tracked_size <= MAX_FRAME_PAYLOAD_BYTES:
-                        sequence = self.reliable_video.reserve(
+                        sequence = delivery_window.reserve(
                             tracked_size + ENCRYPTED_RECORD_OVERHEAD, time.monotonic() * 1000)
                     if sequence is None:
                         self.wait_for_sent_keyframe = True
@@ -3797,7 +3818,7 @@ class LinuxHostSession:
                 adaptive = getattr(self, "h264_resolution", None)
                 if adaptive is not None and isinstance(write_seconds, (int, float)):
                     if adaptive.record_frame(len(h264_frame.encoded), write_seconds,
-                                             self.hardware_h264_capture.fps, self.reliable_video if sequence else None):
+                                             self.hardware_h264_capture.fps, delivery_window):
                         width, height = adaptive.output_size
                         self.hardware_h264_capture.update_output_size(width, height)
                         log(f"H.264 bandwidth profile: {width}x{height}; hardware encoding, "

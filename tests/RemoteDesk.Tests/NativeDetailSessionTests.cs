@@ -22,14 +22,15 @@ public sealed class NativeDetailSessionTests
         DetailContext? context = null) => new(Manifest(sequence, firstVersion, context), sequence * 100);
     private static byte[] TileBytes(byte color = 37) => Enumerable.Repeat(color, 128 * 128 * 4).ToArray();
 
-    [Fact]
-    public async Task Whole1080pViewportRetainsBothCornersAndAcknowledgesAllThreePages()
+    [Theory]
+    [InlineData(null)] [InlineData(0)] [InlineData(134)]
+    public async Task Whole1080pViewportRetainsBothCornersAndAcknowledgesAllThreePages(int? focus)
     {
         var context = new DetailContext(1, 1, 1920, 1080);
         var versions = Enumerable.Repeat(1L, context.TileCount).ToArray();
         var manifest = new DetailManifest(context, 1, versions);
         using var receiver = new NativeDetailViewerSession();
-        receiver.BeginRequest(new(context, new(0, 0, 1920, 1080), true, true));
+        receiver.BeginRequest(new(context, new(0, 0, 1920, 1080), true, true, focus));
         await PresentWhenReady(receiver, new(manifest, 100));
         for (int tile = 0; tile < context.TileCount; tile++)
         {
@@ -53,6 +54,66 @@ public sealed class NativeDetailSessionTests
         Assert.Equal(0x7fUL, receiver.ReadReceipt(context, 2).Tiles);
         receiver.Invalidate();
         Assert.Equal(0, receiver.ReadReceipt(context, 2).Sequence);
+    }
+
+    [Fact]
+    public async Task Focused4KCornerIsAcknowledgedInFirstBitAlongsideCenterAndLaterPages()
+    {
+        var context = new DetailContext(1, 1, 3840, 2160);
+        var request = new NativeDetailRequest(context, new(0, 0, 3840, 2160), true, true, 509);
+        var legacy = NativeDetailCaptureWorker.SelectTiles(request with { FocusTile = null });
+        Assert.DoesNotContain(509, legacy);
+        int[] order = NativeDetailCaptureWorker.SelectTiles(NativeDetailSessionProtocol.DecodeRequest(
+            NativeDetailSessionProtocol.EncodeRequest(request)));
+        Assert.Equal(144, order.Distinct().Count());
+        Assert.Equal(509, order[0]);
+        Assert.Equal(legacy[0], order[48]);
+        var manifest = new DetailManifest(context, 1, Enumerable.Repeat(1L, context.TileCount).ToArray());
+        using var receiver = new NativeDetailViewerSession();
+        receiver.BeginRequest(request);
+        await PresentWhenReady(receiver, new(manifest, 100));
+        for (int page = 0; page < 3; page++)
+        {
+            int tile = order[64 * page];
+            DetailRect rect = context.Tile(tile);
+            var transfer = DetailTransfer.Encode(manifest, tile, new byte[rect.Width * rect.Height * 4]);
+            Assert.True(receiver.TryQueueChunk(transfer.Chunk(0)));
+            await Until(() => receiver.ReadReceipt(context, page).Tiles == 1UL);
+        }
+    }
+
+    [Fact]
+    public void FinalizingDeliveryDelayRetainsReceiptPageAndMask()
+    {
+        var original = new NativeDetailFeedback(Context, 40, 38, 650000, 0x01) { TilePage = 2 };
+        byte[] wire = NativeDetailSessionProtocol.EncodeFeedback(original, extendedViewport: true);
+        NativeDetailSessionProtocol.WriteAcknowledgementDelay(wire, 142.9);
+        Assert.Equal(original with { AcknowledgementDelayMilliseconds = 142 },
+            NativeDetailSessionProtocol.DecodeFeedback(wire, extendedViewport: true));
+        NativeDetailSessionProtocol.WriteAcknowledgementDelay(wire, 800);
+        Assert.Equal(original with { AcknowledgementDelayMilliseconds = 500 },
+            NativeDetailSessionProtocol.DecodeFeedback(wire, extendedViewport: true));
+    }
+
+    [Fact]
+    public void FocusRequiresExtendedEnabledVisibleViewportAndMatchingCodec()
+    {
+        var request = Request() with { Extended = true, FocusTile = 0 };
+        var wire = NativeDetailSessionProtocol.EncodeRequest(request);
+        Assert.Equal(1, wire[6]);
+        Assert.Equal(request, NativeDetailSessionProtocol.DecodeRequest(wire));
+        wire[5] = 0;
+        Assert.Throws<InvalidDataException>(() => NativeDetailSessionProtocol.DecodeRequest(wire));
+        wire[5] = 1; wire[4] = 0;
+        Assert.Throws<InvalidDataException>(() => NativeDetailSessionProtocol.DecodeRequest(wire));
+        wire[4] = 1; wire[6] = 3;
+        Assert.Throws<InvalidDataException>(() => NativeDetailSessionProtocol.DecodeRequest(wire));
+        Assert.Throws<InvalidDataException>(() => NativeDetailSessionProtocol.EncodeRequest(
+            request with { Viewport = new(128, 0, 128, 128) }));
+        Assert.Throws<InvalidDataException>(() => NativeDetailSessionProtocol.EncodeOffer(
+            new(1, new(256, 128), true, false, true)));
+        Assert.Equal(RemoteVideoCodecs.H264AnnexB, RemoteMessageCodec.NormalizeVideoCodecs(
+            RemoteVideoCodecs.H264AnnexB | RemoteVideoCodecs.NativeDetailFocus));
     }
 
     [Fact]

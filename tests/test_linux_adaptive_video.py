@@ -68,6 +68,57 @@ class AdaptiveVideoTests(unittest.TestCase):
                 self.assertFalse(controller.observe(1.5, .65, .1, .12, receiver_queue_delayed=True))
             self.assertEqual(size, controller.output_size)
 
+    def test_fast_first_hop_cannot_hide_sustained_receiver_pressure(self):
+        controller = host.AdaptiveH264ResolutionController(3840, 2160, 30)
+        for i in range(3):
+            self.assertEqual(i == 2, controller.observe(1, 10, .5, 18, rejected_by_receiver_window=16))
+        self.assertEqual((1920, 1080), controller.output_size)
+        for _ in range(60):
+            self.assertFalse(controller.observe(1, 30, .1, 11, receiver_queue_delayed=True))
+        for _ in range(10):
+            self.assertFalse(controller.observe(1, 29, .1, 11, rejected_by_receiver_window=1))
+        for i in range(10):
+            self.assertEqual(i == 9, controller.observe(1, 30, .1, 11))
+        self.assertEqual((3840, 2160), controller.output_size)
+
+    def test_receiver_pressure_requires_consecutive_normal_sized_low_fps_windows(self):
+        controller = host.AdaptiveH264ResolutionController(3840, 2160, 30)
+        for seconds, fps, rejected in ((1, 9, 1), (1, 24, 6), (12, 2, 200), (1.5, 9, 10), (1, 18, 12)):
+            for _ in range(2):
+                self.assertFalse(controller.observe(1, 9, .2, 16, rejected_by_receiver_window=18))
+            self.assertFalse(controller.observe(seconds, fps, .2, 16, rejected_by_receiver_window=rejected))
+
+    def test_receiver_window_with_delayed_receipts_distinguishes_rtt_from_bandwidth(self):
+        def simulate(rtt, frame_time):
+            window = host.ReliableVideoSendWindow()
+            pending = []
+            free_at = 0
+            with mock.patch.object(host.time, "monotonic", return_value=0) as clock:
+                controller = host.AdaptiveH264ResolutionController(3840, 2160, 30)
+                for tick in range(1, 361):
+                    now = tick * 1000 / 30
+                    clock.return_value = now / 1000
+                    while pending and pending[0][0] <= now:
+                        at, payload = pending.pop(0)
+                        window.acknowledge(payload, at)
+                    seq = window.reserve(50_000, now)
+                    if seq is None:
+                        continue
+                    free_at = max(now, free_at) + frame_time
+                    payload = host.RELIABLE_RECEIPT.pack(b"RVF1", 0, seq, window.sent, 0, 0)
+                    pending.append((free_at + rtt, payload))
+                    if controller.record_frame(50_000, .0005, 30, window):
+                        return now
+            return None
+
+        for rtt in (5, 400, 1200):
+            self.assertIsNone(simulate(rtt, 3))
+        for rtt, frame_time in ((50, 100), (150, 100), (400, 120), (400, 1000)):
+            with self.subTest(rtt=rtt, frame_time=frame_time):
+                reduced_at = simulate(rtt, frame_time)
+                self.assertIsNotNone(reduced_at)
+                self.assertGreaterEqual(reduced_at, 3000)
+
     def test_receiver_confirmed_capacity_promotes_at_reading_cadence_with_only_one_additional_trial(self):
         controller = host.AdaptiveH264ResolutionController(3840, 2160, 30, max_bitrate_bps=50_000_000)
         self.reduce(controller)
