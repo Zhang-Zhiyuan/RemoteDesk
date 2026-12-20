@@ -388,6 +388,8 @@ sudo systemctl daemon-reload
 ./scripts/Publish-RelayUpdate.ps1 -Server my-relay
 ```
 
+如果电脑同时连接有线和 Wi-Fi，可以给上面的上传命令加 `-BindAddress 192.168.1.23`，把示例地址换成所选网卡的本地 IP。该选项只影响这次 SSH 上传，系统默认路由保持不变。
+
 在持有发布签名的开发机上，运行 `./scripts/Publish-LocalRelease.ps1 -RelayServer my-relay` 可一次完成打包、签名和中继发布。
 
 上传完全部平台包并核对摘要后，中继一次切换版本，随即清理自己管理的旧包。设备在注册或下一次心跳收到通知，通常在十秒内。Windows 的“公网中继 → 更新在线设备”可立即提醒旧版设备。已装同版、已关闭本机自动更新的设备会跳过；远控或 SSH 使用期间等待空闲。设备会独立验证发布者签名和文件摘要。

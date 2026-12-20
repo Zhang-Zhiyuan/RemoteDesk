@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^(?!-)[A-Za-z0-9_.:@\[\]-]+$')][string]$Server,
-    [string]$ReleaseDirectory = (Join-Path $PSScriptRoot "../release")
+    [string]$ReleaseDirectory = (Join-Path $PSScriptRoot "../release"),
+    [System.Net.IPAddress]$BindAddress
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
@@ -35,6 +36,10 @@ $start.FileName = (Get-Command ssh -CommandType Application | Select-Object -Fir
 $start.UseShellExecute = $false
 $start.RedirectStandardInput = $true
 $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+if ($null -ne $BindAddress) {
+    $start.ArgumentList.Add('-b')
+    $start.ArgumentList.Add($BindAddress.ToString())
+}
 foreach ($arg in @('-T','-o','StrictHostKeyChecking=yes','-o','NumberOfPasswordPrompts=1','-o','ConnectTimeout=12','--',
     $Server, '/usr/bin/python3 /usr/local/lib/remotedesk-relay/remotedesk_relay_server.py --publish-updates')) {
     $start.ArgumentList.Add($arg)
