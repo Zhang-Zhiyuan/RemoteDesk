@@ -259,14 +259,10 @@ internal sealed partial class RemoteHostServer : IDisposable
     internal static bool ShouldAllowStaticWgcFrameSilence(
         FfmpegDesktopCaptureBackend backend,
         RemoteDeviceCapabilities viewerCapabilities) =>
-        backend ==
-            FfmpegDesktopCaptureBackend
-                .WindowsGraphicsCaptureMonitor &&
-        LowLatencyVideoFeatureNegotiation
-            .FromCapabilities(viewerCapabilities)
-            .HasFlag(
-                LowLatencyVideoFeatures
-                    .AuthenticatedHeartbeat);
+        backend == FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor &&
+        (viewerCapabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback) ||
+         LowLatencyVideoFeatureNegotiation.FromCapabilities(viewerCapabilities)
+             .HasFlag(LowLatencyVideoFeatures.AuthenticatedHeartbeat));
 
     internal static IReadOnlyList<FfmpegDesktopH264CaptureOptions>
         CreateHardwareH264StartupOptions(
@@ -1777,6 +1773,8 @@ internal sealed partial class RemoteHostServer : IDisposable
 
     internal sealed class ViewerSessionState
     {
+        // WGC excludes the cursor. A mouse move alone need not change any pixels.
+        internal RemoteInteractionActivity ScreenAction { get; } = new();
         internal Func<PrivacyScreenAction, Task<PrivacyScreenStatus>>? RequestPrivacyScreen { get; init; }
         internal string? ScreenSessionToken { get; init; }
         internal bool ScreenSessionOfferSent { get; set; }
@@ -3025,6 +3023,23 @@ internal sealed partial class RemoteHostServer : IDisposable
         requestedVersion != deliveredVersion && lastFrameAt > 0 && now >= lastFrameAt &&
         Stopwatch.GetElapsedTime(lastFrameAt, now) >= TimeSpan.FromMilliseconds(750);
 
+    internal sealed class StaticScreenRecovery
+    {
+        private long _waitingSince;
+
+        // Do not reset the deadline for every click or keystroke in a burst.
+        internal bool NeedsRefresh(long lastFrameAt, long lastActionAt, long now)
+        {
+            if (lastFrameAt <= 0 || lastActionAt <= lastFrameAt || lastActionAt > now)
+            {
+                _waitingSince = 0;
+                return false;
+            }
+            if (_waitingSince <= lastFrameAt) _waitingSince = lastActionAt;
+            return Stopwatch.GetElapsedTime(_waitingSince, now) >= TimeSpan.FromMilliseconds(1500);
+        }
+    }
+
     internal static async Task MonitorStaticH264CaptureTargetAsync(
         Func<bool> refreshCaptureBounds,
         Func<bool> isSelectionCurrent,
@@ -3033,7 +3048,8 @@ internal sealed partial class RemoteHostServer : IDisposable
         CancellationToken cancellationToken,
         Func<TimeSpan, CancellationToken, Task>? delayAsync = null,
         Func<bool>? needsKeyFrameRecovery = null,
-        Func<bool>? desktopChangedWhileSilent = null)
+        Func<bool>? desktopChangedWhileSilent = null,
+        Func<bool>? inputWithoutFrame = null)
     {
         ArgumentNullException.ThrowIfNull(refreshCaptureBounds);
         ArgumentNullException.ThrowIfNull(isSelectionCurrent);
@@ -3076,6 +3092,13 @@ internal sealed partial class RemoteHostServer : IDisposable
                     {
                         CancelStaticH264CaptureSelection(cancelSelection, log,
                             "静态 WGC 收到恢复帧请求，重新采集当前屏幕以提供独立关键帧。");
+                        return;
+                    }
+
+                    if (inputWithoutFrame?.Invoke() == true)
+                    {
+                        CancelStaticH264CaptureSelection(cancelSelection, log,
+                            "远端操作后 WGC 未出新帧，重新采集当前屏幕。");
                         return;
                     }
 
@@ -3475,11 +3498,9 @@ internal sealed partial class RemoteHostServer : IDisposable
                     ? desktopDuplicationTarget
                     : null,
             // WGC is change-driven and may legitimately emit no encoded
-            // frames while the desktop is completely static. A negotiated,
-            // independently authenticated UDP heartbeat lets the viewer
-            // distinguish that source silence from route failure, so keep
-            // monitoring the FFmpeg process/pipe without killing a healthy
-            // WGC source solely because no pixels changed.
+            // frames while the desktop is completely static. Modern TCP viewers
+            // have independent session heartbeats too. Keep watching the process,
+            // desktop, key-frame requests and actual input while the screen idles.
             AllowStaticFrameSilence:
                 ShouldAllowStaticWgcFrameSilence(
                     backend,
@@ -3665,10 +3686,11 @@ internal sealed partial class RemoteHostServer : IDisposable
                         sourceCodecVersion));
             int deliveredKeyFrameRequestVersion = viewerState.KeyFrameRequestVersion;
             // WGC can stop delivering changed surfaces on either transport.
-            // An explicit key-frame request must wake the blocked read on TCP
-            // too, before its separate six-second FFmpeg stall timeout.
+            // An explicit key-frame request or unanswered interaction must
+            // wake even a read that permits indefinite static-frame silence.
             if (capture.Backend == FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor)
             {
+                var recovery = new StaticScreenRecovery();
                 staticCaptureTargetMonitor =
                     MonitorStaticH264CaptureTargetAsync(
                         captureState.RefreshCaptureBounds,
@@ -3690,7 +3712,9 @@ internal sealed partial class RemoteHostServer : IDisposable
                             long last = capture.LastFrameProducedAtTimestamp;
                             return last > 0 && Stopwatch.GetElapsedTime(last) >= StaticH264CaptureTargetPollInterval &&
                                 !WindowsInteractiveDesktopProbe.InspectCurrent().IsAvailable;
-                        });
+                        },
+                        inputWithoutFrame: () => recovery.NeedsRefresh(capture.LastFrameProducedAtTimestamp,
+                            viewerState.ScreenAction.LastActivityAt, Stopwatch.GetTimestamp()));
             }
             int observedKeyFrameRequestVersion =
                 viewerState.KeyFrameRequestVersion;
@@ -5181,6 +5205,9 @@ internal sealed partial class RemoteHostServer : IDisposable
                                 ClipboardTextService.ReadClipboardSequenceNumber,
                                 static () => Environment.TickCount64);
                             interactionActivity.Record();
+                            if (input.Kind is RemoteInputKind.MouseDown or RemoteInputKind.MouseWheel
+                                or RemoteInputKind.KeyDown or RemoteInputKind.TextInput)
+                                viewerState.ScreenAction.Record();
                         }
                         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or InvalidOperationException)
                         {

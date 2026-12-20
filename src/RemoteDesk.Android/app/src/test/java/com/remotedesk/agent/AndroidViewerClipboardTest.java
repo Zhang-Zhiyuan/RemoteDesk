@@ -4,6 +4,15 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class AndroidViewerClipboardTest {
+    @Test public void laterStatusCannotTurnFailedClipboardSetIntoPaste() {
+        AndroidViewerClipboard clipboard = new AndroidViewerClipboard();
+        AndroidViewerClipboard.Request request = clipboard.begin(false, 1, 0);
+        assertTrue(clipboard.receive(false, false, "", 1));
+        assertFalse(clipboard.receive(false, true, "", 2));
+        assertFalse(request.success);
+        clipboard.finish(request, true);
+        assertNotNull(clipboard.begin(false, 1, 3));
+    }
     @Test public void relayReadWaitsLongerButNeverOverwritesANewerCopy() {
         AndroidViewerClipboard clipboard = new AndroidViewerClipboard();
         AndroidViewerClipboard.Request request = clipboard.begin(true, 4, 0, true);

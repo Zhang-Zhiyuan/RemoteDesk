@@ -141,12 +141,20 @@ final class AndroidViewerGestures {
 
     void pointerUp() { if (multi) multiEnded = true; }
 
+    void pointerUp(float x, float y, float span) {
+        // The lift event can contain the entire displacement of a quick
+        // scroll. Consume it before deciding whether this was a right click.
+        if (x != lastX || y != lastY || span != lastSpan) multiMove(x, y, span);
+        pointerUp();
+    }
+
     void up(float x, float y, long time) {
         if (!active) return;
+        if (!multi && (x != lastX || y != lastY)) move(x, y);
         if (multi) {
             if (multiTap && multiMode == 0 && time - downTime < 350) click(RemoteDeskProtocol.MOUSE_RIGHT);
         } else if (dragging) {
-            move(x, y); releaseDrag();
+            releaseDrag();
         } else if (singleAllowed && !moved && !lockedDrag && time - downTime < 500) {
             click(RemoteDeskProtocol.MOUSE_LEFT);
         }

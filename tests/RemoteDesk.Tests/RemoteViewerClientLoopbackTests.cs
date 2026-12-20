@@ -11,6 +11,65 @@ public sealed class RemoteViewerClientLoopbackTests
     private const string LoopbackPassword = "loopback-password";
 
     [Fact]
+    public async Task PendingScreenChangeBlocksOldCoordinatesButPreservesButtonRelease()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var acknowledge = CreateCompletionSource<bool>();
+        var release = CreateCompletionSource<bool>();
+        var confirmed = CreateCompletionSource<bool>();
+        var portrait = new CaptureTargetInfo("p", "Portrait");
+        var landscape = new CaptureTargetInfo("l", "Landscape");
+        async Task Host()
+        {
+            using var peer = await listener.AcceptTcpClientAsync(timeout.Token);
+            await using var stream = peer.GetStream();
+            using var writes = new SemaphoreSlim(1, 1);
+            var auth = await Protocol.AuthenticateServerDetailedAsync(stream, LoopbackPassword, timeout.Token);
+            Assert.True(auth.IsAuthenticated);
+            using var session = auth.Session!;
+            await acknowledge.Task.WaitAsync(timeout.Token);
+            await Protocol.WriteMessageAsync(stream, MessageType.Control,
+                RemoteMessageCodec.EncodeCaptureTargetList([portrait, landscape]), session, writes, timeout.Token);
+            foreach (var target in new[] { portrait, landscape })
+                await Protocol.WriteMessageAsync(stream, MessageType.Control,
+                    RemoteMessageCodec.EncodeCaptureTargetChanged(target), session, writes, timeout.Token);
+            await release.Task.WaitAsync(timeout.Token);
+        }
+        var host = Host();
+        using var client = new RemoteViewerClient(allowLocalConnectionsForTesting: true);
+        client.CaptureTargetChanged += target =>
+        {
+            if (target.Id == portrait.Id) Assert.True(client.ScreenSelectionPending);
+            else confirmed.TrySetResult(true);
+        };
+        try
+        {
+            await client.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port,
+                LoopbackPassword, ViewerVideoMode.Automatic, timeout.Token);
+            long owner = client.InputConnectionGeneration;
+            Assert.True(client.TryQueueOwnedInput(RemoteInputCommand.MouseDown(RemoteMouseButton.Left, 10, 1400), owner));
+            await client.SelectCaptureTargetAsync(landscape.Id);
+            Assert.True(client.ScreenSelectionPending);
+            Assert.False(client.TryQueueOwnedInput(RemoteInputCommand.MouseMove(10, 1440), owner));
+            Assert.False(client.TryQueueOwnedInput(RemoteInputCommand.MouseWheel(120, 20, 30), owner));
+            Assert.False(client.TryQueueOwnedInput(RemoteInputCommand.MouseDown(RemoteMouseButton.Right, 25, 35), owner));
+            Assert.True(client.TryQueueOwnedInput(RemoteInputCommand.MouseUp(RemoteMouseButton.Left, 10, 1400), owner));
+            acknowledge.TrySetResult(true);
+            await confirmed.Task.WaitAsync(timeout.Token);
+            Assert.False(client.ScreenSelectionPending);
+            Assert.True(client.TryQueueOwnedInput(RemoteInputCommand.MouseMove(1500, 400), owner));
+        }
+        finally
+        {
+            release.TrySetResult(true);
+            await client.DisconnectAsync().WaitAsync(timeout.Token);
+            await host;
+        }
+    }
+
+    [Fact]
     public async Task BufferedCaptureTargetCallbackDoesNotRunUnderConnectionStartupLock()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));

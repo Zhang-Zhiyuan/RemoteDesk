@@ -22,7 +22,8 @@ final class AndroidViewerClipboard {
 
     synchronized boolean receive(boolean textReply, boolean success, String text, long nowMillis) {
         Request request = pending;
-        if (request == null || (textReply && !request.read) || (!textReply && request.read && success)) return false;
+        if (request == null || request.completed.getCount() == 0 ||
+            (textReply && !request.read) || (!textReply && request.read && success)) return false;
         request.success = success;
         request.text = text == null ? "" : text;
         request.completed.countDown();

@@ -861,6 +861,9 @@ public final class RemoteDeskViewerActivity extends Activity {
                 // clipboard SET or delayed paste may have been revoked meanwhile.
                 if (!isCurrentConnectionOwner(owner) || ((!request.read || afterCopy) &&
                     (localInputPaused || owner.inputCapabilityGeneration.get() != inputGeneration))) return;
+                if (SystemClock.elapsedRealtime() >= request.deadlineMillis) {
+                    updateStatus(owner, "剪贴板请求已超时，未发送，请重试。"); return;
+                }
                 sent = true;
                 if (!sendControlMessageIfCurrent(owner, payload)) return;
             }
@@ -885,6 +888,9 @@ public final class RemoteDeskViewerActivity extends Activity {
             } else if (paste) {
                 runOnUiThread(() -> {
                     if (!isCurrentConnectionOwner(owner) || owner.inputCapabilityGeneration.get() != inputGeneration) return;
+                    if (!clipboardForeground || !owner.clipboard.canApply(request, localClipboardRevision.get(), SystemClock.elapsedRealtime())) {
+                        updateStatus(owner, "文字已发送，但剪贴板或当前应用已变化，或请求已超时，未触发粘贴。"); return;
+                    }
                     if ("Android".equalsIgnoreCase(owner.remotePlatform) &&
                         (owner.remoteCapabilities.get() & RemoteDeskProtocol.CAPABILITY_CLIPBOARD_PASTE_SHORTCUT) == 0) {
                         updateStatus(owner, "文字已写入远端剪贴板；此旧版 Android 请长按输入框粘贴，或更新远端后使用快捷粘贴。"); return;
@@ -1923,7 +1929,8 @@ public final class RemoteDeskViewerActivity extends Activity {
             }
             else if (event.getPointerCount() == 1) gestures.move(event.getX(), event.getY());
         } else if (action == MotionEvent.ACTION_POINTER_UP) {
-            gestures.pointerUp();
+            if (event.getPointerCount() == 2) gestures.pointerUp(centerX(event), centerY(event), span(event));
+            else gestures.pointerUp();
         } else if (action == MotionEvent.ACTION_UP) {
             viewerFrame.removeCallbacks(longPressGesture);
             gestures.up(event.getX(), event.getY(), event.getEventTime());

@@ -358,6 +358,28 @@ class SessionControlTests(unittest.TestCase):
             self.wait(lambda: task.cancel.is_set())
             self.assertEqual(["owned.bin"], [path.name for path in Path(folder).iterdir()])
 
+    def test_receiver_error_survives_peer_cancel_ack_and_does_not_leak_into_retry(self):
+        viewer = self.viewer()
+        manager = viewer.transfer_tasks
+        with tempfile.TemporaryDirectory() as folder:
+            task, writes = self.prepare_return(viewer, folder)
+            with mock.patch.object(wire, "start_incoming_file_transfer", side_effect=OSError("磁盘空间不足")):
+                viewer._handle_control(wire.encode_file_transfer_start("incoming", "owned.bin", 5))
+                self.wait(lambda: any(item["kind"] == wire.CONTROL_FILE_TRANSFER_REJECT_CLIPBOARD_FILES
+                                      for item in writes))
+            viewer._handle_control(wire.encode_file_transfer_status(False, "远端文件回传已取消。"))
+            self.wait(lambda: manager.download is None)
+            self.assertEqual("未完成", task.phase)
+            self.assertIn("磁盘空间不足", task.detail)
+            self.assertEqual([], list(Path(folder).iterdir()))
+            retry, _ = self.prepare_return(viewer, folder)
+            self.finish_incoming(viewer, "retry")
+            viewer._handle_control(wire.encode_file_transfer_status(True, "远端文件回传完成：1 个"))
+            self.wait(lambda: manager.download is None)
+            self.assertEqual("已完成", retry.phase)
+            self.assertNotIn("磁盘空间不足", retry.detail)
+            self.assertFalse(viewer.stop_event.is_set())
+
     def test_per_file_failure_keeps_batch_fenced_through_late_remaining_files(self):
         viewer = self.viewer()
         manager = viewer.transfer_tasks

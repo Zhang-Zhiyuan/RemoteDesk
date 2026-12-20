@@ -319,6 +319,64 @@ public sealed class RemoteViewerClientTransferTaskTests
     }
 
     [Fact]
+    public async Task PasteShortcutDoesNotDiscardMouseReleaseQueuedBehindClipboardSync()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var viewer = new RemoteViewerWindow(peer.Client, "Pointer test", true, true, false, false, false, false);
+                const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+                FieldInfo Field(string name) => typeof(RemoteViewerWindow).GetField(name, flags)!;
+                var owner = (RemoteInputOwnershipTracker)Field("_remoteInputOwnership").GetValue(viewer)!;
+                Assert.True(owner.TryQueueMouseDown(RemoteMouseButton.Middle, new(20, 30), peer.Client.TryQueueOwnedInput));
+
+                // Hold the context-click synchronization and the new paste separately.
+                // Never show a window or let the paste access the real clipboard.
+                var pointer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var paste = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Field("_clipboardAutoTask").SetValue(viewer, pointer.Task);
+                typeof(RemoteViewerWindow).GetMethod("QueueClipboardPointer", flags)!
+                    .Invoke(viewer, [new Action(() => { }), true]);
+                Field("_clipboardAutoTask").SetValue(viewer, paste.Task);
+                typeof(RemoteViewerWindow).GetMethod("PictureBox_MouseUp", flags)!.Invoke(viewer,
+                    [null, new MouseEventArgs(MouseButtons.Middle, 1, 20, 30, 0)]);
+                var release = (Task)Field("_clipboardPointerTask").GetValue(viewer)!;
+                Assert.False(release.IsCompleted);
+                Assert.True((bool)typeof(RemoteViewerWindow).GetMethod("TryHandleClipboardPasteKey", flags)!
+                    .Invoke(viewer, [RemoteInputKind.KeyDown, new KeyEventArgs(Keys.Control | Keys.V)])!);
+                pointer.SetResult(true);
+                while (!release.IsCompleted && !peer.Token.IsCancellationRequested)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(1);
+                }
+                peer.Token.ThrowIfCancellationRequested();
+                release.GetAwaiter().GetResult();
+                Assert.Equal(0, owner.PressedMouseButtonCount);
+                typeof(RemoteViewerWindow).GetMethod("ReleaseRemoteInputsForFocusLoss", flags)!.Invoke(viewer, null);
+                paste.SetResult(true);
+                while ((bool)Field("_clipboardPasteInProgress").GetValue(viewer)! && !peer.Token.IsCancellationRequested)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(1);
+                }
+                peer.Token.ThrowIfCancellationRequested();
+            }
+            catch (Exception ex) { failure = ex; }
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(25)));
+        Assert.Null(failure);
+        await peer.AssertInputStillWorksAsync();
+        Assert.Equal(RemoteInputCommand.MouseUp(RemoteMouseButton.Middle, 20, 30),
+            Assert.Single(peer.Inputs, input => input.Kind == RemoteInputKind.MouseUp));
+    }
+
+    [Fact]
     public async Task PullTaskShowsPreviewAndBytesAndCancellationDrainsWithoutClosingDesktop()
     {
         await using var peer = await Peer.StartAsync(Modern);

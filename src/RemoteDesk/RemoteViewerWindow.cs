@@ -7467,7 +7467,9 @@ internal sealed partial class RemoteViewerWindow : Form
             return true;
         }
         _clipboardPasteInProgress = true;
-        _ = PasteClipboardToRemoteAsync(args, ++_clipboardPasteRevision);
+        // Only ending input ownership invalidates pending pointer actions.
+        // A new paste must not discard a queued MouseUp and leave a button held.
+        _ = PasteClipboardToRemoteAsync(args, _clipboardPasteRevision);
         return true;
     }
 
@@ -7479,6 +7481,9 @@ internal sealed partial class RemoteViewerWindow : Form
             _client.InputConnectionGeneration == clipboardGeneration && _clipboardPasteRevision == revision;
         try
         {
+            // Preserve the order of clicks queued behind a context-menu sync.
+            await _clipboardPointerTask;
+            if (!IsCurrentPaste()) return;
             // A just-issued remote copy may still be returning over a slow
             // connection. Wait for it before reading the local clipboard;
             // otherwise Ctrl+C, Ctrl+V would paste the previous local value.
@@ -8329,7 +8334,7 @@ internal sealed partial class RemoteViewerWindow : Form
         remotePoint = Point.Empty;
         Size remoteImageSize = GetRemoteImageSize();
 
-        if (!_client.IsConnected ||
+        if (!_client.IsConnected || _client.ScreenSelectionPending ||
             Volatile.Read(
                 ref _captureTargetAvailable) == 0 ||
             remoteImageSize.Width <= 0 ||

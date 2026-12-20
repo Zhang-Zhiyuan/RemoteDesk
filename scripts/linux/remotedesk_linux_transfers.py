@@ -71,6 +71,7 @@ class ViewerTransferTasks:
         self.receive_paths = []
         self.receive_expected = None
         self.receive_failed = False
+        self.receive_local_error = ""
         self.return_deadline = 0.0
         self.return_timeout = 120.0
 
@@ -149,6 +150,7 @@ class ViewerTransferTasks:
             self.receive_request_sent = False
             self.receive_expected = None
             self.receive_failed = False
+            self.receive_local_error = ""
             self.receive_paths = []
             self.receive_budget = wire.IncomingFileTransferBudget()
             self.receive_overflow.clear()
@@ -238,13 +240,25 @@ class ViewerTransferTasks:
                     if self.viewer.remote_capabilities & wire.CAPABILITY_FILE_TRANSFER_RECEIPT
                     else wire.encode_file_transfer_status(success, message))
 
+    def _finish_return(self, task, phase, message):
+        # A local write/validation error also sends a wire cancellation. The
+        # peer's cancellation acknowledgement must not erase the actual cause.
+        if self.receive_local_error:
+            if phase == "已取消":
+                phase = "未完成"
+            message = f"取回失败：{self.receive_local_error}\n{message}"
+        if self.receive_paths:
+            message += "\n" + "\n".join(self.receive_paths)
+        self.finish(task, phase, message)
+
     def _receive_loop(self):
         cancel_sent_for = None
         try:
             while not self.closed.is_set() and not self.viewer.stop_event.is_set():
                 task = self.download
                 if task is not None:
-                    if self.receive_overflow.is_set():
+                    if self.receive_overflow.is_set() and not task.cancel.is_set():
+                        self.receive_local_error = "本机写入队列已满。"
                         task.cancel.set()
                         self.update(task, detail="本机写入队列已满，正在取消本批取回。")
                     if task.cancel.is_set() and cancel_sent_for != task.id:
@@ -252,7 +266,7 @@ class ViewerTransferTasks:
                         if not self.receive_request_sent:
                             # No peer batch exists to drain when cancellation won
                             # before REQUEST acquired the transport write lock.
-                            self.finish(task, "已取消", "取回请求尚未发送，已在本机取消；桌面仍可使用。")
+                            self._finish_return(task, "已取消", "取回请求尚未发送，已在本机取消；桌面仍可使用。")
                             with self.lock:
                                 if self.download is task:
                                     self.download = None
@@ -262,11 +276,11 @@ class ViewerTransferTasks:
                         try:
                             self._write(wire.encode_file_transfer_reject_clipboard_files())
                         except Exception as error:
-                            self.finish(task, "取消确认失败", f"{error}\n本会话暂停后续取回以防串批；桌面仍可使用。")
+                            self._finish_return(task, "取消确认失败", f"{error}\n本会话暂停后续取回以防串批；桌面仍可使用。")
                     if not task.terminal and time.monotonic() > self.return_deadline:
                         self._abort_incoming()
                         task.cancel.set()
-                        self.finish(task, "等待远端结束超时", "远端尚未确认结束，本会话暂停后续取回以防串批；桌面仍可使用。")
+                        self._finish_return(task, "等待远端结束超时", "远端尚未确认结束，本会话暂停后续取回以防串批；桌面仍可使用。")
                         continue
                 try:
                     # No periodic wake-ups after a completed batch. close() wakes
@@ -299,6 +313,8 @@ class ViewerTransferTasks:
                         # retain the barrier unless we know no frame was started.
                         self.receive_request_sent = True
                     self.receive_failed = True
+                    if not task.cancel.is_set():
+                        self.receive_local_error = str(error) or type(error).__name__
                     task.cancel.set()
                     self.update(task, phase="取回失败，正在取消", detail=str(error), cancellable=False)
         finally:
@@ -319,7 +335,7 @@ class ViewerTransferTasks:
                 phase = "已取消" if task.cancel.is_set() else "已完成" if control.get("success") and complete else "未完成"
                 if control.get("success") and not complete and not task.cancel.is_set():
                     message += "\n本机未完整收到并保存已确认清单，不能确认本批成功。"
-                self.finish(task, phase, message + ("\n" + "\n".join(self.receive_paths) if self.receive_paths else ""))
+                self._finish_return(task, phase, message)
                 with self.lock:
                     if self.download is task:
                         self.download = None

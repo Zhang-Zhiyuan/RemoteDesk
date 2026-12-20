@@ -215,6 +215,11 @@ internal sealed partial class RemoteViewerClient : IDisposable
     private string? _pendingSelfUpdateTransferId;
     private CaptureTargetAvailabilityUpdate?
         _latestCaptureTargetAvailability;
+    private sealed record PendingScreen(CancellationTokenSource Owner, string Id);
+    private PendingScreen? _pendingScreen;
+    private IReadOnlyList<CaptureTargetInfo>? _advertisedScreens;
+    internal bool ScreenSelectionPending => Volatile.Read(ref _pendingScreen) is { } change &&
+        ReferenceEquals(change.Owner, _cancellationTokenSource);
 
     public event Action<RemoteFrame>? FrameReceived;
     public event Action<RemoteDeviceDescriptor>? DeviceInfoReceived;
@@ -1257,6 +1262,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
     private void ResetRemotePeerState()
     {
+        Volatile.Write(ref _pendingScreen, null);
+        Volatile.Write(ref _advertisedScreens, null);
         Volatile.Write(ref _idleH264Refresh, null);
         Volatile.Write(ref _screenSessionToken, null);
         ResetNativeConnection();
@@ -1431,6 +1438,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
         // Pause itself queues releases for inputs we actually sent. A new mouse-up
         // from the viewer would move the remote pointer even with no button down.
         if (IsLocalInputPaused) return false;
+        // A delayed peer may still be displaying the previous screen when
+        // the host has already changed the coordinate system. Keep releases.
+        if (ScreenSelectionPending && command.Kind is RemoteInputKind.MouseMove or
+            RemoteInputKind.MouseDown or RemoteInputKind.MouseWheel) return false;
         InvalidateNativeDetails();
         if (command.Kind == RemoteInputKind.MouseMove &&
             _pendingReliablePointerInputs == 0 &&
@@ -2644,8 +2655,30 @@ internal sealed partial class RemoteViewerClient : IDisposable
         }
 
         byte[] payload = RemoteMessageCodec.EncodeSelectCaptureTarget(targetId);
-        ResetIdleVideoTarget(cancellationTokenSource);
-        await SendControlAsync(payload, cancellationTokenSource);
+        var selection = new PendingScreen(cancellationTokenSource, targetId);
+        lock (_inputLock)
+        {
+            if (!ReferenceEquals(_cancellationTokenSource, cancellationTokenSource)) return;
+            Volatile.Write(ref _pendingScreen, selection);
+            Volatile.Read(ref _lowLatencyVideoTransport)?.DiscardPendingMouseMove();
+        }
+        bool sent = false;
+        try
+        {
+            // Drain the previous screen's actions (especially MouseUp) before
+            // writing the selection, even when another transfer owns the socket.
+            await FlushInputAsync(cancellationTokenSource.Token);
+            ResetIdleVideoTarget(cancellationTokenSource);
+            sent = await SendControlAsync(payload, cancellationTokenSource);
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            if (IsCurrentConnection(cancellationTokenSource)) throw;
+        }
+        finally
+        {
+            if (!sent) Interlocked.CompareExchange(ref _pendingScreen, null, selection);
+        }
     }
 
     public void Dispose()
@@ -3122,6 +3155,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     IsCurrentInputConnectionGeneration(
                         inputConnectionGeneration))
                 {
+                    Volatile.Write(ref _advertisedScreens, control.Targets);
                     CaptureTargetsUpdated?.Invoke(
                         new CaptureTargetsUpdate(
                             inputConnectionGeneration,
@@ -3204,10 +3238,19 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     var target = new CaptureTargetInfo(
                         control.TargetId,
                         control.DisplayName);
+                    var selection = Volatile.Read(ref _pendingScreen);
                     CaptureTargetSelectionChanged?.Invoke(
                         new CaptureTargetChangedUpdate(
                             inputConnectionGeneration,
                             target));
+                    // The synchronous presenter callback above clears the old
+                    // frame. Ignore older replies if a newer selection is pending.
+                    if (selection is not null && ReferenceEquals(selection.Owner, ownerConnection) &&
+                        (string.Equals(selection.Id, target.Id, StringComparison.OrdinalIgnoreCase) ||
+                         selection.Id == ScreenCaptureTarget.AllScreensId ||
+                         Volatile.Read(ref _advertisedScreens)?.Any(screen =>
+                             string.Equals(screen.Id, selection.Id, StringComparison.OrdinalIgnoreCase)) != true))
+                        Interlocked.CompareExchange(ref _pendingScreen, null, selection);
                     CaptureTargetChanged?.Invoke(target);
                 }
 

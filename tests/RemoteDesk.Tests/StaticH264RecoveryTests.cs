@@ -5,6 +5,29 @@ namespace RemoteDesk.Tests;
 
 public sealed class StaticH264RecoveryTests
 {
+    [Fact]
+    public void RelayViewerCanIdleOnlyOnChangeDrivenCapture()
+    {
+        const RemoteDeviceCapabilities tcp = RemoteDeviceCapabilities.ReliableVideoFeedback;
+        Assert.True(RemoteHostServer.ShouldAllowStaticWgcFrameSilence(
+            FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor, tcp));
+        Assert.False(RemoteHostServer.ShouldAllowStaticWgcFrameSilence(
+            FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0, tcp));
+    }
+
+    [Fact]
+    public void NoRefreshWhileIdleButActionsWithoutAnUpdatedFrameRecoverEvenDuringABurst()
+    {
+        var monitor = new RemoteHostServer.StaticScreenRecovery();
+        long second = Stopwatch.Frequency;
+        Assert.False(monitor.NeedsRefresh(0, second, 10 * second));
+        Assert.False(monitor.NeedsRefresh(second, 0, 300 * second));
+        Assert.False(monitor.NeedsRefresh(second, 300 * second, 301 * second));
+        Assert.True(monitor.NeedsRefresh(second, 302 * second, 302 * second));
+        Assert.False(monitor.NeedsRefresh(303 * second, 302 * second, 310 * second));
+        Assert.False(monitor.NeedsRefresh(303 * second, 310 * second, 311 * second));
+    }
+
     [Theory]
     [InlineData(1, 0, 749, false)]
     [InlineData(1, 0, 750, true)]

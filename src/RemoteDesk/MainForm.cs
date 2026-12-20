@@ -550,6 +550,8 @@ public sealed partial class MainForm : Form
 
     protected override void WndProc(ref Message message)
     {
+        const int WmNcDestroy = 0x0082;
+        if (message.Msg == WmNcDestroy) WindowsAppInstance.RemoveActivation(message.HWnd);
         if (WindowsAppInstance.ActivateMessage != 0 && (uint)message.Msg == WindowsAppInstance.ActivateMessage && !_isClosing)
         {
             if (IsHandleCreated) BeginInvoke((Action)ShowFromTray);

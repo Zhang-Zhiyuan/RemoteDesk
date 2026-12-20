@@ -12,6 +12,33 @@ public class AndroidViewerGesturesTest {
         g.centerCursor(); return g;
     }
     private long count(int kind) { return events.stream().filter(e->e[0]==kind).count(); }
+    @Test public void quickTwoFingerSwipeOnPointerUpScrollsInsteadOfRightClicking() {
+        AndroidViewerGestures g = gestures();
+        g.down(300,500,0);
+        g.secondDown(500,500,200);
+        g.pointerUp(500,550,200);
+        g.up(600,550,100);
+        assertEquals(120, wheelTotal());
+        assertEquals(0, count(2));
+    }
+    @Test public void quickPadSwipeEndingBeforeFirstMoveDoesNotClick() {
+        AndroidViewerGestures g = gestures();
+        g.down(300, 500, 10);
+        g.up(360, 500, 40);
+        assertEquals(0, count(2));
+        assertEquals(1, count(1));
+        assertTrue(g.cursorX > 960);
+    }
+    @Test public void lastPadSampleIsPreservedWithoutRepeatingIdenticalPositions() {
+        AndroidViewerGestures g = gestures();
+        g.down(300, 500, 10);
+        g.move(330, 500);
+        float previous = g.cursorX;
+        g.up(360, 500, 90);
+        assertTrue(g.cursorX > previous);
+        assertEquals(2, count(1));
+        assertEquals(0, count(2));
+    }
     @Test public void screenTransitionStillAllowsRelease() { assertTrue(AndroidViewerGestures.maySend(3,true,false)); }
     @Test public void screenTransitionBlocksNewInput() { for (int kind : new int[]{1,2,4,5,6,7}) assertFalse(AndroidViewerGestures.maySend(kind,true,false)); }
     @Test public void oldOrViewOnlyOwnerCannotSendEvenRelease() { assertFalse(AndroidViewerGestures.maySend(3,false,true)); assertFalse(AndroidViewerGestures.maySend(3,false,false)); }
