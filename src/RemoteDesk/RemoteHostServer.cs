@@ -535,6 +535,15 @@ internal sealed partial class RemoteHostServer : IDisposable
                 : configured;
     }
 
+    internal static bool CanProbeRelayRate(int configuredFps, bool adaptiveQuality,
+        RemoteVideoCodecs codecs, RemoteDeviceCapabilities capabilities, Size output, bool gpuCapture) =>
+        configuredFps > 30 && adaptiveQuality && gpuCapture &&
+        codecs.HasFlag(RemoteVideoCodecs.H264AnnexB | RemoteVideoCodecs.AdaptiveRelayH264) &&
+        capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback) &&
+        !capabilities.HasFlag(RemoteDeviceCapabilities.LowLatencyUdpVideo) &&
+        !capabilities.HasFlag(RemoteDeviceCapabilities.HighFrameRateH264) &&
+        output.Width > 0 && output.Height > 0 && output == AdaptiveH264ResolutionController.FitFullHd(output);
+
     internal static TimeSpan CalculateMaximumH264SourceAge(
         int framesPerSecond)
     {
@@ -1844,6 +1853,9 @@ internal sealed partial class RemoteHostServer : IDisposable
                          RemoteDeviceCapabilities.HighFrameRateH264) !=
                      value.HasFlag(
                          RemoteDeviceCapabilities.HighFrameRateH264) ||
+                     (SupportedVideoCodecs.HasFlag(RemoteVideoCodecs.AdaptiveRelayH264) &&
+                      previous.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback) !=
+                      value.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback)) ||
                      previous.HasFlag(
                          RemoteDeviceCapabilities.HighQualityJpeg) !=
                      value.HasFlag(
@@ -2438,9 +2450,9 @@ internal sealed partial class RemoteHostServer : IDisposable
                     effectiveFramesPerSecond;
                 if (fps > effectiveFramesPerSecond)
                 {
-                    captureLog(
-                        $"查看端尚未声明 H.264 60 FPS 能力；" +
-                        $"本次安全限制为 {effectiveFramesPerSecond} FPS。");
+                    captureLog(codecs.HasFlag(RemoteVideoCodecs.AdaptiveRelayH264) && adaptiveQuality
+                        ? $"中继 H.264 从 {effectiveFramesPerSecond} FPS 起步，按收帧回执调整。"
+                        : $"本次 H.264 最高 {effectiveFramesPerSecond} FPS。");
                 }
                 else if (effectiveFramesPerSecond > 30)
                 {
@@ -2490,6 +2502,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                         codecVersion,
                         scalePercent,
                         effectiveFramesPerSecond,
+                        fps,
                         jpegQuality,
                         adaptiveQuality,
                         resolutionController,
@@ -3367,6 +3380,7 @@ internal sealed partial class RemoteHostServer : IDisposable
             int expectedCodecVersion,
             int scalePercent,
             int fps,
+            int configuredFps,
             int jpegQuality,
             bool adaptiveQuality,
             AdaptiveH264ResolutionController resolutionController,
@@ -3431,6 +3445,10 @@ internal sealed partial class RemoteHostServer : IDisposable
                 sourceScalePercent,
                 requestedOutputSize,
                 graphicsCaptureTargets[0], resolutionController.IsReduced);
+        bool adaptiveRelay = CanProbeRelayRate(configuredFps, adaptiveQuality,
+            sourceSelection.SupportedCodecs, viewerState.Capabilities, requestedOutputSize,
+            canUseWindowsGraphicsCapture || canUseDesktopDuplication);
+        if (adaptiveRelay) fps = Math.Min(configuredFps, 60);
         int sourceFramesPerSecond =
             InteractiveH264FrameController
                 .CalculateSourceFramesPerSecond(
@@ -3666,7 +3684,10 @@ internal sealed partial class RemoteHostServer : IDisposable
             var reliableFramePacer = new ReliableH264FramePacer(
                 Math.Min(fps, activeSourceFramesPerSecond),
                 enabled: options.GopLength == 1 && ShouldAdaptReliableH264Resolution(
-                    adaptiveQuality, viewerState.Capabilities));
+                    adaptiveQuality, viewerState.Capabilities),
+                adaptiveRelay: adaptiveRelay);
+            if (adaptiveRelay)
+                captureLog($"中继自适应发送已启用，起始 {reliableFramePacer.FramesPerSecond} FPS，最高 {Math.Min(fps, activeSourceFramesPerSecond)} FPS。");
             if (interactiveFrameController.CanBoost)
             {
                 captureLog(
@@ -3741,6 +3762,10 @@ internal sealed partial class RemoteHostServer : IDisposable
             LowLatencyVideoNetworkSnapshot
                 latestNetworkSnapshot = default;
             long inputDesktopCheckedAt = 0;
+            using var tail = new StaticH264Tail();
+            bool keepStaticTail = activeCapture.Backend == FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor &&
+                options.GopLength == 1 && viewerState.Capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback) &&
+                !viewerState.Capabilities.HasFlag(RemoteDeviceCapabilities.LowLatencyUdpVideo);
 
             while (!cancellationToken.IsCancellationRequested)
             {
@@ -3976,6 +4001,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                 FfmpegDesktopH264Frame? frame;
                 if (retainedRecoveryFrame is not null)
                 {
+                    tail.DisposePending();
                     frame = retainedRecoveryFrame;
                     retainedRecoveryFrame = null;
                 }
@@ -3983,8 +4009,8 @@ internal sealed partial class RemoteHostServer : IDisposable
                 {
                     (FfmpegDesktopH264Frame? readFrame,
                         bool selectionChanged) =
-                        await ReadH264FrameUntilSelectionChangesAsync(
-                            activeCapture.ReadLatestFrameAsync,
+                        await ReadH264FrameUntilSelectionChangesAsync<FfmpegDesktopH264Frame>(
+                            ct => activeCapture.ReadLatestFrameAsync(tail.WaitMilliseconds, ct),
                             captureSelectionCancellation.Token,
                             cancellationToken);
                     if (selectionChanged)
@@ -3995,7 +4021,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                                 activeRunStartedAt));
                     }
 
-                    frame = readFrame;
+                    frame = tail.Select(readFrame, !activeCapture.Completion.IsCompleted);
                 }
 
                 if (frame is null)
@@ -4026,8 +4052,17 @@ internal sealed partial class RemoteHostServer : IDisposable
                         captureLog);
                 }
 
-                using FfmpegDesktopH264Frame ownedFrame =
-                    frame;
+                using var ownedFrame = tail.Own(frame);
+                if (tail.Retrying)
+                {
+                    // A new surface or a desktop transition wins even in the
+                    // race between the mailbox timeout and frame admission.
+                    if (frame.ProducedAtTimestamp != activeCapture.LastFrameProducedAtTimestamp) continue;
+                    if (viewerState.ScreenStreamPaused || !captureState.IsTargetAvailable ||
+                        !WindowsInteractiveDesktopProbe.InspectCurrent().IsAvailable)
+                        return new H264CaptureLoopResult(H264CaptureLoopExit.SelectionChanged,
+                            Stopwatch.GetElapsedTime(activeRunStartedAt));
+                }
                 int requestAtFrameAdmission = viewerState.KeyFrameRequestVersion;
                 if (lastSourceProducedAt != 0 &&
                     frame.ProducedAtTimestamp > lastSourceProducedAt)
@@ -4104,7 +4139,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                 }
 
                 TimeSpan sourceAge = frame.Age;
-                if (ShouldDropH264SourceFrame(
+                if (!tail.Retrying && ShouldDropH264SourceFrame(
                         sourceAge,
                         maximumSourceAge,
                         recoveryFrame,
@@ -4123,6 +4158,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                             $"{maximumSourceAge.TotalMilliseconds:F1}ms。");
                     }
 
+                    if (keepStaticTail) tail.Defer(frame);
                     continue;
                 }
 
@@ -4157,6 +4193,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                         recoveryRequested: awaitingRecoveryHandoff ||
                             viewerState.KeyFrameRequestVersion != Volatile.Read(ref deliveredKeyFrameRequestVersion)))
                 {
+                    if (keepStaticTail) tail.Defer(frame);
                     continue;
                 }
 
@@ -4230,7 +4267,8 @@ internal sealed partial class RemoteHostServer : IDisposable
                                 ProtocolFrameWriteTimings? writeTimings = await WriteReliableH264Async(
                                     stream, viewerState, frame.Width, frame.Height, frame.Flags, 0, 0,
                                     frame.AnnexBBytes, session, writePriority.Lock, token,
-                                    independentFrames: options.GopLength == 1);
+                                    independentFrames: options.GopLength == 1,
+                                    highRateTrial: adaptiveRelay && reliableFramePacer.FramesPerSecond > 30);
                                 if (writeTimings is null)
                                 {
                                     rejectedByReceiverWindow++;
@@ -4250,6 +4288,7 @@ internal sealed partial class RemoteHostServer : IDisposable
 
                 if (!frameSent)
                 {
+                    if (keepStaticTail) tail.Defer(frame);
                     if (deferForControl)
                     {
                         await Task.Delay(
@@ -4411,12 +4450,15 @@ internal sealed partial class RemoteHostServer : IDisposable
                     shortGopMetrics +
                     tcpWriteTimings.DescribeAverage() + DescribeReliableVideoWindow(viewerState));
 
-                var delivery = viewerState.ReliableVideo.TakeDeliverySample(VideoFeedbackClock.NowMilliseconds);
+                long feedbackNow = VideoFeedbackClock.NowMilliseconds;
+                var delivery = viewerState.ReliableVideo.TakeDeliverySample(feedbackNow);
+                RelayRateSample? receiver = viewerState.Capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback)
+                    ? viewerState.ReliableVideo.TakeRelayRateSample(feedbackNow) : null;
                 if (resolutionController.Observe(metricsElapsed, actualFps,
                         tcpWriteTimings.AverageSocketWriteMilliseconds, megabitsPerSecond,
                         reliableVideo: !lowLatencyVideo.IsRouteActive && tcpWriteTimings.Count == framesInWindow,
                         confirmedDeliveryBitsPerSecond: delivery.BitsPerSecond, receiverQueueDelayed: delivery.QueueDelayed,
-                        rejectedByReceiverWindow: rejectedByReceiverWindow))
+                        rejectedByReceiverWindow: rejectedByReceiverWindow, receiver: receiver))
                 {
                     Size nextSize = resolutionController.OutputSize;
                     captureLog(resolutionController.IsReduced
@@ -4428,7 +4470,8 @@ internal sealed partial class RemoteHostServer : IDisposable
 
                 if (reliableFramePacer.Observe(metricsElapsed, actualFps,
                         tcpWriteTimings.AverageSocketWriteMilliseconds,
-                        reliableVideo: !lowLatencyVideo.IsRouteActive && tcpWriteTimings.Count == framesInWindow))
+                        reliableVideo: !lowLatencyVideo.IsRouteActive && tcpWriteTimings.Count == framesInWindow,
+                        feedback: receiver.GetValueOrDefault()))
                 {
                     captureLog($"TCP 视频发送档调整为 {reliableFramePacer.FramesPerSecond} FPS：" +
                         "为输入反馈留出带宽，保留编码画质和分辨率，不重启硬编、不切换 JPEG。");

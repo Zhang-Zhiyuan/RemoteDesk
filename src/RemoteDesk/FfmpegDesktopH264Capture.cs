@@ -1166,8 +1166,11 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
         return TryTakeSignaledFrame(out frame);
     }
 
-    public async ValueTask<FfmpegDesktopH264Frame?> ReadLatestFrameAsync(
-        CancellationToken cancellationToken)
+    public ValueTask<FfmpegDesktopH264Frame?> ReadLatestFrameAsync(CancellationToken cancellationToken) =>
+        ReadLatestFrameAsync(Timeout.Infinite, cancellationToken);
+
+    internal async ValueTask<FfmpegDesktopH264Frame?> ReadLatestFrameAsync(
+        int quietMilliseconds, CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -1183,8 +1186,8 @@ internal sealed partial class FfmpegDesktopH264Capture : IDisposable
 
             try
             {
-                await _frameSignal.WaitAsync(cancellationToken)
-                    .ConfigureAwait(false);
+                if (!await _frameSignal.WaitAsync(quietMilliseconds, cancellationToken)
+                        .ConfigureAwait(false)) return null;
             }
             catch (ObjectDisposedException)
                 when (Completion.IsCompleted)

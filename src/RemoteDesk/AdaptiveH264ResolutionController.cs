@@ -21,6 +21,7 @@ internal sealed class AdaptiveH264ResolutionController
     private double _pressureSeconds;
     private double _comfortableSeconds;
     private double _profileSeconds;
+    private double _receiverHoldSeconds;
     private bool _hasRecovered;
     private bool _recoveryFailed;
 
@@ -48,7 +49,7 @@ internal sealed class AdaptiveH264ResolutionController
     /// <returns>True only when the encoder should restart at OutputSize.</returns>
     internal bool Observe(TimeSpan elapsed, double actualFps, double averageSocketWriteMilliseconds,
         double streamMegabitsPerSecond, bool reliableVideo, double confirmedDeliveryBitsPerSecond = 0,
-        bool receiverQueueDelayed = false, int rejectedByReceiverWindow = 0)
+        bool receiverQueueDelayed = false, int rejectedByReceiverWindow = 0, RelayRateSample? receiver = null)
     {
         if (!_enabled) return false;
         double seconds = elapsed.TotalSeconds;
@@ -91,7 +92,18 @@ internal sealed class AdaptiveH264ResolutionController
         // smaller current payload. This guides a bounded recovery trial, not
         // a measurement of unused link capacity.
         // Fast receipts from a subset of frames do not erase a backed-up queue.
-        bool receiverClear = reliableVideo && !receiverQueueDelayed && rejectedByReceiverWindow == 0;
+        // The first-hop socket can drain immediately even on a saturated relay.
+        // After receiver congestion, collect fresh evidence before retrying a
+        // large (e.g. 1080p -> 4K) jump. Silence does not consume this hold.
+        if (receiver is { } sample && _nativeRateGrowth >= 2)
+        {
+            if (sample.Congested || receiverQueueDelayed)
+                _receiverHoldSeconds = MinimumReducedHoldSeconds;
+            else if (sample.Fresh && seconds <= 2)
+                _receiverHoldSeconds = Math.Max(0, _receiverHoldSeconds - evidenceSeconds);
+        }
+        bool receiverClear = reliableVideo && !receiverQueueDelayed && rejectedByReceiverWindow == 0 &&
+            (receiver is null || receiver is { Fresh: true, Congested: false });
         bool comfortable = receiverClear && actualFps >= _targetFps * 0.95 &&
             averageSocketWriteMilliseconds * _nativeRateGrowth < frameBudget * 0.60;
         _comfortableSeconds = comfortable ? _comfortableSeconds + evidenceSeconds : 0;
@@ -103,7 +115,7 @@ internal sealed class AdaptiveH264ResolutionController
         // trial after a previous failure. Local write timing alone cannot do so.
         bool confirmedTrial = _confirmedSeconds >= 8 && (!_recoveryFailed ||
             (!_usedConfirmedRetry && _profileSeconds >= MinimumReducedHoldSeconds));
-        if (!confirmedTrial && (_recoveryFailed || _profileSeconds < MinimumReducedHoldSeconds ||
+        if (!confirmedTrial && (_receiverHoldSeconds > 0 || _recoveryFailed || _profileSeconds < MinimumReducedHoldSeconds ||
             _comfortableSeconds < ComfortableSecondsBeforeRecovery)) return false;
         if (_recoveryFailed) _usedConfirmedRetry = true;
         _receiverConfirmedProfile = confirmedTrial;

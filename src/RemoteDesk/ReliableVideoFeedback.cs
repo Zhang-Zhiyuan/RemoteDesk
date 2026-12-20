@@ -63,6 +63,13 @@ internal static class ReliableVideoFeedbackProtocol
     }
 }
 
+internal readonly record struct RelayRateSample(
+    int Receipts, int Rejected, double PeakRoundTripMs, double PeakQueueMs, bool Fresh)
+{
+    internal bool Congested => PeakQueueMs >= ReliableVideoSendWindow.QueueBudgetMilliseconds ||
+        PeakRoundTripMs >= 150 || Rejected >= 3;
+}
+
 // Receiver-confirmed credit, not writes into the first relay hop. Keep capture
 // running and discard unsent independent frames when credit is exhausted. No
 // sleep, codec restart, quality reduction or delayed frame queue is introduced.
@@ -82,6 +89,24 @@ internal sealed class ReliableVideoSendWindow
     private double _deliveryFloor = double.PositiveInfinity;
     private int _deliverySamples;
     private long _lastAgedDrop = -1;
+    private int _rateReceipts, _rateRejected;
+    private double _peakRtt, _peakQueue;
+
+    // Separate from the conservative one-frame delivery floor used for resolution.
+    // Never infer a good route from a fast write to the local relay socket.
+    internal RelayRateSample TakeRelayRateSample(long now)
+    {
+        lock (_gate)
+        {
+            double pendingAge = _pending.TryPeek(out var first) ? Math.Max(0, now - first.At) : 0;
+            var sample = new RelayRateSample(_rateReceipts, _rateRejected,
+                Math.Max(_peakRtt, pendingAge), Math.Max(_peakQueue, pendingAge - _minimumRtt),
+                _rateReceipts > 0 && now - _lastAckAt is >= 0 and <= 250);
+            _rateReceipts = _rateRejected = 0;
+            _peakRtt = _peakQueue = 0;
+            return sample;
+        }
+    }
 
     // Each confirmed frame crossed the whole route during its own round trip.
     // This intentionally underestimates capacity on long-RTT paths. ACK bursts
@@ -103,7 +128,7 @@ internal sealed class ReliableVideoSendWindow
     internal long DroppedFrames { get { lock (_gate) return _dropped; } }
     internal double LastRoundTripMilliseconds { get { lock (_gate) return _lastRtt; } }
 
-    internal bool TryReserve(int bytes, long now, out long sequence)
+    internal bool TryReserve(int bytes, long now, out long sequence, bool highRateTrial = false)
     {
         if (bytes <= 0 || now < 0) throw new ArgumentOutOfRangeException(nameof(bytes));
         lock (_gate)
@@ -119,16 +144,21 @@ internal sealed class ReliableVideoSendWindow
             // producing fresh independent frames. A previously idle stream may
             // send immediately, with no accumulated catch-up allowance.
             bool paced = _pending.Count > 0 && now < _nextSendAt;
+            // Bound the extra flight during a 45/60 Hz trial even when the
+            // byte window grew very large on a previously fast connection.
+            bool trialFull = highRateTrial && _minimumRtt != double.MaxValue &&
+                _pending.Count >= Math.Clamp(Math.Ceiling((_minimumRtt + 8) * .060), 1, 5);
             // Frames are indivisible: allow the last one to cross the soft
             // credit boundary, but never the hard byte/count bounds. Rounding
             // credit down to one whole frame can otherwise halve throughput.
             // One oversized keyframe may pass an empty window only.
-            if (_pending.Count >= MaximumFrames ||
+            if (trialFull || _pending.Count >= MaximumFrames ||
                 (_minimumRtt == double.MaxValue && _pending.Count >= 2) || (_pending.Count > 0 &&
                 (aged || paced || bytes > _windowBytes || _sentBytes - _ackedBytes >= _windowBytes ||
                  _sentBytes - _ackedBytes + (long)bytes > MaximumWindowBytes)))
             {
                 _dropped++;
+                _rateRejected++;
                 _deliveryFloor = 0;
                 if (aged) _lastAgedDrop = now;
                 return false;
@@ -152,6 +182,9 @@ internal sealed class ReliableVideoSendWindow
             if (exact is null || now < exact.At || receipt.AckDelayMilliseconds > now - exact.At + 2) return false;
             _lastRtt = Math.Max(0, now - exact.At - receipt.AckDelayMilliseconds);
             _minimumRtt = Math.Min(_minimumRtt, _lastRtt);
+            _rateReceipts++;
+            _peakRtt = Math.Max(_peakRtt, _lastRtt);
+            _peakQueue = Math.Max(_peakQueue, _lastRtt - _minimumRtt);
             long confirmedBytes = receipt.WireBytes - _ackedBytes;
             bool congested = _lastRtt > _minimumRtt + QueueBudgetMilliseconds;
             _deliverySamples++;

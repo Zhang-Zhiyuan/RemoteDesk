@@ -743,6 +743,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     _pendingTcpClient = null;
                     _pendingConnectionCancellationTokenSource = null;
                     ResetRemotePeerState();
+                    _adaptiveRelayVideo = relayRoute is not null && hasNativeHardwareDecoder;
                     Volatile.Write(ref _remoteCapabilitiesReady, remoteCapabilitiesReady);
                     _tcpClient = tcpClient;
                     _stream = stream;
@@ -1275,6 +1276,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
         Volatile.Write(ref _remoteCapabilitiesInitialized, 0);
         _remoteCapabilities = RemoteDeviceCapabilities.None;
         _remoteBuildStamp = null;
+        _adaptiveRelayVideo = false;
         _remoteDeviceInfo = null;
         _deviceIdentityRequested = false;
         Volatile.Write(

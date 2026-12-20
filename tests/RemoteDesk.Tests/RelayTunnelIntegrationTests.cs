@@ -195,18 +195,10 @@ public sealed class RelayTunnelIntegrationTests
                 Assert.Empty(fixture.List());
             }
 
-            var releaseProtocolHost =
-                new TaskCompletionSource(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-            var protocolCapabilities =
-                new TaskCompletionSource<RemoteDeviceCapabilities>(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-            Task protocolHost =
+            var protocolHost =
                 RunProtocolHostAsync(
                     localListener,
                     "relay-remote-password",
-                    protocolCapabilities,
-                    releaseProtocolHost.Task,
                     timeout.Token);
             using var remoteViewer = new RemoteViewerClient(
                 incomingFileReceiveDirectoryProvider: null,
@@ -221,17 +213,26 @@ public sealed class RelayTunnelIntegrationTests
                 RemoteViewerClient.DeviceInfoHandshakeTimeout,
                 timeout.Token));
             Assert.True(remoteViewer.IsConnected);
-            RemoteDeviceCapabilities advertisedCapabilities =
-                await protocolCapabilities.Task.WaitAsync(timeout.Token);
-            Assert.False(advertisedCapabilities.HasFlag(
-                RemoteDeviceCapabilities.LowLatencyUdpVideo));
-            Assert.False(advertisedCapabilities.HasFlag(
-                RemoteDeviceCapabilities.LowLatencyUdpMouseInput));
+            // Re-advertising codecs must preserve the same relay-only extension.
+            // The legacy 60 FPS capability would uncap older hosts immediately.
+            await remoteViewer.UpdateViewerVideoCodecsAsync(RemoteVideoCodecs.H264AnnexB);
+            var (advertisedCapabilities, codecs, updatedCodecs) =
+                await protocolHost.WaitAsync(timeout.Token);
+            Assert.Equal(1 << 4, (int)RemoteVideoCodecs.AdaptiveRelayH264);
+            Assert.True(codecs.HasFlag(RemoteVideoCodecs.H264AnnexB));
+            Assert.Equal(MediaFoundationD3D11H264Decoder.IsPlatformPotentiallySupported,
+                codecs.HasFlag(RemoteVideoCodecs.AdaptiveRelayH264));
+            Assert.Equal(codecs, updatedCodecs);
+            Assert.True(advertisedCapabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback));
+            const RemoteDeviceCapabilities excluded = RemoteDeviceCapabilities.HighFrameRateH264 |
+                RemoteDeviceCapabilities.ShortGopH264 | RemoteDeviceCapabilities.LowLatencyUdpVideo |
+                RemoteDeviceCapabilities.UdpVideoCongestionFeedback | RemoteDeviceCapabilities.LowLatencyUdpVideoXorFec |
+                RemoteDeviceCapabilities.LowLatencyUdpMouseInput | RemoteDeviceCapabilities.LowLatencyUdpMouseInputAppliedAck |
+                RemoteDeviceCapabilities.AuthenticatedUdpHeartbeat;
+            Assert.Equal(RemoteDeviceCapabilities.None, advertisedCapabilities & excluded);
             Assert.True(advertisedCapabilities.HasFlag(
                 RemoteDeviceCapabilities.HighQualityJpeg));
             await remoteViewer.DisconnectAsync();
-            releaseProtocolHost.TrySetResult();
-            await protocolHost.WaitAsync(timeout.Token);
         }
         finally
         {
@@ -315,13 +316,11 @@ public sealed class RelayTunnelIntegrationTests
         return certificate.RawData;
     }
 
-    private static async Task
+    private static async Task<(RemoteDeviceCapabilities Capabilities, RemoteVideoCodecs Codecs,
+        RemoteVideoCodecs UpdatedCodecs)>
         RunProtocolHostAsync(
             TcpListener listener,
             string password,
-            TaskCompletionSource<RemoteDeviceCapabilities>
-                capabilitiesReceived,
-            Task release,
             CancellationToken cancellationToken)
     {
         using TcpClient client =
@@ -340,10 +339,10 @@ public sealed class RelayTunnelIntegrationTests
         Assert.True(authentication.IsAuthenticated);
         using SecureSession session = authentication.Session!;
 
-        bool viewerInfoReceived = false;
+        RemoteVideoCodecs viewerCodecs = RemoteVideoCodecs.None;
         RemoteDeviceCapabilities viewerCapabilities =
             RemoteDeviceCapabilities.None;
-        while (!viewerInfoReceived ||
+        while (viewerCodecs == RemoteVideoCodecs.None ||
                viewerCapabilities == RemoteDeviceCapabilities.None)
         {
             ProtocolMessage message = await Protocol.ReadMessageAsync(
@@ -356,7 +355,7 @@ public sealed class RelayTunnelIntegrationTests
                     message.PayloadMemory);
             if (control.Kind == RemoteControlKind.ViewerInfo)
             {
-                viewerInfoReceived = true;
+                viewerCodecs = control.SupportedVideoCodecs;
             }
             else if (control.Kind ==
                      RemoteControlKind.ViewerCapabilities)
@@ -373,12 +372,19 @@ public sealed class RelayTunnelIntegrationTests
                     "relay-protocol-host",
                     RemoteDevicePlatforms.Windows,
                     RemoteDeviceCapabilities.RemoteDesktop |
+                    RemoteDeviceCapabilities.ReliableVideoFeedback |
                     RemoteDeviceCapabilities.InputControl)),
             session,
             writeLock,
             cancellationToken);
-        capabilitiesReceived.TrySetResult(viewerCapabilities);
-        await release.WaitAsync(cancellationToken);
+        while (true)
+        {
+            var message = await Protocol.ReadMessageAsync(stream, session, cancellationToken);
+            if (message.Type != MessageType.Control) continue;
+            var control = RemoteMessageCodec.DecodeControl(message.PayloadMemory);
+            if (control.Kind == RemoteControlKind.ViewerInfo)
+                return (viewerCapabilities, viewerCodecs, control.SupportedVideoCodecs);
+        }
     }
 
     internal static Process StartPythonServer(

@@ -1661,7 +1661,7 @@ public sealed partial class MainForm : Form
         SetToolTip(_allowRemoteStartBox, "允许相同设备密钥控制端远程启动本机被控端。");
         SetToolTip(_captureTargetBox, "选择被控端要捕获的屏幕。");
         SetToolTip(_captureScaleBox, "“100%（原生）+ 60 FPS”为 4K60；“最高 1440p + 60 FPS”为精确 1440p60。1440p 模式使用 GPU 表面缩放，低于该分辨率的屏幕保持原生。");
-        SetToolTip(_hostFpsBox, "30 FPS 更节省带宽；60 FPS 仅在查看端声明高帧率能力且硬件捕获/编解码链路可用时启用。");
+        SetToolTip(_hostFpsBox, "30 FPS 更节省带宽。选择 60 FPS 并开启自适应后，支持硬件加速的 Windows 中继会话在 1080p 及以下可随链路质量从 30 逐步升至 60 FPS。");
         SetToolTip(_jpegQualityTrack, "JPEG 画质越高越清晰，占用带宽和 CPU 也越高。");
         SetToolTip(_adaptiveQualityBox, "中继等 TCP 视频连接先以最高 1080p 启动，避免首屏积压；链路稳定后尝试恢复所选分辨率。不会修改系统分辨率。关闭后固定所选传输尺寸。");
         SetToolTip(_hostToggleButton, "启动或停止本机被控端。");

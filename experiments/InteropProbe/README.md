@@ -67,6 +67,20 @@ gaps. It checks each cumulative byte count and writes median, P95 and raw timing
 `receipt.json`. The physical Windows viewer test separately records
 `wheelToVisibleMs` from sending a wheel event to observing the target change.
 
+Compare the 30 FPS cap with adaptive relay pacing on two encrypted TCP loopback connections.
+
+```powershell
+'{"output":"artifacts/relay-adaptive"}' | dotnet run -c Release --project experiments/InteropProbe -- reliable-video-adaptive
+```
+
+Both 46-second runs generate 48 KiB synthetic independent frames at 60 Hz in parallel. The
+fixed run selects every second source frame. Both runs use the same send window
+and immediate cumulative receipts. The forward bridge is unlimited for 14 seconds,
+limited to 1 MiB/s for 6 seconds, then unlimited for 26 seconds. `comparison.json`
+records pacing changes, actual received FPS, payload volume and frame age by
+arrival phase. Frame age covers scheduled generation through encrypted receipt.
+The test uses no desktop capture, decoder, display or public server.
+
 To test Windows/Linux→Android, use the printed **owned** Linux staging path:
 
 ```powershell

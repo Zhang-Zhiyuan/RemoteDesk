@@ -48,6 +48,7 @@ internal static class Program
         if (args[0] == "viewer-receipt-latency") return ReliableVideoReceiptProbe.RunAsync(output).GetAwaiter().GetResult();
         if (args[0] == "reliable-video-feedback") return ReliableVideoFeedbackProbe.RunAsync(output).GetAwaiter().GetResult();
         if (args[0] == "reliable-video-feedback-healthy") return ReliableVideoFeedbackProbe.RunAsync(output, healthy: true).GetAwaiter().GetResult();
+        if (args[0] == "reliable-video-adaptive") return ReliableVideoFeedbackProbe.RunAdaptiveAsync(output).GetAwaiter().GetResult();
         if (args[0] == "relay-video-observe") return RelayVideoObservationProbe.RunAsync(c.Clone(), output).GetAwaiter().GetResult();
         if (args[0] == "ssh-alias-fixture") return SshAliasFixtureProbe.RunAsync(c.Clone(), output).GetAwaiter().GetResult();
         if (args[0] == "ssh-relay-fixture") return SshRelayFixtureProbe.RunAsync(c.Clone(), output).GetAwaiter().GetResult();

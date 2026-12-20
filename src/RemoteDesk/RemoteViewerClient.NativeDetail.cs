@@ -40,8 +40,15 @@ internal sealed partial class RemoteViewerClient
     // Capability negotiation is independent of the viewer's quality decision.
     internal bool EnableNativeDetailReception { get; init; } = true;
     private const RemoteVideoCodecs NativeExtensions = RemoteVideoCodecs.NativeDetailH264 | RemoteVideoCodecs.NativeDetailFocus;
-    private byte[] EncodeViewerVideoInfo(RemoteVideoCodecs codecs) => RemoteMessageCodec.EncodeViewerInfo(
-        EnableNativeDetailReception ? codecs | NativeExtensions : codecs & ~NativeExtensions);
+    private volatile bool _adaptiveRelayVideo;
+    private byte[] EncodeViewerVideoInfo(RemoteVideoCodecs codecs)
+    {
+        codecs = EnableNativeDetailReception ? codecs | NativeExtensions : codecs & ~NativeExtensions;
+        codecs &= ~RemoteVideoCodecs.AdaptiveRelayH264;
+        if (_adaptiveRelayVideo && codecs.HasFlag(RemoteVideoCodecs.H264AnnexB))
+            codecs |= RemoteVideoCodecs.AdaptiveRelayH264;
+        return RemoteMessageCodec.EncodeViewerInfo(codecs);
+    }
     internal NativeDetailViewerSession NativeDetails { get; } = new();
     private readonly SemaphoreSlim _nativeRequestLock = new(1, 1);
     private long _nativeRequestSequence;

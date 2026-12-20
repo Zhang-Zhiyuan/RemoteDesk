@@ -12,12 +12,12 @@ internal sealed partial class RemoteHostServer
     private static async Task<ProtocolFrameWriteTimings?> WriteReliableH264Async(NetworkStream stream,
         ViewerSessionState viewer, int width, int height, RemoteFrameFlags flags,
         double captureMs, double encodeMs, ReadOnlyMemory<byte> bytes, SecureSession session,
-        SemaphoreSlim writeLock, CancellationToken token, bool independentFrames = true)
+        SemaphoreSlim writeLock, CancellationToken token, bool independentFrames = true, bool highRateTrial = false)
     {
         if (independentFrames && viewer.Capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback))
         {
             if (!viewer.ReliableVideo.TryReserve(checked(bytes.Length + ReliableVideoFeedbackProtocol.FrameOverhead),
-                    VideoFeedbackClock.NowMilliseconds, out long sequence)) return null;
+                    VideoFeedbackClock.NowMilliseconds, out long sequence, highRateTrial)) return null;
             return await Protocol.WriteTrackedVideoFrameAsync(stream, sequence, width, height, flags,
                 captureMs, encodeMs, bytes, session, writeLock, token).ConfigureAwait(false);
         }

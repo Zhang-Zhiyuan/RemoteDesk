@@ -2793,6 +2793,67 @@ public sealed class FfmpegDesktopH264CaptureTests
     }
 
     [Fact]
+    public async Task QuietWgcRetriesOnlyTheLastRejectedIdrOnceCreditReturns()
+    {
+        var process = FakeFfmpegProcess.Streaming([BuildProbeStream(0xD1)]);
+        var options = CreateGraphicsCaptureOptions(new Rectangle(0, 0, 1920, 1080),
+            FfmpegDesktopH264Capture.NvidiaVendorId) with { AllowStaticFrameSilence = true };
+        var result = await FfmpegDesktopH264Capture.TryStartAsync(options, "fake-ffmpeg.exe",
+            (_, _) => process, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), CancellationToken.None);
+        using var capture = Assert.IsType<FfmpegDesktopH264Capture>(result.Capture);
+        using var tail = new StaticH264Tail();
+        var window = new ReliableVideoSendWindow();
+        Assert.True(window.TryReserve(45000, 3500, out long seq));
+        Assert.True(window.Observe(new(seq, 45000), 3520));
+        // After an idle period the first 45k frame resets credit to 90k.
+        Assert.True(window.TryReserve(45000, 5020, out seq));
+        var last = Assert.IsType<FfmpegDesktopH264Frame>(await capture.ReadLatestFrameAsync(CancellationToken.None));
+        using (tail.Own(last))
+        {
+            Assert.False(window.TryReserve(95000, 5054, out _));
+            tail.Defer(last);
+        }
+        Assert.False(last.IsDisposed);
+        var next = await capture.ReadLatestFrameAsync(tail.WaitMilliseconds, CancellationToken.None);
+        Assert.Null(next);
+        Assert.True(window.Observe(new(seq, 90000), 5090));
+        var retry = Assert.IsType<FfmpegDesktopH264Frame>(tail.Select(next, !capture.Completion.IsCompleted));
+        using (tail.Own(retry))
+        {
+            Assert.Same(last, retry);
+            Assert.True(tail.Retrying);
+            Assert.Equal(capture.LastFrameProducedAtTimestamp, retry.ProducedAtTimestamp);
+            Assert.True(window.TryReserve(95000, 5104, out _));
+        }
+        Assert.True(last.IsDisposed);
+        Assert.Equal(Timeout.Infinite, tail.WaitMilliseconds);
+        using var idle = new CancellationTokenSource(TimeSpan.FromMilliseconds(120));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await capture.ReadLatestFrameAsync(tail.WaitMilliseconds, idle.Token));
+    }
+
+    [Fact]
+    public void StaticTailReleasesSupersededAndCancelledFrames()
+    {
+        static FfmpegDesktopH264Frame Frame(long stamp) => new(64, 64, RemoteFrameFlags.KeyFrame,
+            H264FrameBufferLease.Wrap([1]), stamp);
+        using var tail = new StaticH264Tail();
+        var first = Frame(1);
+        var second = Frame(2);
+        using (tail.Own(first)) tail.Defer(first);
+        Assert.Same(second, tail.Select(second, true));
+        Assert.True(first.IsDisposed);
+        Assert.False(tail.Retrying);
+        using (tail.Own(second)) tail.Defer(second);
+        Assert.Null(tail.Select(null, false));
+        Assert.True(second.IsDisposed);
+        var third = Frame(3);
+        using (tail.Own(third)) tail.Defer(third);
+        tail.Dispose();
+        Assert.True(third.IsDisposed);
+    }
+
+    [Fact]
     public async Task StartupLeavesOnlyLatestCompletedFrameInMailbox()
     {
         byte[] stream = Join(
