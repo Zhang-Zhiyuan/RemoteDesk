@@ -48,13 +48,52 @@ public sealed class AdaptiveRelayVideoTests
         Assert.Equal(45, p.FramesPerSecond);
         Step(p, 4, Good);
         Assert.Equal(60, p.FramesPerSecond);
-        Step(p, 1, Good with { Rejected = 4 });
+        Step(p, 1, Good with { Rejected = 4 }, actual: 40);
         Assert.Equal(30, p.FramesPerSecond);
         Step(p, 12, Good);
         Assert.Equal(30, p.FramesPerSecond);
         Step(p, 1, Good);
         Assert.Equal(45, p.FramesPerSecond);
         Step(p, 1, Good with { PeakQueueMs = 66 });
+        Assert.Equal(30, p.FramesPerSecond);
+    }
+
+    [Fact]
+    public void FailedSixtyProbeKeepsProvenMiddleRateAndSpacesLaterTrials()
+    {
+        var p = new ReliableH264FramePacer(60, true, adaptiveRelay: true);
+        Step(p, 8, Good);
+        foreach (int cooldown in new[] { 10, 20, 30, 30 })
+        {
+            Assert.Equal(60, p.FramesPerSecond);
+            // Simulated 20 Mbps relay with 25 ms base RTT and 1080p IDRs.
+            Step(p, 1, new RelayRateSample(32, 5, 75, 31, true), actual: 55);
+            Assert.Equal(45, p.FramesPerSecond);
+            Step(p, cooldown + 2, Good);
+            Assert.Equal(45, p.FramesPerSecond);
+            Step(p, 1, Good);
+        }
+
+        // A sustained successful trial forgets the previous failed probes.
+        Step(p, 10, Good);
+        Step(p, 1, Good with { Rejected = 4 }, actual: 54);
+        Assert.Equal(45, p.FramesPerSecond);
+        Step(p, 13, Good);
+        Assert.Equal(60, p.FramesPerSecond);
+    }
+
+    [Theory]
+    [InlineData(27, 5, 150, 15, true)]
+    [InlineData(27, 5, 100, 60, true)]
+    [InlineData(27, 16, 64, 12, true)]
+    [InlineData(0, 0, 0, 0, false)]
+    public void SeriousPressureNeverWaitsForAMiddleRateTrial(int receipts, int rejected, double peak,
+        double queue, bool fresh)
+    {
+        var p = new ReliableH264FramePacer(60, true, adaptiveRelay: true);
+        Step(p, 8, Good);
+        Assert.Equal(60, p.FramesPerSecond);
+        Step(p, 1, new RelayRateSample(receipts, rejected, peak, queue, fresh), actual: 50);
         Assert.Equal(30, p.FramesPerSecond);
     }
 

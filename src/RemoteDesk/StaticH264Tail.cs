@@ -20,6 +20,22 @@ internal sealed class StaticH264Tail : IDisposable
 
     internal FrameScope Own(FfmpegDesktopH264Frame frame) => new(this, frame);
 
+    // A direct viewer can advertise UDP while sending video over TCP, e.g.
+    // during handshake, after fallback or when only UDP input remains active.
+    internal static bool CanDefer(FfmpegDesktopCaptureBackend backend, int gopLength,
+        RemoteDeviceCapabilities capabilities, bool udpVideoActive) =>
+        !udpVideoActive && backend == FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor &&
+        gopLength == 1 && capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback);
+
+    internal bool ShouldTransmitIndependent(InteractiveH264FrameController controller,
+        long producedAt, long lastInputAt, bool udpVideoActive)
+    {
+        // Retesting a skipped frame against the same source timestamp would
+        // reject it forever. The normal TCP pacing and credit checks still run.
+        return Retrying ? !udpVideoActive :
+            controller.ShouldTransmitFrame(producedAt, lastInputAt, udpVideoActive);
+    }
+
     internal void Defer(FfmpegDesktopH264Frame frame)
     {
         _pending = frame;

@@ -51,6 +51,45 @@ public sealed class AdaptiveH264ResolutionControllerTests
     }
 
     [Fact]
+    public void OrdinaryNativeTrialBacksOutOfPersistentModerateReceiverBacklog()
+    {
+        var c = new AdaptiveH264ResolutionController(new Size(3840, 2160), 30, true, startReduced: true);
+        for (int i = 0; i < 45; i++) Observe(c, fps: 30, writeMs: .1);
+        Assert.False(c.IsReduced);
+
+        // 45 Mbps simulated relay. Fewer than half the source frames are
+        // rejected, but the outstanding frames repeatedly exceed their budget.
+        bool Sample(double fps, int skipped, bool aged) =>
+            c.Observe(TimeSpan.FromSeconds(1), fps, .1, 39, true, receiverQueueDelayed: aged,
+                rejectedByReceiverWindow: skipped, receiver: new RelayRateSample(20, skipped, 125, 91, true));
+        Assert.False(Sample(21, 9, true));
+        Assert.False(Sample(19, 11, true));
+        Assert.False(Sample(21, 9, false));
+        Assert.False(Sample(21, 9, true));
+        Assert.False(Sample(19, 11, true));
+        Assert.True(Sample(21, 9, true));
+        Assert.True(c.IsReduced);
+    }
+
+    [Theory]
+    [InlineData(30, 0, false)]
+    [InlineData(20, 10, false)]
+    [InlineData(20, 1, true)]
+    [InlineData(9, 5, true)]
+    [InlineData(2, 0, true)]
+    [InlineData(25, 5, true)]
+    public void OrdinaryNativeTrialIgnoresLongRttOrInsufficientSourceActivity(double fps, int skipped, bool aged)
+    {
+        var c = new AdaptiveH264ResolutionController(new Size(3840, 2160), 30, true, startReduced: true);
+        for (int i = 0; i < 45; i++) Observe(c, fps: 30, writeMs: .1);
+        Assert.False(c.IsReduced);
+        for (int i = 0; i < 15; i++)
+            Assert.False(c.Observe(TimeSpan.FromSeconds(1), fps, .1, 30, true, receiverQueueDelayed: aged,
+                rejectedByReceiverWindow: skipped, receiver: new RelayRateSample(19, skipped, 230, aged ? 65 : 0, true)));
+        Assert.False(c.IsReduced);
+    }
+
+    [Fact]
     public void ReceiverPressureMustBeSustainedAndSpecificToActiveReliableVideo()
     {
         var c = Create();

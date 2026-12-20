@@ -3763,9 +3763,12 @@ internal sealed partial class RemoteHostServer : IDisposable
                 latestNetworkSnapshot = default;
             long inputDesktopCheckedAt = 0;
             using var tail = new StaticH264Tail();
-            bool keepStaticTail = activeCapture.Backend == FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor &&
-                options.GopLength == 1 && viewerState.Capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback) &&
-                !viewerState.Capabilities.HasFlag(RemoteDeviceCapabilities.LowLatencyUdpVideo);
+            void DeferTcpTail(FfmpegDesktopH264Frame candidate)
+            {
+                if (StaticH264Tail.CanDefer(activeCapture.Backend, options.GopLength,
+                        viewerState.Capabilities, lowLatencyVideo.CanSendVideo))
+                    tail.Defer(candidate);
+            }
 
             while (!cancellationToken.IsCancellationRequested)
             {
@@ -4057,8 +4060,10 @@ internal sealed partial class RemoteHostServer : IDisposable
                 {
                     // A new surface or a desktop transition wins even in the
                     // race between the mailbox timeout and frame admission.
-                    if (frame.ProducedAtTimestamp != activeCapture.LastFrameProducedAtTimestamp) continue;
-                    if (viewerState.ScreenStreamPaused || !captureState.IsTargetAvailable ||
+                    if (frame.ProducedAtTimestamp != activeCapture.LastFrameProducedAtTimestamp ||
+                        lowLatencyVideo.CanSendVideo) continue;
+                    if (captureSelectionCancellation.IsCancellationRequested ||
+                        viewerState.ScreenStreamPaused || !captureState.IsTargetAvailable ||
                         !WindowsInteractiveDesktopProbe.InspectCurrent().IsAvailable)
                         return new H264CaptureLoopResult(H264CaptureLoopExit.SelectionChanged,
                             Stopwatch.GetElapsedTime(activeRunStartedAt));
@@ -4158,10 +4163,11 @@ internal sealed partial class RemoteHostServer : IDisposable
                             $"{maximumSourceAge.TotalMilliseconds:F1}ms。");
                     }
 
-                    if (keepStaticTail) tail.Defer(frame);
+                    DeferTcpTail(frame);
                     continue;
                 }
 
+                bool udpVideoActive = lowLatencyVideo.CanSendVideo;
                 bool transmitFrame =
                     options.GopLength ==
                         FfmpegDesktopH264Capture
@@ -4171,16 +4177,17 @@ internal sealed partial class RemoteHostServer : IDisposable
                                 frame.ProducedAtTimestamp,
                                 interactionActivity
                                     .LastActivityAt,
-                                lowLatencyVideo.IsRouteActive,
+                                udpVideoActive,
                                 recoveryFrame)
-                        : interactiveFrameController
-                            .ShouldTransmitFrame(
+                        : tail.ShouldTransmitIndependent(
+                                interactiveFrameController,
                                 frame.ProducedAtTimestamp,
                                 interactionActivity
                                     .LastActivityAt,
-                                lowLatencyVideo.IsRouteActive);
+                                udpVideoActive);
                 if (!transmitFrame)
                 {
+                    if (!udpVideoActive) DeferTcpTail(frame);
                     continue;
                 }
 
@@ -4188,12 +4195,12 @@ internal sealed partial class RemoteHostServer : IDisposable
                 // socket/TLS hops. Leave headroom by admitting only fresh IDRs
                 // when sustained socket backpressure proves the link is full.
                 // UDP and dependent reference chains retain their own policies.
-                if (!lowLatencyVideo.IsRouteActive &&
+                if (!udpVideoActive &&
                     !reliableFramePacer.ShouldSendFrame(Stopwatch.GetTimestamp(),
                         recoveryRequested: awaitingRecoveryHandoff ||
                             viewerState.KeyFrameRequestVersion != Volatile.Read(ref deliveredKeyFrameRequestVersion)))
                 {
-                    if (keepStaticTail) tail.Defer(frame);
+                    DeferTcpTail(frame);
                     continue;
                 }
 
@@ -4226,7 +4233,14 @@ internal sealed partial class RemoteHostServer : IDisposable
                                 .IsCurrentTargetGeneration,
                             async token =>
                             {
-                                queuedForUdp =
+                                // The publication gate can wait for a target update.
+                                // Do not migrate an old TCP retry to a new route.
+                                if (tail.Retrying && (captureSelectionCancellation.IsCancellationRequested ||
+                                    viewerState.ScreenStreamPaused || !captureState.IsTargetAvailable ||
+                                    lowLatencyVideo.CanSendVideo ||
+                                    frame.ProducedAtTimestamp != activeCapture.LastFrameProducedAtTimestamp))
+                                    return;
+                                queuedForUdp = !tail.Retrying &&
                                     lowLatencyVideo
                                         .TryQueueVideoFrame(
                                             frame.Width,
@@ -4260,6 +4274,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                                 if (writePriority
                                         .HasPendingControlWrite)
                                 {
+                                    DeferTcpTail(frame);
                                     deferForControl = true;
                                     return;
                                 }
@@ -4271,6 +4286,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                                     highRateTrial: adaptiveRelay && reliableFramePacer.FramesPerSecond > 30);
                                 if (writeTimings is null)
                                 {
+                                    DeferTcpTail(frame);
                                     rejectedByReceiverWindow++;
                                     return;
                                 }
@@ -4288,7 +4304,6 @@ internal sealed partial class RemoteHostServer : IDisposable
 
                 if (!frameSent)
                 {
-                    if (keepStaticTail) tail.Defer(frame);
                     if (deferForControl)
                     {
                         await Task.Delay(

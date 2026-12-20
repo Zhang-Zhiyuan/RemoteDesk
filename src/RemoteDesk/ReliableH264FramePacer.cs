@@ -18,6 +18,7 @@ internal sealed class ReliableH264FramePacer(int configuredFps, bool enabled, bo
     private long _nextFrameAt, _lastSourceAt;
     private readonly bool _probeRelay = enabled && adaptiveRelay && configuredFps > 30;
     private double _cooldownSeconds;
+    private int _failedProbes;
 
     internal int FramesPerSecond { get; private set; } =
         Math.Clamp(configuredFps, 1, enabled && adaptiveRelay ? 30 : 60);
@@ -43,21 +44,34 @@ internal sealed class ReliableH264FramePacer(int configuredFps, bool enabled, bo
         {
             bool backoff = feedback.Congested || !feedback.Fresh || writeOccupancy >= .40 ||
                 feedback.Rejected >= Math.Max(1, actualFps * seconds * .05);
-            if (backoff) _cooldownSeconds = 10;
+            if (backoff) _cooldownSeconds = Math.Max(_cooldownSeconds, RecoverySeconds);
             else _cooldownSeconds = Math.Max(0, _cooldownSeconds - evidence);
-            if (FramesPerSecond > 30 && (backoff || seconds > 2))
-                return ChangeRate(30);
+            if (FramesPerSecond > 30 && seconds > 2) return ChangeRate(30);
+            if (FramesPerSecond > 30 && backoff)
+            {
+                // A failed 60 Hz probe need not discard the proven 45 Hz tier.
+                // Retain it only when delivery still sustains that rate without
+                // a growing queue. Lost feedback or real congestion goes to 30.
+                bool keepMiddle = FramesPerSecond > 45 && actualFps >= 45 &&
+                    feedback.Fresh && feedback.Receipts >= 10 && writeOccupancy <= .10 &&
+                    feedback.PeakRoundTripMs < 150 && feedback.PeakQueueMs < ReliableVideoSendWindow.QueueBudgetMilliseconds &&
+                    feedback.Rejected <= actualFps * seconds * .25;
+                _failedProbes = Math.Min(3, _failedProbes + 1);
+                _cooldownSeconds = RecoverySeconds * _failedProbes;
+                return ChangeRate(keepMiddle ? 45 : 30);
+            }
             if (FramesPerSecond >= 30 && writeOccupancy < .65)
             {
                 // Demand sustained motion and end-to-end evidence before each
                 // small trial. Silence and coalesced bursts cannot earn a boost.
-                bool ready = IsLimited && _cooldownSeconds == 0 && seconds is >= .75 and <= 2 &&
+                bool ready = _cooldownSeconds == 0 && seconds is >= .75 and <= 2 &&
                     actualFps >= FramesPerSecond * .80 && writeOccupancy <= .10 &&
                     feedback.Fresh && feedback.Receipts >= 10 && feedback.Rejected == 0 &&
                     feedback.PeakRoundTripMs <= 75 && feedback.PeakQueueMs <= 50;
                 _pressureSeconds = 0;
                 _comfortableSeconds = ready ? _comfortableSeconds + evidence : 0;
-                return _comfortableSeconds >= 4 && ChangeRate(FramesPerSecond + 15);
+                if (!IsLimited && _comfortableSeconds >= RecoverySeconds) _failedProbes = 0;
+                return IsLimited && _comfortableSeconds >= 4 && ChangeRate(FramesPerSecond + 15);
             }
         }
         // After a successful reduction, a one-FPS recovery probe can refill

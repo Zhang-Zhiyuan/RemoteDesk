@@ -828,6 +828,9 @@ public sealed partial class MainForm : Form
             BackColor = AppBackColor
         };
 
+        // Build the nested tables before measuring them. At this point the
+        // page has neither its final viewport width nor its inherited font.
+        root.SuspendLayout();
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -840,6 +843,7 @@ public sealed partial class MainForm : Form
             Margin = new Padding(0, 0, 0, 16)
         };
 
+        settingsArea.SuspendLayout();
         settingsArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
         settingsArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
 
@@ -945,6 +949,7 @@ public sealed partial class MainForm : Form
         var networkSettings = CreateSection(
             "连接",
             "端口、设备密钥与后台行为");
+        networkSettings.SuspendLayout();
         AddSettingRow(networkSettings, 0, "本机 IP", _localIpsBox);
         AddSettingRow(networkSettings, 1, "监听端口", _hostPortBox);
         AddSettingRow(networkSettings, 2, "设备密钥", _hostPasswordBox);
@@ -952,10 +957,12 @@ public sealed partial class MainForm : Form
         AddSettingRow(networkSettings, 4, "被控自启", _autoStartHostBox);
         AddSettingRow(networkSettings, 5, "托盘驻留", _minimizeToTrayBox);
         AddSettingRow(networkSettings, 6, "远程启动", _allowRemoteStartBox);
+        networkSettings.ResumeLayout(false);
 
         var captureSettings = CreateSection(
             "画面",
             "屏幕、帧率与传输质量");
+        captureSettings.SuspendLayout();
         AddSettingRow(captureSettings, 0, "捕获屏幕", _captureTargetBox);
         AddSettingRow(captureSettings, 1, "传输缩放", _captureScaleBox);
         AddSettingRow(captureSettings, 2, "帧率", _hostFpsBox);
@@ -964,10 +971,12 @@ public sealed partial class MainForm : Form
         qualityPanel.Visible = false;
         AddSettingRow(captureSettings, 3, "自适应", _adaptiveQualityBox);
         captureSettings.Controls.Add(qualityPanel, 0, 4); // Hidden, but owned/disposed with the form.
+        captureSettings.ResumeLayout(false);
 
         settingsArea.Controls.Add(networkSettings.Parent!, 0, 0);
         settingsArea.Controls.Add(captureSettings.Parent!, 1, 0);
         ConfigureResponsiveHostSettings(settingsArea, networkSettings.Parent!, captureSettings.Parent!);
+        settingsArea.ResumeLayout(false);
 
         var actions = new FlowLayoutPanel
         {
@@ -1026,11 +1035,12 @@ public sealed partial class MainForm : Form
         Control permissions = BuildHostPermissionsPanel();
         permissions.Visible = false;
         var permissionsButton = CreateSecondaryButton("被控权限设置…");
+        permissionsButton.Name = "hostPermissionsToggle";
         permissionsButton.Click += async (_, _) =>
         {
             permissions.Visible = !permissions.Visible;
             permissionsButton.Text = permissions.Visible ? "收起权限设置" : "被控权限设置…";
-            if (permissions.Visible && _refreshPermissionStatus is not null)
+            if (!_layoutPreview && permissions.Visible && _refreshPermissionStatus is not null)
                 await _refreshPermissionStatus();
         };
         actions.Controls.Add(permissionsButton);
@@ -1082,6 +1092,7 @@ public sealed partial class MainForm : Form
         root.Controls.Add(logSection.Parent!, 0, 3);
         page.Controls.Add(root);
         ResponsiveWindowLayout.ConfigureScrollablePage(page, root);
+        root.ResumeLayout(false);
         return page;
     }
 
@@ -1397,6 +1408,7 @@ public sealed partial class MainForm : Form
             Padding = new Padding(20),
             BackColor = AppBackColor
         };
+        root.SuspendLayout();
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -1457,6 +1469,7 @@ public sealed partial class MainForm : Form
         _relaySettingsToggle.AccessibleDescription = "登录或部署服务器、发布本机、设置网络、SSH 和软件更新";
         _relaySettingsToggle.Click += (_, _) => ShowRelaySettings(!_relaySettingsExpanded);
         var configuration = CreateSection("中继连接", sizeToContent: true, headerAction: _relaySettingsToggle);
+        configuration.SuspendLayout();
         configuration.Parent!.Margin = new Padding(0);
         AddSettingRow(configuration, 0, "服务器", _relayServerSummaryLabel);
         _relaySettings = new BufferedTableLayoutPanel
@@ -1466,6 +1479,7 @@ public sealed partial class MainForm : Form
             ColumnCount = 2, Margin = new Padding(0, 4, 0, 8),
             Padding = new Padding(0, 6, 0, 6), BackColor = SurfaceMutedColor
         };
+        _relaySettings.SuspendLayout();
         _relaySettings.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
         _relaySettings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         configuration.Layout += (_, _) =>
@@ -1481,12 +1495,14 @@ public sealed partial class MainForm : Form
         AddSettingRow(_relaySettings, 4, "本机 SSH", CreateSshHostSettings());
         AddSettingRow(_relaySettings, 5, "软件更新", _fleetAutoUpdate);
         AddSettingRow(_relaySettings, 6, "批量更新", _fleetCheck);
+        ShowRelaySettings(false);
+        _relaySettings.ResumeLayout(false);
         configuration.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         configuration.Controls.Add(_relaySettings, 0, 1);
         configuration.SetColumnSpan(_relaySettings, 2);
         AddSettingRow(configuration, 2, "目标设备密钥", _relayViewerPasswordBox);
-        ShowRelaySettings(false);
         ConfigureWrappedActionRow(configurationActions);
+        configuration.ResumeLayout(false);
 
         _relayDevicesList = new ListView
         {
@@ -1532,6 +1548,7 @@ public sealed partial class MainForm : Form
             onlineShell.MinimumSize = new Size(0, 260);
         }
 
+        online.SuspendLayout();
         online.AutoSize = false;
         online.Dock = DockStyle.Fill;
         online.RowCount = 3;
@@ -1547,11 +1564,13 @@ public sealed partial class MainForm : Form
         online.SetColumnSpan(_relayDevicesList, 2);
         ConfigureWrappedActionRow(deviceActions);
         ConfigureRelayDeviceSectionMinimum(online, deviceActions, _relayStatusLabel);
+        online.ResumeLayout(false);
 
         root.Controls.Add(configuration.Parent!, 0, 0);
         root.Controls.Add(online.Parent!, 0, 1);
         page.Controls.Add(root);
         ResponsiveWindowLayout.ConfigureScrollablePage(page, root);
+        root.ResumeLayout(false);
         return page;
     }
 

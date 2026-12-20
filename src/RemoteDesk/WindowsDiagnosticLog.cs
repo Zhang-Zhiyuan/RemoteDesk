@@ -43,8 +43,13 @@ internal sealed class WindowsDiagnosticLog : IDisposable
     public static WindowsDiagnosticLog CreateDefault() =>
         DefaultLog.Value;
 
+    // Installed by the test module before the first viewer or host is created.
+    internal static Func<WindowsDiagnosticLog>? TestLogFactory { private get; set; }
+
     private static WindowsDiagnosticLog CreateDefaultCore()
     {
+        if (TestLogFactory is { } factory) return factory();
+
         string appData = Environment.GetFolderPath(
             Environment.SpecialFolder.ApplicationData);
         if (string.IsNullOrWhiteSpace(appData))

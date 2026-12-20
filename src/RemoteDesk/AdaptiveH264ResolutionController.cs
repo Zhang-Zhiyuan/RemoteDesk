@@ -73,9 +73,15 @@ internal sealed class AdaptiveH264ResolutionController
         // losses in normal-size windows before backing out of a native trial.
         bool receiverLimited = seconds <= 2 && actualFps < _targetFps * .65 &&
             rejectedByReceiverWindow >= Math.Max(2, seconds * Math.Max(.25 * _targetFps, .75 * actualFps));
+        // After an ordinary native-size trial, the relay may still write fast
+        // locally while the far end receives only 20 of 30 FPS. Require both
+        // aged credit and sustained rejected frames from an active source.
+        bool trialBacklog = _hasRecovered && receiverQueueDelayed && seconds <= 2 &&
+            rejectedByReceiverWindow >= Math.Max(3, seconds * _targetFps * .15) &&
+            actualFps * seconds + rejectedByReceiverWindow >= seconds * _targetFps * .75;
         bool pressure = reliableVideo && actualFps < _targetFps * 0.80 &&
             (averageSocketWriteMilliseconds > frameBudget * 1.10 || (_receiverConfirmedProfile && receiverQueueDelayed)
-             || receiverLimited);
+             || receiverLimited || trialBacklog);
         if (!IsReduced)
         {
             _pressureSeconds = pressure ? _pressureSeconds + evidenceSeconds : 0;

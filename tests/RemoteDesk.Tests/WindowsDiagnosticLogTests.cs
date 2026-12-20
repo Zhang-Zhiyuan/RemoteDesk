@@ -1,9 +1,52 @@
+using System.Runtime.CompilerServices;
 using Xunit;
 
 namespace RemoteDesk.Tests;
 
+// Hidden viewer fixtures deliberately provoke decoder failures. Register before
+// RemoteViewerWindow caches the default logger, including on its STA threads.
+internal static class TestDiagnostics
+{
+    internal static string? DirectoryPath { get; private set; }
+
+    [ModuleInitializer]
+    internal static void Initialize() => WindowsDiagnosticLog.TestLogFactory = Create;
+
+    private static WindowsDiagnosticLog Create()
+    {
+        var directory = Directory.CreateTempSubdirectory("RemoteDesk.Tests.Diagnostics.");
+        DirectoryPath = directory.FullName;
+        var log = new WindowsDiagnosticLog(directory.FullName);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            log.Dispose();
+            try
+            {
+                File.Delete(log.CurrentLogPath);
+                File.Delete(log.PreviousLogPath);
+                File.Delete(log.LastFatalLogPath);
+                directory.Delete();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        };
+        return log;
+    }
+}
+
 public sealed class WindowsDiagnosticLogTests
 {
+    [Fact]
+    public async Task DefaultDiagnosticsStayInTheTestProcessDirectoryAcrossThreads()
+    {
+        var log = WindowsDiagnosticLog.CreateDefault();
+        Assert.Same(log, await Task.Run(WindowsDiagnosticLog.CreateDefault));
+        var directory = TestDiagnostics.DirectoryPath;
+        Assert.NotNull(directory);
+        Assert.Equal(directory, Path.GetDirectoryName(log.CurrentLogPath));
+        Assert.Equal(directory, Path.GetDirectoryName(log.PreviousLogPath));
+        Assert.Equal(directory, Path.GetDirectoryName(log.LastFatalLogPath));
+    }
+
     [Fact]
     public void AppendWritesNormalizedLogLine()
     {

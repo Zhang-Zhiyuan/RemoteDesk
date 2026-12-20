@@ -5,6 +5,52 @@ namespace RemoteDesk.Tests;
 
 public sealed class StaticH264RecoveryTests
 {
+    private const RemoteDeviceCapabilities DirectViewer = RemoteDeviceCapabilities.ReliableVideoFeedback |
+        RemoteDeviceCapabilities.LowLatencyUdpVideo | RemoteDeviceCapabilities.UdpVideoCongestionFeedback;
+
+    [Fact]
+    public void StaticTailUsesCurrentVideoRouteInsteadOfAdvertisedUdpSupport()
+    {
+        const FfmpegDesktopCaptureBackend wgc = FfmpegDesktopCaptureBackend.WindowsGraphicsCaptureMonitor;
+        Assert.True(StaticH264Tail.CanDefer(wgc, 1, DirectViewer, udpVideoActive: false));
+        Assert.False(StaticH264Tail.CanDefer(wgc, 1, DirectViewer, udpVideoActive: true));
+        Assert.False(StaticH264Tail.CanDefer(wgc, 2, DirectViewer, udpVideoActive: false));
+        Assert.False(StaticH264Tail.CanDefer(wgc, 1, RemoteDeviceCapabilities.LowLatencyUdpVideo, false));
+        Assert.False(StaticH264Tail.CanDefer(FfmpegDesktopCaptureBackend.DesktopDuplicationOutput0,
+            1, DirectViewer, udpVideoActive: false));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DirectTcpFallbackCanRecoverTheLastSkippedChangeUnlessUdpResumes(bool udpResumed)
+    {
+        long first = Stopwatch.Frequency;
+        long last = first + Stopwatch.Frequency / 60;
+        int source = InteractiveH264FrameController.CalculateSourceFramesPerSecond(
+            30, true, DirectViewer, supportsGpuSurfaceCapture: true);
+        Assert.Equal(60, source);
+        var controller = new InteractiveH264FrameController(30, source);
+        using var tail = new StaticH264Tail();
+        Assert.True(tail.ShouldTransmitIndependent(controller, first, 0, false));
+        var final = new FfmpegDesktopH264Frame(1920, 1080,
+            RemoteFrameFlags.KeyFrame | RemoteFrameFlags.CodecConfig, H264FrameBufferLease.Wrap([1]), last);
+        using (tail.Own(final))
+        {
+            Assert.False(tail.ShouldTransmitIndependent(controller, last, 0, false));
+            tail.Defer(final);
+        }
+        Assert.False(final.IsDisposed);
+        Assert.Same(final, tail.Select(null, running: true));
+        using (tail.Own(final))
+        {
+            Assert.False(controller.ShouldTransmitFrame(last, 0, udpRouteActive: false));
+            Assert.Equal(!udpResumed, tail.ShouldTransmitIndependent(controller, last, 0, udpResumed));
+        }
+        Assert.True(final.IsDisposed);
+        Assert.Equal(Timeout.Infinite, tail.WaitMilliseconds);
+    }
+
     [Fact]
     public void RelayViewerCanIdleOnlyOnChangeDrivenCapture()
     {

@@ -49,21 +49,36 @@ internal static class AdaptiveLayoutProbe
         {
             main.Show(); Application.DoEvents();
             var tabs = Descendants(main).OfType<TabControl>().Single();
-            foreach (int logicalWidth in new[] { 1120, 800, 640, 1120 })
+            foreach (var (logicalWidth, expandSettings) in new[] {
+                (1120, false), (800, false), (640, false), (640, true), (1120, true), (1120, false) })
             {
                 main.Size = new Size(ResponsiveWindowLayout.ScaleLogical(logicalWidth, main.DeviceDpi), 900);
                 for (int index = 0; index < tabs.TabPages.Count; index++)
                 {
+                    if (expandSettings && index == 1) continue;
                     tabs.SelectedIndex = index;
                     Application.DoEvents();
                     TabPage page = tabs.SelectedTab!;
                     page.AutoScrollPosition = Point.Empty;
                     Application.DoEvents();
+                    Button? toggle = null;
+                    int collapsedCount = 0;
+                    if (expandSettings)
+                    {
+                        string name = index == 0 ? "hostPermissionsToggle" : "relaySettingsToggle";
+                        toggle = Descendants(page).OfType<Button>().Single(b => b.Name == name);
+                        collapsedCount = Descendants(page).Count(c => c.Visible);
+                        toggle.PerformClick();
+                        Application.DoEvents();
+                        if (Descendants(page).Count(c => c.Visible) <= collapsedCount)
+                            throw new InvalidOperationException($"{name} did not expand at {logicalWidth}");
+                    }
+                    string suffix = expandSettings ? "-expanded" : "";
                     using var bitmap = new Bitmap(main.Width, main.Height);
                     main.DrawToBitmap(bitmap, new Rectangle(Point.Empty, main.Size));
-                    bitmap.Save(Path.Combine(output, $"main-{index}-{logicalWidth}.png"));
+                    bitmap.Save(Path.Combine(output, $"main-{index}-{logicalWidth}{suffix}.png"));
                     var controls = Descendants(page).Where(c => c is TextBox or NumericUpDown or ComboBox or Button or CheckBox or TrackBar).ToArray();
-                    evidence.Add(new { main = true, page = index, logicalWidth, controls = controls.Select(c => new {
+                    evidence.Add(new { main = true, page = index, logicalWidth, expandSettings, controls = controls.Select(c => new {
                         kind = c.GetType().Name, caption = c is Button ? c.Text : "", c.Bounds, c.Visible,
                         onPage = c.Visible && tabs.SelectedTab!.RectangleToScreen(tabs.SelectedTab.ClientRectangle).Contains(c.RectangleToScreen(c.ClientRectangle))
                     }).ToArray() });
@@ -83,7 +98,7 @@ internal static class AdaptiveLayoutProbe
                     }
                     using var scrolled = new Bitmap(main.Width, main.Height);
                     main.DrawToBitmap(scrolled, new Rectangle(Point.Empty, main.Size));
-                    scrolled.Save(Path.Combine(output, $"main-{index}-{logicalWidth}-scrolled.png"));
+                    scrolled.Save(Path.Combine(output, $"main-{index}-{logicalWidth}{suffix}-scrolled.png"));
                     if (page.HorizontalScroll.Visible)
                         throw new InvalidOperationException($"Main page {index} at {logicalWidth}: unexpected whole-page horizontal overflow");
                     int idleLayouts = 0;
@@ -93,6 +108,13 @@ internal static class AdaptiveLayoutProbe
                     page.Controls[0].Layout -= counted;
                     if (idleLayouts > 2)
                         throw new InvalidOperationException($"Main page {index}: did not settle after resize ({idleLayouts} idle layouts)");
+                    if (toggle is not null)
+                    {
+                        toggle.PerformClick();
+                        Application.DoEvents();
+                        if (Descendants(page).Count(c => c.Visible) != collapsedCount)
+                            throw new InvalidOperationException($"{toggle.Name} did not collapse at {logicalWidth}");
+                    }
                 }
             }
             main.Close(); Application.DoEvents();

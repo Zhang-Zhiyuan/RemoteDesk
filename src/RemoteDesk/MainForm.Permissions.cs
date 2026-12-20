@@ -23,6 +23,7 @@ public sealed partial class MainForm
             state.AutoSize = true; state.Margin = new Padding(0, 12, 12, 4);
             row.Controls.Add(state); row.Controls.Add(action); return row;
         }
+        panel.SuspendLayout();
         AddSettingRow(panel, 0, "控制管理员窗口", Row(admin, _restartAsAdministratorButton));
         AddSettingRow(panel, 1, "登录后自动可控", Row(startup, _persistentStartupButton));
         AddSettingRow(panel, 2, "控制锁屏 / UAC", Row(secure, _secureDesktopButton));
@@ -30,6 +31,7 @@ public sealed partial class MainForm
         note.AutoSize = true; note.MaximumSize = new Size(700, 0);
         AddSettingRow(panel, 3, "使用范围", note);
         AddSettingRow(panel, 4, "隐私屏", CreatePrivacyScreenSettings());
+        panel.ResumeLayout(false);
         bool refreshing = false;
         bool refreshRequested = false;
         _refreshPermissionStatus = async () =>
