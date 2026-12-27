@@ -108,16 +108,31 @@ if pause.exists() and pause.read_text().strip() == action:
         if time.monotonic() >= deadline:
             raise SystemExit(98)
         time.sleep(.01)
-failure = root / "fail-once"
-if failure.exists() and failure.read_text().strip() == action:
-    failure.unlink()
-    raise SystemExit(1)
+for marker in ("fail-once", "fail-recovery-once"):
+    failure = root / marker
+    if failure.exists() and failure.read_text().strip() == action:
+        failure.unlink()
+        raise SystemExit(1)
+override = root / "reply-once"
+if override.exists():
+    method, code, reply = json.loads(override.read_text())
+    if method == action:
+        override.unlink()
+        print(reply)
+        raise SystemExit(code)
 if action == "restart" and (root / "fail-all-restarts").exists():
     raise SystemExit(1)
+if action == "show":
+    print("LoadState=" + ("loaded" if (root / "units/remotedesk-relay.service").exists() else "not-found"))
+    print("ActiveState=" + ("active" if alive() else "inactive"))
 if action == "is-active":
-    raise SystemExit(0 if alive() else 3)
+    active = bool(alive())
+    print("active" if active else "inactive")
+    raise SystemExit(0 if active else 3)
 if action == "is-enabled":
-    raise SystemExit(0 if (root / "enabled").exists() else 1)
+    enabled = (root / "enabled").exists()
+    print("enabled" if enabled else "disabled")
+    raise SystemExit(0 if enabled else 1)
 if action == "stop":
     stop()
 elif action == "restart":
@@ -384,6 +399,64 @@ exec '{python}' "$@"
         self.assertEqual(previous, self.installed_files())
         self.assertEqual(CURRENT_VERSION, self.result(self.install())["serverVersion"])
 
+    def test_failed_or_transitional_queries_never_mean_inactive_or_disabled(self):
+        self.result(self.install())
+        before = self.installed_files()
+        self.log.write_text("")
+        candidate = self.candidate(broken=True)
+        for action, code, output in (
+                ("is-active", 1, ""), ("is-active", 3, "activating"), ("is-active", 3, "failed"),
+                ("is-active", 0, "reloading"), ("is-enabled", 1, ""), ("is-enabled", 1, "masked")):
+            with self.subTest(action=action, code=code, output=output):
+                (self.root / "reply-once").write_text(json.dumps([action, code, output]))
+                result = self.install(source=candidate)
+                self.assertEqual(1, result.returncode)
+                self.assertIn("systemctl " + action, result.stderr)
+                self.assertNotIn("restored", result.stderr)
+        self.assertNotIn("restart", self.log.read_text())
+        self.assertEqual(before, self.installed_files())
+        with self._request("health") as sock:
+            self.assertEqual(CURRENT_VERSION, self.receive(sock)["serverVersion"])
+
+    def test_stop_failure_during_first_install_recovery_preserves_live_inputs_and_marker(self):
+        (self.root / "fail-once").write_text("enable")
+        (self.root / "fail-recovery-once").write_text("stop")
+        result = self.install()
+        self.assertIn("manual recovery", result.stderr)
+        self.assertNotIn("previous files/service restored", result.stderr)
+        self.assertTrue((self.root / "state/deployment-pending.json").exists())
+        with self._request("health") as sock:
+            self.assertEqual(CURRENT_VERSION, self.receive(sock)["serverVersion"])
+        self.assertIn("interrupted deployment", self.install().stderr)
+
+    def test_successful_stop_must_actually_stop_the_candidate(self):
+        (self.root / "fail-once").write_text("enable")
+        (self.root / "reply-once").write_text(json.dumps(["stop", 0, ""]))
+        result = self.install()
+        self.assertIn("manual recovery", result.stderr)
+        self.assertTrue((self.root / "state/deployment-pending.json").exists())
+        self.assertTrue((self.config / "config.json").exists())
+
+    def test_disable_failure_does_not_report_successful_recovery(self):
+        (self.root / "fail-once").write_text("enable")
+        (self.root / "fail-recovery-once").write_text("disable")
+        result = self.install()
+        self.assertIn("manual recovery", result.stderr)
+        self.assertTrue((self.root / "state/deployment-pending.json").exists())
+        self.assertFalse((self.root / "service.pid").exists())
+
+    def test_concurrent_installer_timeout_is_distinct_from_session_busy(self):
+        import fcntl
+        self.config.mkdir()
+        self.installer.write_text(self.installer.read_text().replace("flock -w 120", "flock -w 1"))
+        with (self.config / ".install.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.install(wait_idle=True)
+        self.assertEqual(73, result.returncode)
+        self.assertIn("REMOTEDESK_RELAY_LOCKED", result.stderr)
+        self.assertNotIn("REMOTEDESK_RELAY_BUSY", result.stderr)
+        self.assertEqual({}, self.installed_files())
+
     def test_first_install_failure_removes_candidate_and_disables_service(self):
         result = self.install(source=self.candidate(broken=True))
         self.assertNotEqual(0, result.returncode)
@@ -467,15 +540,13 @@ exec '{python}' "$@"
         data.sendall(b"d")
         self.assertEqual(b"d", viewer.recv(1))
 
-    @contextmanager
-    def _pause_upgrade(self, step, wait_idle=False):
-        if step == "preflight":
-            # Delay consumption of the first health snapshot, not the relay.
-            # A real viewer can pair before the installer acts on that snapshot.
-            source = self.installer.read_text()
-            marker = 'if __name__ == "__main__":'
-            self.assertEqual(1, source.count(marker))
-            self.installer.write_text(source.replace(marker, '''
+    def _pause_preflight(self):
+        # Delay consumption of the first health snapshot, not the relay.
+        # A real viewer can pair before the installer acts on that snapshot.
+        source = self.installer.read_text()
+        marker = 'if __name__ == "__main__":'
+        self.assertEqual(1, source.count(marker))
+        self.installer.write_text(source.replace(marker, '''
 _real_status = status
 def status(config, expected):
     result = _real_status(config, expected)
@@ -489,6 +560,11 @@ def status(config, expected):
     return result
 
 ''' + marker))
+
+    @contextmanager
+    def _pause_upgrade(self, step, wait_idle=False):
+        if step == "preflight":
+            self._pause_preflight()
         else:
             (self.root / "pause-once").write_text(step)
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -618,6 +694,56 @@ def status(config, expected):
         self.assertNotIn("restart", self.log.read_text())
         self.assertEqual(before, self.installed_files())
         self.assertEqual(backups, set((self.root / "state").glob("update-*")))
+
+    def test_slow_idle_health_response_cannot_activate_after_deadline(self):
+        self.result(self.install())
+        self.installer.write_text(self.installer.read_text().replace("IDLE_WAIT=30", "IDLE_WAIT=1"))
+        self.log.write_text("")
+        with self._pause_upgrade("preflight", wait_idle=True) as job:
+            time.sleep(1.1)
+        self.assertEqual(75, job.result().returncode)
+        self.assertIn("REMOTEDESK_RELAY_BUSY", job.result().stderr)
+        self.assertNotIn("restart", self.log.read_text())
+
+    def test_lost_command_channel_or_termination_cancels_waiting_upgrade(self):
+        self.result(self.install())
+        self.log.write_text("")
+        before = self.installed_files()
+        self._pause_preflight()
+        host, device = self._register()
+        for mode in ("terminate", "closed-pipe"):
+            with self.subTest(mode=mode):
+                pair = self._pair(host, device, "ssh")
+                paused, resume = self.root / "paused", self.root / "continue"
+                paused.unlink(missing_ok=True)
+                resume.unlink(missing_ok=True)
+                with subprocess.Popen(["sh", str(self.installer), str(self.candidate()), "--wait-idle"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      env=self.environment, text=True) as process:
+                    try:
+                        process.stdin.write("ab" * 32 + "\n" + str(self.port) + "\n")
+                        process.stdin.close()
+                        deadline = time.monotonic() + 8
+                        while not paused.exists() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        self.assertTrue(paused.exists())
+                        if mode == "terminate":
+                            process.terminate()
+                        else:
+                            process.stdout.close()
+                        self._assert_traffic(pair)
+                        for sock in pair:
+                            sock.close()
+                        resume.touch()
+                        self.assertEqual(1, process.wait(timeout=7))
+                        if mode == "closed-pipe":
+                            self.assertIn("output channel closed", process.stderr.read())
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                self.assertNotIn("restart", self.log.read_text())
+                self.assertEqual(before, self.installed_files())
+                self.assertFalse((self.root / "state/deployment-pending.json").exists())
 
     def test_signal_during_candidate_health_check_restores_previous_service(self):
         self.result(self.install())

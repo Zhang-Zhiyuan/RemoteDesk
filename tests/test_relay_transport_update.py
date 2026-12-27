@@ -40,6 +40,8 @@ def atomic_write(*args):
 
 def command(*args, **kwargs):
     require_locks()
+    if args[:2] == ("systemctl", "is-active"):
+        return SimpleNamespace(stdout="active\n", returncode=0)
     if args[:2] == ("systemctl", "restart"):
         with (STATE_DIR / "restarts").open("a") as log:
             print(identity(SERVER)[0], file=log)

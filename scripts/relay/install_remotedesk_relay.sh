@@ -99,7 +99,15 @@ if [ -e /etc/remotedesk-relay/.install.lock ] && [ ! -f /etc/remotedesk-relay/.i
 fi
 mkdir -p /etc/remotedesk-relay
 exec 9>/etc/remotedesk-relay/.install.lock
-flock -w 120 9
+flock -w 120 -E 73 9 || {
+    lock_status=$?
+    if [ "$lock_status" -eq 73 ]; then
+        echo "REMOTEDESK_RELAY_LOCKED Another administrator is deploying the relay; retry when it finishes." >&2
+        exit 73
+    fi
+    echo "Cannot acquire the relay installation lock." >&2
+    exit 74
+}
 # The helper is embedded so existing two-file SSH/manual installers keep working.
 # Neither a relay token nor an administrator password is passed in argv.
 exec python3 - "$SERVER_SOURCE" "$RELAY_PORT" "$IDLE_WAIT" 3<<TOKEN_INPUT <<'REMOTEDESK_DEPLOY_PY'
@@ -115,6 +123,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -302,13 +311,41 @@ def status(config, expected):
     raise DeploymentError("Legacy relay directory exceeded its bound.")
 
 
+def service_active():
+    result = command("systemctl", "is-active", SERVICE, check=False)
+    state = result.returncode, result.stdout.strip()
+    if state == (0, "active"):
+        return True
+    if state == (3, "inactive"):
+        return False
+    # A failed query, failed unit or transitional state is not an idle service.
+    raise DeploymentError("Cannot confirm relay service state; check systemctl is-active before retrying.")
+
+
+def service_state():
+    if not UNIT.exists():
+        # A missing local unit can still have a loaded/running counterpart.
+        result = command("systemctl", "show", "-p", "LoadState", "-p", "ActiveState", SERVICE, check=False)
+        if result.returncode in (0, 4) and set(result.stdout.splitlines()) == {"LoadState=not-found", "ActiveState=inactive"}:
+            return False, False
+        raise DeploymentError("Cannot verify an absent relay service; check systemctl show before retrying.")
+    active = service_active()
+    result = command("systemctl", "is-enabled", SERVICE, check=False)
+    state = result.returncode, result.stdout.strip()
+    if state == (0, "enabled"):
+        return active, True
+    if state == (1, "disabled"):
+        return active, False
+    raise DeploymentError("Cannot confirm relay startup mode; check systemctl is-enabled before retrying.")
+
+
 def wait_healthy(config, expected):
     deadline = time.monotonic() + HEALTH_TIMEOUT
     successes = 0
     while True:
         try:
             result = status(config, expected)
-            if command("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0:
+            if service_active():
                 successes += 1
                 if successes >= 2:
                     return result
@@ -361,7 +398,12 @@ WantedBy=multi-user.target
 def restore(snapshot, was_active, was_enabled, old_config, old_identity, restart_attempted):
     # Before activation the old process still owns all live connections.
     if restart_attempted:
-        command("systemctl", "stop", SERVICE, check=False)
+        command("systemctl", "stop", SERVICE)
+        if service_active():
+            raise DeploymentError("Candidate relay is still active; its files were not replaced.")
+        # Disable while the unit still exists, especially on a failed first install.
+        if not was_enabled:
+            command("systemctl", "disable", SERVICE)
     for path, previous in snapshot.items():
         if previous is None:
             regular_file(path)
@@ -374,11 +416,11 @@ def restore(snapshot, was_active, was_enabled, old_config, old_identity, restart
         return
     if was_enabled:
         command("systemctl", "enable", SERVICE)
-    else:
-        command("systemctl", "disable", SERVICE, check=False)
     if was_active:
         command("systemctl", "restart", SERVICE)
         wait_healthy(old_config, old_identity)
+    if service_state() != (was_active, was_enabled):
+        raise DeploymentError("Relay rollback could not verify the previous service state.")
 
 
 def deploy(source, port, proposed_token, idle_wait=0):
@@ -392,18 +434,27 @@ def deploy(source, port, proposed_token, idle_wait=0):
 
 
 def reserve_idle(gate, previous, installed, idle_wait):
-    deadline = time.monotonic() + idle_wait
-    while True:
-        if not previous or not status(previous, installed)["busy"]:
+    deadline = time.monotonic() + idle_wait if idle_wait else None
+    # stdin is already consumed by the request. Detect a closed SSH output
+    # pipe even if the remote shell did not propagate a termination signal.
+    channel = select.poll()
+    channel.register(1, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+    while deadline is None or time.monotonic() < deadline:
+        idle = not previous or not status(previous, installed)["busy"]
+        if channel.poll(0):
+            raise DeploymentError("Deployment output channel closed; upgrade cancelled.")
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if idle:
             try:
                 fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return
             except BlockingIOError:
                 pass
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise DeploymentBusy("Relay has an active/pending session or update download; retry after it finishes.")
-        time.sleep(min(1, remaining))
+        if deadline is None:
+            break
+        time.sleep(max(0, min(1, deadline - time.monotonic())))
+    raise DeploymentBusy("Relay has an active/pending session or update download; retry after it finishes.")
 
 
 def deploy_locked(source, port, proposed_token, gate, idle_wait):
@@ -426,8 +477,7 @@ def deploy_locked(source, port, proposed_token, gate, idle_wait):
     if previous_metadata.get("version") == incoming[0] and previous_metadata.get("sha256") != incoming[1]:
         raise DeploymentError("Relay source differs from the last verified release; use a newer release.")
     previous = read_config() if CONFIG.exists() else None
-    active = command("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0
-    enabled = command("systemctl", "is-enabled", "--quiet", SERVICE, check=False).returncode == 0
+    active, enabled = service_state()
     if active and previous is None:
         raise DeploymentError("Running relay has no readable configuration; refusing to replace it.")
     config = dict(previous or {})

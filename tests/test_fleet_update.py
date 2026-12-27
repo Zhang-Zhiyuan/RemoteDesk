@@ -113,7 +113,9 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             writer = mock.Mock(spec=asyncio.StreamWriter)
             writer.get_extra_info.return_value = None
             await relay.handle_connection(reader, writer)
-            return self.package_reply(writer)[0]["busy"]
+            reply = self.package_reply(writer)[0]
+            self.assertEqual(int(reply["busy"]), reply["activity"]["downloads"])
+            return reply["busy"]
 
         async def download():
             reader, writer = self.package_peer(tickets["linux-python"])

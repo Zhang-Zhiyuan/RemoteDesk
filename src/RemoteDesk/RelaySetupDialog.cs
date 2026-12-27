@@ -7,6 +7,16 @@ internal sealed class RelaySetupDialog : Form
     private readonly TextBox _usernameBox;
     private readonly TextBox _passwordBox;
     private readonly NumericUpDown _relayPortBox;
+    private readonly CheckBox? _waitForIdleBox;
+
+    // ShowDialog hides the whole control tree before the caller reads this choice.
+    internal bool WaitForIdle => _waitForIdleBox is { Enabled: true, Checked: true };
+
+    internal void ClearPassword()
+    {
+        _passwordBox.Clear();
+        _passwordBox.ClearUndo();
+    }
 
     public RelaySetupDialog(RelaySettings settings, bool loginOnly = false)
     {
@@ -29,7 +39,6 @@ internal sealed class RelaySetupDialog : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 8,
             Padding = new Padding(20),
             BackColor = Color.White
         };
@@ -53,22 +62,6 @@ internal sealed class RelaySetupDialog : Form
         AddRow(root, 1, "SSH 端口", _sshPortBox);
         AddRow(root, 2, "管理员账号", _usernameBox);
         AddRow(root, 3, "管理员密码", _passwordBox);
-        if (!loginOnly) AddRow(root, 4, "中继端口", _relayPortBox);
-
-        var note = new Label
-        {
-            AutoSize = true,
-            Dock = DockStyle.Top,
-            ForeColor = Color.FromArgb(71, 85, 105),
-            Text = loginOnly
-                ? "填写服务器 root / 管理员密码，不是设备密钥。登录后自动获取配置，不保存管理员密码，也不更新或重启服务器。\n" +
-                  "之后自动连接；服务器身份变化时会停止登录。"
-                : "通过 SSH 安装或更新中继服务，并放行服务器防火墙；云安全组仍需放行中继 TCP 端口。\n" +
-                  "root / 管理员密码不保存。首次连接记录服务器身份，身份变化时停止部署。",
-            Margin = new Padding(0, 8, 0, 10)
-        };
-        root.Controls.Add(note, 0, 5);
-        root.SetColumnSpan(note, 2);
 
         var showPassword = new CheckBox
         {
@@ -79,14 +72,64 @@ internal sealed class RelaySetupDialog : Form
         };
         showPassword.CheckedChanged += (_, _) =>
             _passwordBox.UseSystemPasswordChar = !showPassword.Checked;
-        root.Controls.Add(showPassword, 1, 6);
+        int row = 4;
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.Controls.Add(showPassword, 1, row++);
+        if (!loginOnly) AddRow(root, row++, "中继端口", _relayPortBox);
+
+        string? server = settings.ServerAddress?.Trim();
+        if (!loginOnly && !string.IsNullOrEmpty(server) &&
+            !string.IsNullOrWhiteSpace(settings.ProtectedAccessToken) &&
+            RelayTls.NormalizeFingerprint(settings.TlsCertificateSha256).Length == 64)
+        {
+            int sshPort = settings.SshPort, relayPort = settings.RelayPort;
+            _waitForIdleBox = new CheckBox
+            {
+                Name = "waitForIdle",
+                Text = "忙时等空闲再更新（最多 2 小时，可取消）\n等待期间请保持 RemoteDesk 运行。",
+                Checked = true,
+                Margin = new Padding(0, 8, 0, 0)
+            };
+            root.Controls.Add(_waitForIdleBox, 0, row++);
+            root.SetColumnSpan(_waitForIdleBox, 2);
+            ResponsiveWindowLayout.ConfigureWrappedCheckBox(_waitForIdleBox);
+            void UpdateAvailability(object? sender, EventArgs args)
+            {
+                // NumericUpDown.Value commits edits. Read Text so checking eligibility
+                // never rewrites a partially typed port or leaves the old one eligible.
+                bool sameServer = string.Equals(_serverBox.Text.Trim(), server, StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(_sshPortBox.Text, out int ssh) && ssh == sshPort
+                    && int.TryParse(_relayPortBox.Text, out int relay) && relay == relayPort;
+                _waitForIdleBox.Enabled = sameServer;
+                _waitForIdleBox.Visible = sameServer;
+            }
+            _serverBox.TextChanged += UpdateAvailability;
+            _sshPortBox.TextChanged += UpdateAvailability;
+            _relayPortBox.TextChanged += UpdateAvailability;
+            UpdateAvailability(null, EventArgs.Empty);
+        }
+
+        var note = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Top,
+            ForeColor = Color.FromArgb(71, 85, 105),
+            Text = loginOnly
+                ? "填写服务器 root / 管理员密码，不是设备密钥。登录后自动获取配置，不保存管理员密码，也不更新或重启服务器。\n" +
+                  "之后自动连接；服务器身份变化时会停止登录。"
+                : "管理员密码仅用于本次部署，不会保存。首次连接会记录服务器身份，身份变化时会停止部署。\n" +
+                  "通过 SSH 安装或更新中继并配置防火墙。请在云安全组放行中继 TCP 端口。",
+            Margin = new Padding(0, 8, 0, 10)
+        };
+        root.Controls.Add(note, 0, row++);
+        root.SetColumnSpan(note, 2);
 
         var actions = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
             FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false,
+            WrapContents = true,
             Margin = new Padding(0, 12, 0, 0)
         };
         var saveButton = new Button
@@ -106,12 +149,12 @@ internal sealed class RelaySetupDialog : Form
         saveButton.Click += (_, _) => ValidateAndAccept();
         actions.Controls.Add(saveButton);
         actions.Controls.Add(cancelButton);
-        root.Controls.Add(actions, 0, 7);
+        root.Controls.Add(actions, 0, row);
         root.SetColumnSpan(actions, 2);
         Controls.Add(root);
         AcceptButton = saveButton;
         CancelButton = cancelButton;
-        ResponsiveWindowLayout.ConfigureDialog(this, new Size(600, 460), new Size(380, 260));
+        ResponsiveWindowLayout.ConfigureDialog(this, new Size(600, _waitForIdleBox is null ? 460 : 510), new Size(380, 260));
     }
 
     public RelayProvisionRequest CreateRequest(

@@ -88,7 +88,7 @@ public sealed partial class MainForm
 
     private async Task LogoutRelayServerAsync()
     {
-        if (_relayOperationInProgress || _viewerActionInProgress || _viewerClient.IsConnected || IsViewerReconnecting()) return;
+        if (_relayDeploymentQueued || _relayOperationInProgress || _viewerActionInProgress || _viewerClient.IsConnected || IsViewerReconnecting()) return;
         if (MessageBox.Show(this, "退出后本机不再通过此服务器上线，设备记录和设备密钥保留。\n再次接入需要服务器管理员密码。\n\n如果服务器重装或身份变化，请先核实，再退出并重新登录。",
             "退出服务器？", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
         RelaySettings previous = _settings.Relay;

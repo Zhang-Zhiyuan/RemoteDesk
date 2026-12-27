@@ -1500,6 +1500,7 @@ public sealed partial class MainForm : Form
         configuration.Controls.Add(_relaySettings, 0, 1);
         configuration.SetColumnSpan(_relaySettings, 2);
         AddSettingRow(configuration, 2, "目标设备密钥", _relayViewerPasswordBox);
+        AddRelayDeploymentNotice(configuration);
         ConfigureWrappedActionRow(configurationActions);
         configuration.ResumeLayout(false);
 
@@ -2548,7 +2549,7 @@ public sealed partial class MainForm : Form
         };
         _tabs.SelectedIndexChanged += async (_, _) =>
         {
-            if (_tabs.SelectedTab == _relayPage)
+            if (_tabs.SelectedTab == _relayPage && !_relayOperationInProgress)
             {
                 await RefreshRelayDevicesAsync(silent: true);
             }
@@ -4047,7 +4048,7 @@ public sealed partial class MainForm : Form
 
     private async Task ConfigureRelayServerAsync(bool loginOnly = false)
     {
-        if (_relayOperationInProgress ||
+        if (_relayOperationInProgress || _relayDeploymentQueued ||
             _viewerActionInProgress || IsViewerReconnecting() || _viewerClient.IsConnected)
         {
             return;
@@ -4064,6 +4065,8 @@ public sealed partial class MainForm : Form
         RelayProvisionRequest unpinnedRequest =
             dialog.CreateRequest(
                 expectedSshHostKeySha256: null);
+        bool queueWhenBusy = !loginOnly && dialog.WaitForIdle;
+        dialog.ClearPassword();
         if (string.Equals(
                 unpinnedRequest.ServerAddress,
                 _settings.Relay.ServerAddress,
@@ -4080,18 +4083,20 @@ public sealed partial class MainForm : Form
                 ExpectedSshHostKeySha256 = expectedFingerprint
             };
         _relayOperationInProgress = true;
-        _relayConfigurationGeneration++;
-        UseWaitCursor = true;
+        _relayDeploymentQueued = queueWhenBusy;
+        _relayDeploymentNotice.Visible = false;
         UpdateRelayActionState();
-        SetRelayStatus(
-            loginOnly ? $"正在登录 {request.ServerAddress}:{request.SshPort}，自动获取中继配置..."
-                : $"正在配置 {request.ServerAddress}。升级前最多等 30 秒让中继空闲，首次安装可能需要几分钟。",
-            MutedTextColor);
+        if (loginOnly)
+            SetRelayStatus($"正在登录 {request.ServerAddress}:{request.SshPort}，自动获取中继配置...", MutedTextColor);
+        else
+            ShowDeploymentNotice(queueWhenBusy ? $"正在检查 {request.ServerAddress}，忙时会等待空闲。"
+                : $"正在配置 {request.ServerAddress}。升级前最多等 30 秒让中继空闲，首次安装可能需要几分钟。");
         try
         {
             RelayProvisionResult result = loginOnly
                 ? await RelayAdminLogin.LoginAsync(request, _relayOperationCancellation.Token)
-                : await _relayProvisioner.ProvisionAsync(request, _relayOperationCancellation.Token);
+                : await _relayProvisioner.ProvisionAsync(request, _relayOperationCancellation.Token,
+                    queueWhenBusy ? CreateDeploymentWait(request) : null);
             if (_isClosing || IsDisposed)
             {
                 return;
@@ -4111,6 +4116,7 @@ public sealed partial class MainForm : Form
                 result.SshHostKeySha256;
             _relayConfigurationGeneration++;
             ClearRelayDeviceDirectory();
+            _relayDeploymentNotice.Visible = false;
             bool settingsSaved = TrySaveSettings();
             UpdateDiscoveredHosts(_lastDiscoveredHosts, silent: true);
             UpdateRelayServerSummary();
@@ -4137,13 +4143,19 @@ public sealed partial class MainForm : Form
         }
         catch (RelayProvisioner.RelayDeploymentBusyException ex)
         {
-            if (!_isClosing && !IsDisposed) SetRelayStatus(ex.Message, MutedTextColor);
+            ShowDeploymentNotice(ex.Message, dismiss: true);
+        }
+        catch (DeploymentWaitCanceledException)
+        {
+            ShowDeploymentNotice("已取消等待，原中继继续运行。", dismiss: true);
         }
         catch (Exception ex) when (
             ex is IOException or InvalidOperationException or TimeoutException or
                 System.Security.Authentication.AuthenticationException or
                 SocketException)
         {
+            if (_isClosing || IsDisposed) return;
+            _relayDeploymentNotice.Visible = false;
             SetRelayStatus(
                 $"配置失败：{ex.Message}",
                 DangerColor);
@@ -4160,9 +4172,9 @@ public sealed partial class MainForm : Form
         finally
         {
             _relayOperationInProgress = false;
+            _relayDeploymentQueued = false;
             if (!_isClosing && !IsDisposed)
             {
-                UseWaitCursor = false;
                 UpdateRelayActionState();
             }
         }
@@ -7080,7 +7092,7 @@ public sealed partial class MainForm : Form
 
         bool configured = IsRelayConfigured();
         _relayConfigureButton.Enabled =
-            !_relayOperationInProgress &&
+            !_relayOperationInProgress && !_relayDeploymentQueued &&
             !_viewerActionInProgress &&
             !IsViewerReconnecting() &&
             !_viewerClient.IsConnected;
@@ -7093,7 +7105,7 @@ public sealed partial class MainForm : Form
             !_relayRefreshInProgress;
         _relayReportAddressButton.Enabled = configured && !_relayOperationInProgress;
         _fleetCheck.Enabled = configured && !_relayOperationInProgress;
-        _relayRenameButton.Enabled = _relayRefreshButton.Enabled && GetSelectedRelayDevice() is not null;
+        _relayRenameButton.Enabled = !_relayDeploymentQueued && _relayRefreshButton.Enabled && GetSelectedRelayDevice() is not null;
         _relayAddressButton.Enabled = _relayRefreshButton.Enabled &&
             !_viewerActionInProgress && !_viewerClient.IsConnected && !IsViewerReconnecting() &&
             GetSelectedRelayDevice() is not null;

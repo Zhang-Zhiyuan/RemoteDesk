@@ -6,7 +6,7 @@ public sealed partial class MainForm
 
     private async Task RenameRelayDeviceAsync()
     {
-        if (_relayOperationInProgress || _relayRefreshInProgress || _isClosing || IsDisposed) return;
+        if (_relayDeploymentQueued || _relayOperationInProgress || _relayRefreshInProgress || _isClosing || IsDisposed) return;
         RelayOnlineDevice? device = GetSelectedRelayDevice();
         if (device is null || !IsRelayConfigured()) return;
         if (!device.CanRename)

@@ -1,6 +1,10 @@
 """SSH routing uses independent service identity and never desktop ownership."""
 import asyncio
+import os
 import socket
+import struct
+import sys
+import tempfile
 import unittest
 import uuid
 import test_relay_server as fixtures
@@ -18,6 +22,11 @@ class RelaySshTests(unittest.IsolatedAsyncioTestCase):
         reader, writer = await self.connect()
         await write_json(writer, dict(version=1, role=role, token=TOKEN, deviceId=device_id))
         return reader, writer
+
+    async def health(self):
+        reader, writer = await self.connect()
+        await write_json(writer, dict(version=1, role="health", token=TOKEN))
+        return await read_json(reader)
 
     async def pair(self, device_id, control, service="ssh"):
         viewer, viewer_writer = await self.request(device_id, "ssh-viewer" if service == "ssh" else "viewer")
@@ -73,10 +82,9 @@ class RelaySshTests(unittest.IsolatedAsyncioTestCase):
         row = (await self.directory())[0]
         self.assertFalse(row["busy"])
         self.assertEqual(1, row["sshSessions"])
-        reader, writer = await self.connect()
-        await write_json(writer, dict(version=1, role="health", token=TOKEN))
-        health = await read_json(reader)
+        health = await self.health()
         self.assertTrue(health["busy"])
+        self.assertEqual({"desktop": 0, "ssh": 1, "pairing": 0, "downloads": 0}, health["activity"])
         self.assertTrue(health["sshTunneling"])
 
     async def test_four_pending_ssh_limit_does_not_block_desktop(self):
@@ -85,12 +93,16 @@ class RelaySshTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(4):
             await self.request(device)
             self.assertEqual("open-ssh", (await read_json(control))["type"])
+        health = await self.health()
+        self.assertTrue(health["busy"])
+        self.assertEqual({"desktop": 0, "ssh": 0, "pairing": 4, "downloads": 0}, health["activity"])
         reader, _ = await self.request(device)
         rejected = await read_json(reader)
         self.assertFalse(rejected["ok"])
         self.assertIn("4", rejected["error"])
         self.assertEqual(4, (await self.directory())[0]["sshSessionLimit"])
         await self.pair(device, control, "desktop")
+        self.assertEqual({"desktop": 1, "ssh": 0, "pairing": 4, "downloads": 0}, (await self.health())["activity"])
 
     async def test_only_positive_integer_capacity_is_negotiated_and_capped(self):
         device = str(uuid.uuid4())
@@ -100,12 +112,49 @@ class RelaySshTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(expected, (await self.directory())[0]["sshSessionLimit"])
 
     async def test_ssh_keepalive_uses_socket_probes_for_idle_clients(self):
-        _, writer = await self.connect()
-        relay.configure_ssh_keepalive(writer)
-        sock = writer.get_extra_info("socket")
-        self.assertEqual(1, sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
-        if hasattr(socket, "TCP_KEEPIDLE"):
-            self.assertEqual(45, sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE))
+        device = str(uuid.uuid4())
+        control, _ = await self.register_host(device, services=["ssh"])
+        _, viewer, _, host = await self.pair(device, control)
+        # Inspect the relay's two accepted sockets, excluding host-control.
+        accepted = {w.get_extra_info("peername"): w for w in self.relay.connections.values()}
+        for client in (viewer, host):
+            sock = accepted[client.get_extra_info("sockname")].get_extra_info("socket")
+            self.assertEqual(1, sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+            if sys.platform == "linux":
+                for name, expected in (("TCP_KEEPIDLE", 45), ("TCP_KEEPINTVL", 15),
+                                       ("TCP_KEEPCNT", 3), ("TCP_USER_TIMEOUT", 90000)):
+                    if hasattr(socket, name):
+                        self.assertEqual(expected, sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, name)), name)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux deployment directory lock")
+    async def test_either_ssh_peer_reset_releases_slot_and_deployment_lock(self):
+        import fcntl
+
+        async def wait_idle():
+            while (await self.health())["busy"]:
+                await asyncio.sleep(.01)
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.relay.deployment_dir = directory
+            gate = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                device = str(uuid.uuid4())
+                control, _ = await self.register_host(device, services=["ssh"], sshSessionLimit=1)
+                for side in ("viewer", "host"):
+                    with self.subTest(side=side):
+                        _, viewer, _, host = await self.pair(device, control)
+                        self.assertTrue((await self.health())["busy"])
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        peer = viewer if side == "viewer" else host
+                        peer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        peer.transport.abort()
+                        await asyncio.wait_for(wait_idle(), 2)
+                        self.assertEqual(0, (await self.directory())[0]["sshSessions"])
+                        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(gate, fcntl.LOCK_UN)
+            finally:
+                os.close(gate)
 
     async def test_wrong_data_service_cannot_pair_then_correct_service_can(self):
         device = str(uuid.uuid4())

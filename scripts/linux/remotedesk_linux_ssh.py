@@ -1006,7 +1006,7 @@ async def stdio_proxy(profile_id):
     loop = asyncio.get_running_loop()
     input_transport = output_transport = None
     tasks = []
-    flush_output = False
+    clean_eof = False
     try:
         incoming = asyncio.StreamReader(limit=65536)
         input_transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(incoming), sys.stdin.buffer)
@@ -1021,28 +1021,26 @@ async def stdio_proxy(profile_id):
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             await task
-        flush_output = True
+        clean_eof = True
     finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if input_transport is not None: input_transport.close()
+        # Both copies have ended. A stalled local stdout must no longer hold
+        # the SSH relay slot (or the LAN route's relay lease).
         try:
-            if output_transport is not None:
-                if flush_output:
-                    output_transport.close()
-                    try:
-                        # drain() only waits above high-water; the final bytes
-                        # can still be buffered below it when relay EOF arrives.
-                        await protocol.closed
-                    except BaseException:
-                        output_transport.abort()
-                        raise
-                else:
-                    # Cancellation/error must not wait for a paused consumer.
-                    output_transport.abort()
+            # drain() can leave bytes below the high-water mark on either
+            # side. A bounded graceful close preserves the final upload.
+            await relay.close_writer(writer, abort=not clean_eof)
+            if output_transport is not None and clean_eof:
+                # Bound only this final flush, never reads from a live shell.
+                output_transport.close()
+                await asyncio.wait_for(protocol.closed, relay.BRIDGE_WRITE_TIMEOUT_SECONDS)
+                output_transport = None
         finally:
-            await relay.close_writer(writer, abort=True)
+            if output_transport is not None:
+                output_transport.abort()
 
 
 if __name__ == "__main__":

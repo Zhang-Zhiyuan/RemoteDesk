@@ -20,7 +20,8 @@ internal sealed class RelayProvisioner
 
     public async Task<RelayProvisionResult> ProvisionAsync(
         RelayProvisionRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<Func<bool>, CancellationToken, Task>? waitUntilIdle = null)
     {
         ValidateRequest(request);
         using var operationTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -119,6 +120,7 @@ internal sealed class RelayProvisioner
             }
 
             using var ssh = new SshClient(connectionInfo);
+            if (waitUntilIdle is not null) ssh.KeepAliveInterval = TimeSpan.FromSeconds(20);
             ssh.HostKeyReceived += ValidateHostKey;
             await ConnectAsync(
                     ssh,
@@ -127,17 +129,15 @@ internal sealed class RelayProvisioner
                 .ConfigureAwait(false);
             bool isRoot = await IsRootAsync(ssh, operationToken)
                 .ConfigureAwait(false);
-            string commandText = BuildInstallCommand(remoteDirectory, isRoot);
-            SshInputCommandResult installCommand =
-                await ExecuteCommandWithInputAsync(
-                    ssh,
-                    commandText,
-                    isRoot ? string.Empty : $"{request.AdminPassword}\n",
-                    operationToken);
+            string commandText = BuildInstallCommand(remoteDirectory, isRoot, waitOnServer: waitUntilIdle is null);
+            SshInputCommandResult installCommand = await ExecuteWhenIdleAsync(
+                token => ExecuteCommandWithInputAsync(ssh, commandText,
+                    isRoot ? string.Empty : $"{request.AdminPassword}\n", token),
+                waitUntilIdle, () => ssh.IsConnected, operationTimeout).ConfigureAwait(false);
             if (installCommand.ExitStatus != 0)
             {
-                if (IsDeploymentBusy(installCommand.ExitStatus, installCommand.Error))
-                    throw new RelayDeploymentBusyException();
+                if (installCommand.ExitStatus == 73 && installCommand.Error.Contains("REMOTEDESK_RELAY_LOCKED", StringComparison.Ordinal))
+                    throw new InvalidOperationException("另一项中继部署尚未结束，请稍后重试。");
                 string error = SanitizeRemoteError(
                     installCommand.Error.Replace(request.AdminPassword, "[已隐藏]", StringComparison.Ordinal));
                 throw new InvalidOperationException(
@@ -202,7 +202,27 @@ internal sealed class RelayProvisioner
         }
     }
 
-    internal static string BuildInstallCommand(string remoteDirectory, bool isRoot)
+    // Only the explicit pre-activation busy result permits another attempt.
+    // During the wait there is no pending remote command or installer lock.
+    internal static async Task<SshInputCommandResult> ExecuteWhenIdleAsync(
+        Func<CancellationToken, Task<SshInputCommandResult>> execute,
+        Func<Func<bool>, CancellationToken, Task>? waitUntilIdle, Func<bool> isConnected,
+        CancellationTokenSource timeout)
+    {
+        while (true)
+        {
+            timeout.Token.ThrowIfCancellationRequested();
+            if (!isConnected()) throw new IOException("管理 SSH 已断开，请重新发起部署。");
+            var result = await execute(timeout.Token).ConfigureAwait(false);
+            if (!IsDeploymentBusy(result.ExitStatus, result.Error)) return result;
+            if (waitUntilIdle is null) throw new RelayDeploymentBusyException();
+            timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            await waitUntilIdle(isConnected, timeout.Token).ConfigureAwait(false);
+            timeout.CancelAfter(TimeSpan.FromMinutes(10));
+        }
+    }
+
+    internal static string BuildInstallCommand(string remoteDirectory, bool isRoot, bool waitOnServer = true)
     {
         const string prefix = "/tmp/remotedesk-relay-";
         if (!remoteDirectory.StartsWith(prefix, StringComparison.Ordinal) ||
@@ -212,7 +232,8 @@ internal sealed class RelayProvisioner
         }
         // sudo receives only its password. The elevated shell reads the installer
         // input separately, also when sudo is configured with NOPASSWD.
-        string shell = $"sh -c 'exec sh {remoteDirectory}/install.sh {remoteDirectory}/server.py --wait-idle < {remoteDirectory}/request'";
+        string wait = waitOnServer ? " --wait-idle" : string.Empty;
+        string shell = $"sh -c 'exec sh {remoteDirectory}/install.sh {remoteDirectory}/server.py{wait} < {remoteDirectory}/request'";
         return isRoot ? shell : $"sudo -k -S -p '' -- {shell}";
     }
 
@@ -459,7 +480,7 @@ internal sealed class RelayProvisioner
         public string ServerSourceSha256 { get; set; } = string.Empty;
     }
 
-    private sealed record SshInputCommandResult(
+    internal sealed record SshInputCommandResult(
         int ExitStatus,
         string Output,
         string Error);

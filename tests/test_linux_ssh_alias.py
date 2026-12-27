@@ -411,6 +411,60 @@ with mock.patch.object(ssh, "load_stdio_profile", return_value=(None, "owned")),
             for stream in (process.stdin, process.stdout, process.stderr):
                 stream.close()
 
+    def test_stdio_input_eof_flushes_upload_and_releases_relay_before_stalled_stdout(self):
+        import fcntl
+        import socket
+        from types import SimpleNamespace
+
+        async def run(input_pipe, input_peer, output_pipe):
+            loop = asyncio.get_running_loop()
+            local, peer = socket.socketpair()
+            local.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            peer.setblocking(False)
+            reader, writer = await asyncio.open_connection(sock=local)
+            writer.transport.set_write_buffer_limits(high=16384, low=4096)
+            payload = b"y" * 16384
+            pipes = SimpleNamespace(stdin=SimpleNamespace(buffer=input_pipe), stdout=SimpleNamespace(buffer=output_pipe))
+
+            async def receive_after_close():
+                while not writer.is_closing():
+                    await asyncio.sleep(.005)
+                data = bytearray()
+                while block := await loop.sock_recv(peer, 16384):
+                    data.extend(block)
+                return data
+
+            with peer, mock.patch.object(ssh, "sys", pipes), mock.patch.object(ssh, "load_stdio_profile", return_value=(None, "owned")), \
+                    mock.patch.object(ssh, "connect_ssh", return_value=(reader, writer)), mock.patch.object(relay, "BRIDGE_WRITE_TIMEOUT_SECONDS", .15):
+                task = asyncio.create_task(ssh.stdio_proxy("owned-profile"))
+                try:
+                    # Buffer both directions below the high-water marks.
+                    await loop.sock_sendall(peer, b"x" * 60000)
+                    await asyncio.wait_for(loop.sock_sendall(input_peer, payload), 1)
+                    # Idle, but not closed. Even the shortened flush deadline
+                    # must not apply before EOF.
+                    await asyncio.sleep(.2)
+                    self.assertFalse(task.done())
+                    self.assertFalse(writer.is_closing())
+                    input_peer.close()
+                    self.assertEqual(payload, await asyncio.wait_for(receive_after_close(), 1))
+                    self.assertFalse(task.done())
+                    done, _ = await asyncio.wait([task], timeout=1)
+                    self.assertIn(task, done)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        task.result()
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        source, peer = socket.socketpair()
+        peer.setblocking(False)
+        paused, sink = os.pipe()
+        with source, peer, source.makefile("rb", buffering=0) as input_pipe, \
+                os.fdopen(paused, "rb", 0) as output_peer, os.fdopen(sink, "wb", 0) as output_pipe:
+            fcntl.fcntl(output_peer, fcntl.F_SETPIPE_SZ, 4096)
+            asyncio.run(run(input_pipe, peer, output_pipe))
+
     def test_stdio_cancellation_is_bounded_when_native_client_never_reads_stdout(self):
         for payload_size in (60000, 200000):
             with self.subTest(payload_size=payload_size):

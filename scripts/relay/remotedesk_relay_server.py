@@ -30,7 +30,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.105"
+RELAY_RELEASE_VERSION = "1.0.106"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -369,6 +369,7 @@ class RelayServer:
         self.connections: dict[asyncio.Task, asyncio.StreamWriter] = {}
         self.deployment_dir = deployment_dir
         self.active_operations = 0
+        self.active_downloads = 0
         self.stopping = False
 
     @contextlib.contextmanager
@@ -463,10 +464,13 @@ class RelayServer:
                                                   "error": "中继正在升级，请稍后重试。"})
                     elif role == "update-package":
                         # After the size header the client expects only package bytes.
+                        self.active_downloads += 1
                         try:
                             await asyncio.wait_for(self.updates.download(writer, hello, reader), 600)
                         except (asyncio.TimeoutError, OSError) as exc:
                             print(f"update download interrupted: {type(exc).__name__}", file=sys.stderr, flush=True)
+                        finally:
+                            self.active_downloads -= 1
                     else:
                         await self.handle_viewer(reader, writer, hello, service="ssh" if role == "ssh-viewer" else "desktop")
             elif role == "update-check" and ("updatePlatform" in hello or "appVersion" in hello):
@@ -486,10 +490,15 @@ class RelayServer:
                 await self.handle_host_data(reader, writer, hello)
             elif role == "health":
                 async with self.state_lock:
-                    busy = bool(self.active_operations or self.pending) or any(
-                        host.active_sessions or host.active_ssh_sessions for host in self.hosts.values())
+                    desktops = sum(host.active_sessions for host in self.hosts.values())
+                    ssh = sum(host.active_ssh_sessions for host in self.hosts.values())
+                    busy = bool(self.active_operations or self.pending or desktops or ssh)
+                    # Pending contains paired sessions too. Expose aggregate
+                    # counts only; the busy flag also covers closing bridges.
+                    activity = {"desktop": desktops, "ssh": ssh, "downloads": self.active_downloads,
+                                "pairing": max(0, len(self.pending) - desktops - ssh)}
                 await write_json(writer, {"ok": True, "serverVersion": RELAY_RELEASE_VERSION,
-                                          "serverSourceSha256": RELAY_SOURCE_SHA256, "busy": busy,
+                                          "serverSourceSha256": RELAY_SOURCE_SHA256, "busy": busy, "activity": activity,
                                           "deploymentGuard": int(self.deployment_dir is not None),
                                           "sshTunneling": True})
             else:

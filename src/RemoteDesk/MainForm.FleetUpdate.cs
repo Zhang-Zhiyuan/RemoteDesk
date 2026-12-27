@@ -16,7 +16,7 @@ public sealed partial class MainForm
         (_hostServer.IsRunning || Volatile.Read(ref _sshHostOptions).IsAvailable) && !_hostServer.HasConnectedClients &&
         !_relayHostConnector.HasActiveBridges && !_viewerClient.IsConnected && !_viewerActionInProgress &&
         !IsViewerReconnecting() && _additionalScreens.Count == 0 && _sshOpening is null &&
-        !_sshTerminals.Any(terminal => terminal.IsActive) && !_relayOperationInProgress;
+        !_sshTerminals.Any(terminal => terminal.IsActive) && !_relayOperationInProgress && !_relayDeploymentQueued;
 
     private async Task HandleFleetOfferAsync(RelayConnectionOptions options, JsonElement offer, CancellationToken token)
     {
