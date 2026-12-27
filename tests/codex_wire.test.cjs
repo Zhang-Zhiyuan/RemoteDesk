@@ -545,3 +545,209 @@ test('reopening a thread distinguishes completed, failed, interrupted and still 
         assert.match(element('status').textContent,expected);
     }
 });
+
+// A successful history refresh must be distinguishable from a second submit.
+function submissionPanel() {
+    const {ctx,element} = loadPanel();
+    const run = script => vm.runInContext(script,ctx);
+    const turns = [];
+    ctx.onSubmit = () => ({turn:{id:'sent',status:'completed'}});
+    ctx.readThread = id => ({thread:{id,status:{type:'idle'}}});
+    ctx.submit = params => {
+        turns.push({thread:params.threadId,text:params.input[0].text});
+        return ctx.onSubmit();
+    };
+    run(`
+        connected = true;
+        document.createDocumentFragment = () => ({append(){}});
+        el('messages').append = () => {};
+        rpc = async (method,params) => {
+            switch (method) {
+                case 'thread/list': case 'thread/turns/list': return {data:[]};
+                case 'thread/read': return readThread(params.threadId);
+                case 'thread/resume': return {thread:{id:params.threadId,status:{type:'idle'}}};
+                case 'thread/start': case 'thread/fork': return {thread:{id:'created',status:{type:'idle'}}};
+                case 'thread/unsubscribe': return {};
+                case 'turn/start': return submit(params);
+                default: throw Error('Unexpected RPC '+method);
+            }
+        };
+    `);
+    function type(text) {
+        element('prompt').value = text;
+        element('prompt').oninput();
+    }
+    return {ctx,element,run,type,turns};
+}
+
+test('an unconfirmed submit stays blocked until a successful history read and an explicit retry', async () => {
+    const {ctx,element,run,type,turns} = submissionPanel();
+    await run("openThread({id:'a'},false)");
+    type('check history first');
+    ctx.onSubmit = () => { throw Error('timeout'); };
+    await run('sendTurn()');
+    run('controls()');
+    assert.equal(element('send').disabled,true);
+    assert.equal(element('prompt').value,'check history first');
+    await run('sendTurn()');
+    assert.equal(turns.length,1);
+
+    ctx.readThread = () => { throw Error('offline'); };
+    await run('openThread(current,false)');
+    assert.equal(element('send').disabled,true);
+    ctx.readThread = id => ({thread:{id,status:{type:'idle'}}});
+    await run('openThread(current,false)');
+    assert.equal(turns.length,1);
+    assert.equal(element('prompt').value,'check history first');
+    assert.equal(element('send').disabled,false);
+    ctx.onSubmit = () => ({turn:{id:'retry',status:'completed'}});
+    await run('sendTurn()');
+    assert.deepEqual(turns,Array(2).fill({thread:'a',text:'check history first'}));
+    assert.equal(element('prompt').value,'');
+});
+
+test('a matching turn/started before a lost reply consumes the draft exactly once', async () => {
+    for (const finishedEarly of [false,true]) {
+        const {ctx,element,run,type,turns} = submissionPanel();
+        await run("openThread({id:'a'},false)");
+        type('already sent');
+        const finish = () => run("receive({method:'turn/completed',params:{threadId:'a',turn:{id:'job',status:'completed'}}})");
+        ctx.onSubmit = () => {
+            run("receive({method:'turn/started',params:{threadId:'a',turn:{id:'job',status:'inProgress'}}})");
+            if (finishedEarly) finish();
+            throw Error('timeout');
+        };
+        await run('sendTurn()');
+        assert.equal(element('prompt').value,'');
+        if (!finishedEarly) {
+            assert.equal(element('stop').hidden,false);
+            assert.equal(element('stop').disabled,false);
+            finish();
+        }
+        assert.equal(element('stop').hidden,true);
+        assert.equal(element('send').disabled,true);
+        await run('sendTurn()');
+        assert.equal(turns.length,1);
+    }
+});
+
+test('explicit parameter rejection permits editing and preserves indentation on retry', async () => {
+    const {ctx,element,run,type,turns} = submissionPanel();
+    await run("openThread({id:'a'},false)");
+    type('  \t\n');
+    await run('sendTurn()');
+    assert.equal(turns.length,0);
+    type('original');
+    ctx.onSubmit = () => { throw Object.assign(Error('invalid params'),{code:-32602}); };
+    await run('sendTurn()');
+    assert.equal(element('prompt').value,'original');
+    assert.equal(element('prompt').disabled,false);
+    assert.equal(element('send').disabled,false);
+    const code = '\n    if valid:\n\tprint("中文")  \n';
+    type(code);
+    ctx.onSubmit = () => ({turn:{id:'retry',status:'completed'}});
+    await run('sendTurn()');
+    assert.deepEqual(turns,[{thread:'a',text:'original'},{thread:'a',text:code}]);
+    assert.equal(element('prompt').value,'');
+});
+
+test('a rejected first turn restores the new-chat or fork source instead of stranding the draft', async () => {
+    for (const fork of [false,true]) {
+        const {ctx,element,run,type,turns} = submissionPanel();
+        if (fork) run("newView({id:'original',status:{type:'active'}},false)");
+        else element('cwd').value = '/work/project';
+        type('unsent');
+        ctx.onSubmit = () => { throw Object.assign(Error('invalid params'),{code:-32602}); };
+        await run(fork ? 'sendTurn(true)' : 'sendTurn()');
+        assert.deepEqual(turns,[{thread:'created',text:'unsent'}]);
+        assert.equal(run('current?.id'),fork ? 'original' : undefined);
+        assert.equal(element('prompt').value,'unsent');
+        assert.equal(element('prompt').disabled,false);
+        if (!fork) {
+            assert.equal(element('cwdRow').hidden,false);
+            assert.equal(element('cwd').value,'/work/project');
+        }
+        run('stopFollowing()');
+    }
+});
+
+test('a successful fork consumes the restored draft only in its source thread', async () => {
+    const {run,type,turns,element} = submissionPanel();
+    run("const source = {id:'a',status:{type:'active'}}; newView(source,false)");
+    type('fork this');
+    run("newView({id:'b'},false)");
+    type('other draft');
+    run('newView(source,false)');
+    assert.equal(element('prompt').value,'fork this');
+    await run('sendTurn(true)');
+    assert.deepEqual(turns,[{thread:'created',text:'fork this'}]);
+    run('newView(source,false)');
+    assert.equal(element('prompt').value,'');
+    run("newView({id:'b'},false)");
+    assert.equal(element('prompt').value,'other draft');
+});
+
+test('a failed history read does not turn an ordinary conversation into an archive on refresh', async () => {
+    const {ctx,run,element,type} = submissionPanel();
+    ctx.readThread = () => { throw Error('offline'); };
+    await run("openThread({id:'a'},false)");
+    assert.equal(element('send').disabled,true);
+    ctx.readThread = id => ({thread:{id,status:{type:'idle'}}});
+    element('refresh').onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    type('can continue');
+    assert.equal(element('prompt').disabled,false);
+    assert.equal(element('send').disabled,false);
+    await run("openThread({id:'archived'},true)");
+    assert.equal(element('prompt').disabled,true);
+});
+
+test('local filtering matches project and preview across pages, back clears it before closing history', async () => {
+    const {ctx,element,sent}=loadPanel(true);
+    await vm.runInContext(`
+        function fixture() {
+            return {dataset:{},children:[],setAttribute(){},
+                get childElementCount(){ return this.children.length; },
+                append(...children){this.children.push(...children);},
+                replaceChildren(fragment){this.children = fragment?.children || [];}
+            };
+        }
+        document.createElement = document.createDocumentFragment = fixture;
+        Object.assign(el('threads'),fixture(),{append(fragment){this.children.push(...fragment.children);}});
+        rpc = async (_,p) => p.cursor ?
+            {data:[{id:'one'},{id:'two',name:'测试',preview:'Deploy now',cwd:'/tools/RemoteDesk'}]} :
+            {data:[{id:'one',name:'deploy',cwd:'/other'}],nextCursor:'more'};
+        showHistory(true);
+        listThreads()
+    `,ctx);
+    const filter = element('threadFilter'), rail = element('threads');
+    filter.value = 'remoteDESK   deploy';
+    filter.oninput();
+    assert.equal(rail.children[0].hidden,true);
+    assert.match(element('moreThreads').textContent,/继续查找/);
+    await vm.runInContext('listThreads(true)',ctx);
+    assert.deepEqual(Array.from(rail.children,b=>b.hidden),[true,false]);
+    assert.equal(element('moreThreads').hidden,true);
+    assert.ok(ctx.window.codexBack());
+    assert.equal(filter.value,'');
+    assert.equal(rail.children[0].hidden,false);
+    assert.equal(element('history').hidden,false);
+    assert.ok(ctx.window.codexBack());
+    assert.equal(element('history').hidden,true);
+    assert.deepEqual(sent,[]);
+});
+
+test('refresh preserves older messages, pagination and scroll position and leaves drafts readable offline', async () => {
+    const {run,type,element}=submissionPanel();
+    await run("openThread({id:'a'},false)");
+    type('unsent');
+    Object.assign(element('transcript'),{scrollTop:39,scrollHeight:600,clientHeight:100});
+    await run("turnCursor='older'; rows.set('history',{}); openThread(current,false)");
+    assert.equal(run("rows.has('history') && turnCursor"),'older');
+    assert.equal(element('transcript').scrollTop,39);
+    run('stopClient()');
+    assert.equal(element('prompt').disabled,false);
+    assert.equal(element('prompt').readOnly,true);
+    assert.equal(element('prompt').value,'unsent');
+    assert.equal(element('send').disabled,true);
+});

@@ -43,9 +43,11 @@ aside {
 }
 .rail-head { justify-content: space-between; margin-bottom: .75rem; }
 #newChat,#moreThreads { width: 100%; }
-.archived { color: var(--sub); min-height: 2.75rem; cursor: pointer; margin: .3rem 0; font-size: .9rem; }
+#threadFilter { width: 100%; margin-top: .7rem; min-height: 2.55rem; }
+.archived { color: var(--sub); min-height: 2.6rem; cursor: pointer; margin-top: .2rem; font-size: .9rem; }
 .archived input { accent-color: var(--accent); width: 1rem; height: 1rem; }
-#listStatus,#status { color: var(--sub); font-size: .875rem; overflow-wrap: anywhere; }
+#listStatus,#filterStatus,#status { color: var(--sub); font-size: .875rem; overflow-wrap: anywhere; }
+#filterStatus:not(:empty) { margin: .2rem 0 .6rem; }
 nav button {
     display: block; width: 100%; margin: .25rem 0; text-align: left;
     border-color: transparent; background: transparent; padding: .65rem; overflow-wrap: anywhere;
@@ -53,6 +55,8 @@ nav button {
 nav button[aria-current=true] { background: var(--selected); color: var(--accent); }
 nav span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 nav small { display: block; color: var(--sub); font-size: .8rem; margin-top: .25rem; }
+nav time { float: right; margin: .3rem 0 0 .5rem; color: var(--sub); font-size: .78rem; font-variant-numeric: tabular-nums; }
+nav span b { color: var(--accent); font-size: .83rem; font-weight: 600; }
 #chat { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 #threadInfo { border-bottom: 1px solid var(--line); overflow: auto; max-height: 38%; flex-shrink: 0; }
 summary {
@@ -72,7 +76,9 @@ summary::after {
 #welcome h2 { font-size: 1.25rem; }
 #welcome p { font-size: .9rem; color: var(--sub); }
 #older { display: block; margin: 0 auto .6rem; }
-.feedback { display: flex; align-items: center; justify-content: space-between; gap: .3rem; }
+.feedback { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem; }
+#status { flex: 1 1 8rem; }
+#retryRead { color: var(--accent); font-size: .9rem; }
 #jump { flex: none; min-height: 1.65rem; color: var(--accent); font-size: .85rem; border: none; padding: .2rem .3rem; }
 article { margin: 0 0 1.35rem; min-width: 0; }
 article:last-child { margin-bottom: 0; }
@@ -161,6 +167,9 @@ article.user { background: var(--bubble); border-radius: .9rem; padding: .6rem .
 #cwdRow,.actions label { color: var(--sub); font-size: .85rem; }
 #cwd { flex: 1; min-width: 0; }
 textarea { width: 100%; resize: vertical; min-height: 2.9rem; }
+@supports (field-sizing: content) {
+    textarea { field-sizing: content; min-height: 4rem; max-height: min(10rem, 24dvh); }
+}
 .actions { display: grid; align-items: end; gap: .65rem; grid-template-columns: minmax(0,1fr) minmax(0,.65fr) auto; }
 .actions[data-speed=true] { grid-template-columns: minmax(0,1fr) minmax(6rem,.6fr) minmax(7rem,.6fr) auto; }
 .actions label { display: grid; gap: .25rem; }

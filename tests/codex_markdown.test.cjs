@@ -9,9 +9,9 @@ const scripts = ['markdown-it.min.js', 'images.js', 'markdown.js'].map(name =>
 
 // Only model the node operations used by the renderer. Record every src write,
 // including temporary nodes that disappear before the first paint.
-function panel(android = false) {
+function panel(android = false, extra = {}) {
     const sources = [], copies = [];
-    const textNode = value => ({nodeType:3, textContent:String(value)});
+    const textNode = value => ({nodeType:3, textContent:String(value), appendData(delta){this.textContent += delta;}});
     class Element {
         constructor(tag) {
             this.tagName = tag.toUpperCase();
@@ -25,6 +25,7 @@ function panel(android = false) {
             };
         }
         get children() { return this.childNodes.filter(node => node.nodeType === 1); }
+        get isConnected() { return this === body || !!this.parentElement?.isConnected; }
         get lastChild() { return this.childNodes.at(-1) || null; }
         get firstElementChild() { return this.children[0] || null; }
         get lastElementChild() { return this.children.at(-1) || null; }
@@ -66,6 +67,10 @@ function panel(android = false) {
                 ...(child.tagName === tag.toUpperCase() ? [child] : []), ...child.all(tag)
             ]);
         }
+        querySelectorAll(selector) {
+            assert.equal(selector, 'code[data-language]');
+            return this.all('code').filter(code => code.dataset.language);
+        }
     }
     const document = {
         createElement: tag => new Element(tag),
@@ -73,7 +78,7 @@ function panel(android = false) {
         createTextNode: textNode
     };
     const navigator = {clipboard:{async writeText(text) { copies.push(text); }}};
-    const ctx = vm.createContext({document, atob, URL, navigator, setTimeout(){}, clearTimeout(){}},
+    const ctx = vm.createContext({document, atob, URL, navigator, setTimeout(){}, clearTimeout(){}, ...extra},
         {codeGeneration:{strings:false, wasm:false}});
     vm.runInContext('this.window = this; this.self = this;', ctx);
     if (android) ctx.RemoteCodex = {};
@@ -157,6 +162,17 @@ test('Android copies a link on demand without navigating away from the panel', a
     assert.deepEqual(copies, [url]);
 });
 
+test('Chinese punctuation stays outside copied links while Chinese host, path and query survive', async () => {
+    const {body, render, copies} = panel(true);
+    const url = 'https://example.test/文档?q=测试#结论';
+    const explicit = 'https://例子.测试/中文';
+    render('文档：' + url + '，另见 [说明](' + explicit + ')。');
+    const links = body.all('a');
+    assert.deepEqual(links.map(link => link.textContent), [url, '说明']);
+    for (const link of links) await link.onclick({preventDefault(){}});
+    assert.deepEqual(copies, [new URL(url).href, new URL(explicit).href]);
+});
+
 test('a Markdown file name does not turn into an external site', () => {
     const {body, render} = panel();
     render('Review README.md and https://example.org/changes');
@@ -191,6 +207,8 @@ test('the offline syntax worker preserves code without interpreting HTML or unkn
         context.onmessage({data:{language,source:'example'}});
         assert.equal(response.length,0);
     }
+    context.onmessage({data:{language:'js', source:'const text = ' + 'a'.repeat(32768)}});
+    assert.equal(response.length, 0);
 });
 
 test('remote and local image paths display alt text without loading, only embedded raster data renders', () => {
@@ -229,6 +247,100 @@ test('streaming preserves a leading table and its scroll position while replacin
     assert.equal(body.children.length, 2);
     assert.doesNotMatch(body.textContent, /旧段落/);
     assert.equal(body.all('strong')[0].textContent, '完成');
+});
+
+test('a long streaming fence keeps the scroller, final newline and copy action through a split closing fence', async () => {
+    const {body, render, copies} = panel();
+    const prefix = '# 示例\n\n~~~js\n';
+    let code = 'const title = "你好";\n'.repeat(6000) + 'end';
+    render(prefix + code);
+    const pre = body.all('pre')[0], button = body.all('button')[0];
+    pre.scrollLeft = 173;
+    render(prefix + (code += '\n'));
+    await button.onclick();
+    assert.equal(copies[0], code);
+    for (let i = 0; i < 12; i++) render(prefix + (code += 'const row' + i + ' = 42;\n'));
+    render(prefix + code + '~~');
+    render(prefix + code + '~~~\n\n**完成**');
+    assert.equal(body.all('pre')[0], pre);
+    assert.equal(pre.scrollLeft, 173);
+    assert.equal(pre.textContent, code);
+    assert.equal(body.all('strong')[0].textContent, '完成');
+    await button.onclick();
+    assert.equal(copies[1], code);
+});
+
+test('streaming and fresh parsing agree on indented fences, whitespace, CRLF and closing markers', () => {
+    for (const prefix of ['~~~js\n', '  ~~~js\n', '~~~js\r\n']) {
+        const live = panel(), fresh = panel();
+        let text = prefix;
+        for (const delta of ['    ', 'a', '\r', '\n', '\t', ' b', '\n', '~~', '~', '\n', '后续文字']) {
+            text += delta;
+            live.render(text);
+            fresh.render('');
+            fresh.render(text);
+            assert.equal(live.body.textContent, fresh.body.textContent, JSON.stringify(text));
+        }
+    }
+});
+
+test('a large leading code block keeps copy controls without relaxing the limit for a large Markdown tail', async () => {
+    const {body, render, copies} = panel();
+    const prefix = '```txt\n';
+    const code = '日志记录内容\n'.repeat(40000);
+    render(prefix + code.slice(0, 200000));
+    const pre = body.all('pre')[0];
+    render(prefix + code);
+    render(prefix + code + '```\n\n**完成**');
+    assert.equal(body.all('pre')[0], pre);
+    assert.equal(body.all('strong')[0].textContent, '完成');
+    await body.all('button')[0].onclick();
+    assert.equal(copies[0], code);
+    const oversized = prefix + 'ok\n  ````\r\n' + '- 一行\n'.repeat(60000);
+    render(oversized);
+    assert.equal(body.firstElementChild.className, 'plainText');
+    assert.equal(body.textContent, oversized);
+});
+
+test('an older highlighting response cannot erase streamed code or overwrite what is copied', async () => {
+    let worker, observer;
+    const timers = new Set();
+    const {body, render, copies} = panel(false, {
+        el:() => ({}), getSelection:() => null,
+        setTimeout(callback){ timers.add(callback); return callback; },
+        clearTimeout(callback){ timers.delete(callback); },
+        Worker:class {
+            constructor(){ worker = this; }
+            postMessage(request){ this.source = request.source; }
+        },
+        IntersectionObserver:class {
+            constructor(callback){ observer = this; this.callback = callback; }
+            observe(target){ this.target = target; }
+            unobserve(){}
+            reveal(){ this.callback([{target:this.target, isIntersecting:true}]); }
+        }
+    });
+    render('~~~js\nconst');
+    observer.reveal();
+    assert.equal(worker.source, 'const');
+    render('~~~js\nconst n');
+    render('~~~js\nconst n =');
+    render('~~~js\nconst n = 1;');
+    observer.reveal();
+    worker.onmessage({data:[['keyword','const']]});
+    assert.equal(body.all('code')[0].textContent, 'const n = 1;');
+    assert.equal(worker.source, 'const');
+    assert.equal(timers.size, 1);
+    const [resume] = timers;
+    timers.clear();
+    resume();
+    observer.reveal();
+    assert.equal(worker.source, 'const n = 1;');
+    worker.onmessage({data:[['keyword','const'],['',' n = 1;']]});
+    assert.equal(body.all('code')[0].all('span')[0].textContent, 'const');
+    render('~~~js\nconst n = 1;\n');
+    await body.all('button')[0].onclick();
+    assert.deepEqual(copies, ['const n = 1;\n']);
 });
 
 test('reference definitions above an otherwise unchanged list update and clear its links', () => {

@@ -10,12 +10,14 @@ const colors = new Set(['comment','string','keyword','boolean','number','functio
     'builtin','operator','attr-name','attr-value','property','tag','deleted','inserted','variable']);
 
 function colorize(language, source) {
+    if (typeof source !== 'string' || !source.length || source.length > 32768) return [];
     const id = aliases.get(language) || language;
     if (!Object.prototype.hasOwnProperty.call(Prism.languages,id)) return [];
     const grammar = Prism.languages[id];
     if (!grammar || typeof grammar !== 'object') return [];
     const parts = [];
     function collect(value, color = '') {
+        if (parts.length > 1800) return;
         if (typeof value === 'string') {
             const previous = parts[parts.length - 1];
             if (previous && previous[0] === color) previous[1] += value;

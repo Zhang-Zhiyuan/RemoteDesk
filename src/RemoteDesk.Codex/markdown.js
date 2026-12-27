@@ -63,7 +63,7 @@ function highlightNext() {
         if (entry.isConnected) { code = entry; break; }
     }
     if (!code) return;
-    const source = code.textContent;
+    const source = code.mdSource;
     try {
         if (!codeWorker) codeWorker = new Worker('syntax-worker.js');
     } catch { codeDisabled = true; codeQueue.clear(); return; }
@@ -88,7 +88,9 @@ function highlightNext() {
     };
     worker.onmessage = ({data}) => {
         try {
-            if (!code.isConnected || !data.length || data.map(p => p[1]).join('') !== source) return;
+            // A stream may have appended more code while the worker was busy.
+            if (!code.isConnected || code.mdSource !== source || !data.length ||
+                data.map(p => p[1]).join('') !== source) return;
             if (window.getSelection()?.containsNode(code,true)) return;
             const fragment = document.createDocumentFragment();
             for (const [color, value] of data) fragment.append(color ? mdElement('span','syntax-' + color,value) : value);
@@ -98,18 +100,49 @@ function highlightNext() {
     worker.postMessage({language:code.dataset.language,source});
 }
 
-function observeCode(code, lang) {
-    if (codeDisabled || typeof Worker === 'undefined' || typeof IntersectionObserver === 'undefined' ||
-        !lang || !code.textContent || code.textContent.length > 32768) return;
+function cancelHighlight(code) {
+    codeObserver?.unobserve(code);
+    codeQueue.delete(code);
+    clearTimeout(code.colorTimer);
+    code.colorTimer = 0;
+}
+
+function observeCode(code, lang, defer = false) {
+    if (codeDisabled || typeof Worker === 'undefined' || typeof IntersectionObserver === 'undefined' || !lang) return;
+    if (defer) cancelHighlight(code);
+    if (!code.mdSource || code.mdSource.length > 32768) return;
     code.dataset.language = lang.toLowerCase();
+    // Don't tokenize and repaint thousands of spans for every streamed chunk.
+    if (defer) {
+        code.colorTimer = setTimeout(() => {
+            code.colorTimer = 0;
+            if (code.isConnected) observeCode(code, lang);
+        }, 250);
+        return;
+    }
     codeObserver ??= new IntersectionObserver(entries => {
-        for (const entry of entries) if (entry.isIntersecting) {
+        for (const entry of entries) if (entry.isIntersecting && !entry.target.colorTimer && entry.target.mdSource.length <= 32768) {
             codeObserver.unobserve(entry.target);
             codeQueue.add(entry.target);
         }
         highlightNext();
     }, {root:el('transcript'), rootMargin:'160px'});
     codeObserver.observe(code);
+}
+
+function updateCode(frame, source, delta) {
+    const code = frame.codeNode;
+    const previous = code.mdSource;
+    if (previous === source) return;
+    // Keep the scroller, selection, copy button and previously highlighted spans
+    // in place. A closing fence can also remove a partial delimiter.
+    if (delta !== undefined || source.startsWith(previous)) {
+        delta ??= source.slice(previous.length);
+        if (code.lastChild?.nodeType === 3) code.lastChild.appendData(delta);
+        else code.append(delta);
+    } else code.textContent = source;
+    code.mdSource = source;
+    observeCode(code, frame.language, true);
 }
 
 function codeFrame(token) {
@@ -119,11 +152,15 @@ function codeFrame(token) {
     const pre = mdElement('pre');
     const code = mdElement('code','',token.content);
     const title = /^[a-z0-9+#._-]{1,30}$/i.test(lang) ? lang : '代码';
-    bar.append(mdElement('span','',title), copyControl('复制代码', () => code.textContent));
+    frame.codeNode = code;
+    frame.language = title === '代码' ? '' : lang;
+    frame.info = token.info;
+    code.mdSource = token.content;
+    bar.append(mdElement('span','',title), copyControl('复制代码', () => code.mdSource));
     pre.tabIndex = 0;
     pre.append(code);
     frame.append(bar, pre);
-    if (title !== '代码') observeCode(code,lang);
+    observeCode(code,frame.language);
     return frame;
 }
 
@@ -226,12 +263,38 @@ function appendMarkdown(container, tokens, task = false) {
     }
 }
 
+const markdownLimit = 262144;
+const largeFenceLimit = 1048576;
+const simpleFence = /^(?:```|~~~)[a-z0-9+#._-]{0,30}[ \t]*\r?\n/i;
+function boundedMarkdown(text) {
+    if (text.length <= markdownLimit) return true;
+    // A leading code fence is one text node. Keep the normal DOM limit for
+    // anything that could follow its first possible closing delimiter.
+    if (text.length <= largeFenceLimit && simpleFence.test(text)) {
+        const end = text.search(text[0] === '~' ? /[\r\n] {0,3}~{3,}[ \t]*(?:[\r\n]|$)/ :
+            /[\r\n] {0,3}`{3,}[ \t]*(?:[\r\n]|$)/);
+        if (end < 0 || text.length - end <= markdownLimit) return true;
+    }
+    return text.replace(/data:image\/[a-z]+;base64,[a-z0-9+/=]+/gi,'').length <= markdownLimit;
+}
+
 function renderMarkdown(body, text) {
     if (body.mdSource === text) return;
     try {
+        // Only a plain, unindented, unclosed top-level fence can take this
+        // path. Let the parser handle possible closing marks and normalization.
+        const open = body.mdOpenFence;
+        if (open && text.length <= open.limit && text.startsWith(body.mdSource)) {
+            const delta = text.slice(body.mdSource.length);
+            if (!delta.includes(open.mark) && !/[\r\0]|[ \t]$/.test(delta)) {
+                updateCode(open.frame, open.frame.codeNode.mdSource + delta, delta);
+                body.mdSource = text;
+                return;
+            }
+        }
+        body.mdOpenFence = null;
         // Keep exceptionally large logs readable without building a huge DOM.
-        if (text.length > 262144 && text.replace(/data:image\/[a-z]+;base64,[a-z0-9+/=]+/gi,'').length > 262144)
-            throw Error('Large plain text');
+        if (!boundedMarkdown(text)) throw Error('Large plain text');
         const env = {};
         const tokens = parseConversation(text, env);
         const lines = text.split(/\r\n?|\n/);
@@ -240,6 +303,25 @@ function renderMarkdown(body, text) {
         let common = 0;
         for (let i = 0; i < tokens.length;) {
             const token = tokens[i];
+            if (token.type === 'fence' || token.type === 'code_block') {
+                let frame = common === blocks.length && previous[common];
+                if (frame?.codeNode && frame.info === token.info) {
+                    updateCode(frame, token.content);
+                    common++;
+                } else {
+                    frame = codeFrame(token);
+                    fragment.append(frame);
+                }
+                blocks.push(frame);
+                if (token.type === 'fence' && i === tokens.length - 1 && token.map &&
+                    token.map[0] + 1 < lines.length && lines[token.map[0]].startsWith(token.markup) &&
+                    !text.endsWith('\r') && lines.slice(token.map[0] + 1).join('\n') === token.content) {
+                    const limit = i === 0 && simpleFence.test(text) ? largeFenceLimit : markdownLimit;
+                    body.mdOpenFence = {frame, mark:token.markup[0], limit};
+                }
+                i++;
+                continue;
+            }
             let end = i + 1;
             while (end < tokens.length && tokens[end].level > 0) end++;
             if (token.nesting === 1) end++;
@@ -252,16 +334,17 @@ function renderMarkdown(body, text) {
             i = end;
         }
         while (body.childNodes.length > common) {
-            if (codeObserver) for (const code of body.lastChild.querySelectorAll('code[data-language]'))
-                codeObserver.unobserve(code);
+            if (codeObserver) for (const code of body.lastChild.querySelectorAll('code[data-language]')) cancelHighlight(code);
             body.lastChild.remove();
         }
         body.append(fragment);
         body.mdBlocks = blocks;
     } catch {
         // A single malformed item must never terminate the SSH event loop.
+        if (codeObserver) for (const code of body.querySelectorAll('code[data-language]')) cancelHighlight(code);
         body.replaceChildren(mdElement('div','plainText',text));
         body.mdBlocks = null;
+        body.mdOpenFence = null;
     }
     body.mdSource = text;
 }
