@@ -31,6 +31,7 @@ final class AndroidRelayPanel extends LinearLayout {
     private final Button advancedButton;
     private Runnable backStateChanged = () -> {};
     private final LinearLayout directoryActions, localOptions;
+    private final LinearLayout updateRow;
     private final TextView status, hostStatus, serverSummary, updateStatus;
     private final AndroidRelayPanelStatus panelStatus = new AndroidRelayPanelStatus();
     private final EditText server, sshPort, adminUser, adminPassword;
@@ -48,6 +49,11 @@ final class AndroidRelayPanel extends LinearLayout {
     private boolean busy;
     private boolean nameDialogOpen;
     private AlertDialog nameDialog;
+    private AlertDialog fleetDialog;
+    private TextView fleetDevices, fleetNote;
+    private AndroidRelayNetworkSelector.Dial fleetNotification;
+    private static final String FLEET_HINT = "每 5 秒刷新。设备空闲后按本机设置安装，安卓可能需要确认。";
+    private boolean fleetReadFailed;
     private volatile int epoch;
     private long lastRefresh;
     private List<AndroidRelay.Device> displayedDevices = java.util.Collections.emptyList();
@@ -61,7 +67,8 @@ final class AndroidRelayPanel extends LinearLayout {
             if (!hostText.contentEquals(hostStatus.getText())) hostStatus.setText(hostText);
             refreshUpdateUi();
             AndroidFleetUpdate.showForegroundAction(getContext(), saved);
-            if (content.getVisibility() == VISIBLE && System.currentTimeMillis() - lastRefresh > 15000) refresh();
+            if (content.getVisibility() == VISIBLE && System.currentTimeMillis() - lastRefresh >
+                (fleetDialog != null ? 5000 : 15000)) refresh();
             ui.postDelayed(this, 1000);
         }
     };
@@ -149,7 +156,14 @@ final class AndroidRelayPanel extends LinearLayout {
         refresh.setOnClickListener(view -> refresh());
         directoryActions = AndroidUiTheme.actionRow(context, refresh, installUpdate);
         content.addView(directoryActions, layout());
-        content.addView(updateStatus, layout());
+        updateRow = new LinearLayout(context);
+        updateRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        updateRow.addView(updateStatus, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        Button fleet = button("更新中心", false);
+        AndroidUiTheme.styleInlineAction(context, fleet, false);
+        fleet.setOnClickListener(view -> showFleetCenter());
+        updateRow.addView(fleet, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        content.addView(updateRow, layout());
         content.addView(status, layout());
         Button report = button("立即上报本机 IP", false);
         report.setOnClickListener(view -> {
@@ -200,7 +214,7 @@ final class AndroidRelayPanel extends LinearLayout {
         saveButton.setText(configured ? "验证并保存" : "登录服务器");
         clearButton.setVisibility(configured ? VISIBLE : GONE);
         directoryActions.setVisibility(configured ? VISIBLE : GONE);
-        updateStatus.setVisibility(configured ? VISIBLE : GONE);
+        updateRow.setVisibility(configured ? VISIBLE : GONE);
         localOptions.setVisibility(configured ? VISIBLE : GONE);
         publish.setEnabled(!setupBusy);
         setAdvanced(false);
@@ -245,6 +259,89 @@ final class AndroidRelayPanel extends LinearLayout {
         String label = AndroidFleetUpdate.hasConfirmation() ? "继续安装新版" : "检查并更新";
         if (!label.contentEquals(installUpdate.getText())) installUpdate.setText(label);
         installUpdate.setEnabled(saved != null && !AndroidFleetUpdate.manualRunning());
+    }
+
+    private void showFleetCenter() {
+        if (saved == null || closed || !active || fleetDialog != null) return;
+        Context context = getContext();
+        ScrollView scroll = new ScrollView(context);
+        LinearLayout panel = new LinearLayout(context);
+        panel.setOrientation(VERTICAL);
+        int pad = AndroidDisplay.dp(context, 20);
+        panel.setPadding(pad, pad / 2, pad, 0);
+        scroll.addView(panel);
+        Button refreshList = button("刷新状态", false);
+        Button notify = button("通知检查更新", true);
+        panel.addView(AndroidUiTheme.actionRow(context, refreshList, notify), layout());
+        fleetReadFailed = false;
+        fleetNote = AndroidUiTheme.createSectionSubtitle(context, FLEET_HINT);
+        panel.addView(fleetNote, layout());
+        fleetDevices = AndroidUiTheme.createSectionSubtitle(context, "正在读取在线设备…");
+        fleetDevices.setTextIsSelectable(true);
+        panel.addView(fleetDevices, layout());
+        AlertDialog dialog = new AlertDialog.Builder(context).setTitle("更新中心").setView(scroll)
+            .setNegativeButton("关闭", null).create();
+        fleetDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (fleetDialog != dialog) return;
+            if (fleetNotification != null) fleetNotification.close();
+            fleetNotification = null;
+            fleetDialog = null;
+            fleetNote = fleetDevices = null;
+        });
+        refreshList.setOnClickListener(view -> refresh());
+        notify.setOnClickListener(view -> {
+            if (closed || saved == null || fleetNotification != null) return;
+            fleetReadFailed = false;
+            AndroidRelay.Options options = saved;
+            AndroidRelayNetworkSelector.Dial dial = new AndroidRelayNetworkSelector.Dial();
+            fleetNotification = dial;
+            notify.setEnabled(false);
+            fleetNote.setText("正在通知在线设备…");
+            worker.execute(() -> {
+                int count = -1;
+                try (dial) { count = AndroidFleetUpdate.notifyUpdates(context, options, dial); }
+                catch (Exception ignored) { }
+                final int notified = count;
+                ui.post(() -> {
+                    if (closed || !active || fleetDialog != dialog || saved != options) return;
+                    fleetNotification = null;
+                    fleetReadFailed = false;
+                    notify.setEnabled(true);
+                    fleetNote.setText(notified < 0 ? "通知失败，请检查中继连接和版本。" :
+                        "已通知 " + notified + " 台可升级设备。忙碌设备将在空闲后检查。");
+                    refresh();
+                });
+            });
+        });
+        dialog.show();
+        refresh();
+    }
+
+    private void showUpdateRows(List<AndroidRelay.Device> online) {
+        if (fleetDevices == null) return;
+        if (online == null) {
+            fleetReadFailed = true;
+            fleetNote.setText("读取失败，列表可能已过期。请检查中继连接。");
+            return;
+        }
+        if (fleetReadFailed) {
+            fleetReadFailed = false;
+            fleetNote.setText(FLEET_HINT);
+        }
+        fleetDialog.setTitle("更新中心 · 在线 " + online.size() + " 台");
+        android.text.SpannableStringBuilder text = new android.text.SpannableStringBuilder();
+        if (online.isEmpty()) text.append("暂无在线设备。");
+        for (AndroidRelay.Device device : online) {
+            if (text.length() > 0) text.append("\n\n");
+            int start = text.length();
+            text.append(device.name).append(" · ").append(device.platform);
+            if (device.deviceId.equals(saved.deviceId)) text.append("（本机）");
+            text.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), start, text.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            text.append("\n").append(device.updateText);
+        }
+        if (!text.toString().contentEquals(fleetDevices.getText())) fleetDevices.setText(text);
     }
 
     private void updatePublish(boolean enabled) {
@@ -510,6 +607,7 @@ final class AndroidRelayPanel extends LinearLayout {
                 directoryRequest = null;
                 if (closed || !active || nameDialogOpen || deviceMenu != null) return;
                 if (epoch != generation) { refresh(); return; }
+                showUpdateRows(online);
                 if (online == null) {
                     if (safeIdentityError != null) setStatus(safeIdentityError);
                     else setStatus(devices.getChildCount() == 0 ? getContext().getString(R.string.relay_directory_failed)
@@ -725,6 +823,7 @@ final class AndroidRelayPanel extends LinearLayout {
         else {
             if (deviceMenu != null) deviceMenu.dismiss();
             if (nameDialog != null) nameDialog.dismiss();
+            if (fleetDialog != null) fleetDialog.dismiss();
             closePendingOperation();
             if (setupBusy) { setSetupBusy(false); setStatus("配置已暂停，原配置未更改；可重新保存连接。"); }
         }

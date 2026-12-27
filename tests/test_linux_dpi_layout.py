@@ -6,6 +6,7 @@ from pathlib import Path
 import queue
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -81,6 +82,40 @@ class RealServerDpiLayoutTests(unittest.TestCase):
             window.lift()
             self.settle()
             ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).save(folder / f"{name}.png")
+
+    def test_update_center_distinguishes_refresh_from_notify_and_handles_long_status(self):
+        ui = self.ui
+        ui.closing = False
+        ui.relay_options = mock.Mock(device_id="device")
+        devices = [dict(machineName="测试设备", platform="Windows", deviceId="device",
+                        updateColumns=("1.0.101", "1.0.102", "已暂缓 · 正在控制其他设备"))]
+        with mock.patch.object(app.relay, "list_devices", return_value=devices) as listing, \
+                mock.patch.object(app.relay, "notify_updates", return_value=1) as notify:
+            ui._show_fleet_center()
+            window = ui.fleet_center
+            table = next(child for child in self.descendants(window) if isinstance(child, app.ttk.Treeview))
+            controls = {child.cget("text"): child for child in self.descendants(window) if isinstance(child, app.ttk.Button)}
+            def wait_for_refresh():
+                until = time.monotonic() + 3
+                while controls["刷新状态"].instate(["disabled"]) and time.monotonic() < until:
+                    self.settle()
+                    time.sleep(0.01)
+                self.assertFalse(controls["刷新状态"].instate(["disabled"]))
+            wait_for_refresh()
+            notify.assert_not_called()
+            listing.assert_called_once_with(ui.relay_options, updates=True)
+            self.assertEqual("测试设备（本机）", table.item("device", "text"))
+            self.assertEqual(devices[0]["updateColumns"][-1], table.item("device", "values")[-1])
+            window.geometry("580x440+0+0")
+            self.settle()
+            for button in controls.values():
+                self.assert_control_fits(button, window)
+            self.assertGreater(table.winfo_height(), 1)
+            controls["通知设备检查更新"].invoke()
+            wait_for_refresh()
+            notify.assert_called_once_with(ui.relay_options)
+            self.evidence("update-center", window)
+            window.destroy()
 
     def test_main_pages_header_actions_and_relay_scrolling_at_server_dpi(self):
         with tempfile.TemporaryDirectory() as config, mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": config}), \

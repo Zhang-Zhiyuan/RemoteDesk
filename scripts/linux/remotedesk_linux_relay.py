@@ -791,8 +791,43 @@ async def hello(reader, writer, options, role, **fields):
     return response
 
 
-async def list_devices_async(options):
-    return await _relay_deadline(_list_devices_pages(options))
+async def list_devices_async(options, *, updates=False):
+    return await _relay_deadline(_list_devices_pages(options, updates=updates))
+
+
+def update_columns(item):
+    """Only fixed messages and bounded, numeric fields belong in the update UI."""
+    state = item.get("updateStatus")
+    state = state if isinstance(state, dict) else {}
+    stage, percent = state.get("stage"), state.get("percent")
+    labels = {
+        "current": "已是最新", "available": "有新版 · 等待设备上报", "unpublished": "中继暂无此平台的更新包",
+        "unsupported": "当前安装方式不支持自动更新", "disabled": "自动更新已关闭", "viewing": "已暂缓 · 正在控制其他设备",
+        "hosting": "已暂缓 · 正在被控", "ssh": "已暂缓 · SSH 会话中", "busy": "已暂缓 · 设备忙碌",
+        "download": "下载中", "verify": "正在校验", "install": "安装中 · 等待重新上线",
+        "approval": "等待本机确认安装", "network": "下载中断 · 稍后重试", "invalid": "签名或更新包校验失败",
+        "retry": "上次安装未完成 · 等待重试", "space": "存储空间不足", "failed": "更新失败 · 请检查设备日志",
+    }
+    display = labels.get(stage if isinstance(stage, str) else "", "中继未提供更新状态")
+    if stage == "download" and type(percent) is int and 0 <= percent <= 100:
+        display += f" {percent}%"
+    def version(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", value) else "—"
+    return version(item.get("appVersion")), version(state.get("target")), display
+
+
+def notify_updates(options):
+    async def request():
+        reader, writer = await connect_tls(options)
+        try:
+            reply = await hello(reader, writer, options, "update-check")
+            count = reply.get("notified")
+            if type(count) is not int or not 0 <= count <= 512:
+                raise ValueError("中继未确认更新请求。")
+            return count
+        finally:
+            await close_writer(writer)
+    return asyncio.run(_relay_deadline(request()))
 
 
 NAMING_UNAVAILABLE = "此中继服务器尚不支持共享命名，请先更新服务器，再刷新在线列表。"
@@ -869,11 +904,11 @@ def ssh_destinations(item, parent):
     return [{"id": i, "name": n} for i, n in targets.items()]
 
 
-async def _list_devices_pages(options):
+async def _list_devices_pages(options, *, updates=False):
     options = options.validate()
     result, seen, offset = [], set(), 0
     for _ in range(32):
-        response = await _directory_page(options, offset)
+        response = await _directory_page(options, offset, updates=True) if updates else await _directory_page(options, offset)
         devices = response.get("devices")
         if not isinstance(devices, list) or len(devices) > 512:
             raise ValueError("中转在线列表无效。")
@@ -892,6 +927,7 @@ async def _list_devices_pages(options):
             offered = item.get("services", ["desktop"])
             services = [name for name in ("desktop", "ssh") if isinstance(offered, list) and name in offered]
             result.append(dict(deviceId=device_id, machineName=str(item.get("machineName", "未命名设备"))[:120],
+                               **({"updateColumns": update_columns(item)} if updates else {}),
                                platform=str(item.get("platform", "未知"))[:40], busy=item.get("busy") is True,
                                sharedName=str(item.get("sharedName", ""))[:80],
                                originalMachineName=str(item.get("originalMachineName", item.get("machineName", "")))[:120],
@@ -914,16 +950,16 @@ async def _list_devices_pages(options):
     raise ValueError("中转目录分页过多。")
 
 
-async def _directory_page(options, offset):
+async def _directory_page(options, offset, *, updates=False):
     reader, writer = await connect_tls(options)
     try:
-        return await hello(reader, writer, options, "directory", pageSize=16, offset=offset, sshTargets=True)
+        return await hello(reader, writer, options, "directory", pageSize=16, offset=offset, sshTargets=True, updateStatus=updates)
     finally:
         await close_writer(writer)
 
 
-def list_devices(options):
-    return asyncio.run(list_devices_async(options))
+def list_devices(options, *, updates=False):
+    return asyncio.run(list_devices_async(options, updates=updates))
 
 
 async def bridge(first, second):
@@ -1004,6 +1040,8 @@ class RelayHostConnector:
                  *, ssh_enabled=False, ssh_port=22, device_key="", desktop_enabled=True, update_offer=None):
         self.options = options.validate()
         self.update_offer = update_offer
+        self.update_report = None
+        self.last_update_report = 0.0
         self.local_port = int(local_port)
         if not 1 <= self.local_port <= 65535:
             raise ValueError("本机被控端口无效。")
@@ -1061,10 +1099,23 @@ class RelayHostConnector:
         except RuntimeError:
             return False
 
+    def report_update(self, ticket, stage, percent=None):
+        target = ticket.get("version")
+        if not isinstance(target, str) or not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", target):
+            return
+        current = dict(stage=stage, target=target, percent=percent)
+        previous, self.update_report = self.update_report, current
+        now = time.monotonic()
+        if previous != current and (not previous or previous["stage"] != stage or now - self.last_update_report >= 3):
+            self.last_update_report = now
+            self.request_address_refresh()
+
     def _address_report(self):
         services = self._services()
         report = normalize_address_report(dict(directAddresses=local_direct_addresses() if "desktop" in services else [],
                                               directPort=self.local_port if "desktop" in services else 0))
+        if self.update_report:
+            report["updateStatus"] = self.update_report
         return dict(report, services=services)
 
     def _status(self, value):

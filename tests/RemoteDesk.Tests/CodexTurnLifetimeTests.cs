@@ -41,6 +41,21 @@ public sealed class CodexTurnLifetimeTests
     }
 
     [Fact]
+    public void CompletingOneThreadDoesNotDropOtherRunningTurns()
+    {
+        var state = new CodexTurnLifetime();
+        Start(state);
+        state.Sending(JsonSerializer.SerializeToElement(
+            new { method = "turn/start", id = 5, @params = new { threadId = "background" } }));
+        Send(state, new { id = 5, result = new { turn = new { id = "ours", status = "inProgress" } } });
+        Confirm(state);
+        Complete(state, "ours");
+        Assert.True(state.KeepAlive(TimeSpan.FromMinutes(10)));
+        Send(state, new { method = "turn/completed", @params = new { threadId = "background", turn = new { id = "ours" } } });
+        Assert.False(state.KeepAlive(TimeSpan.Zero));
+    }
+
+    [Fact]
     public void FailureEarlyCompletionOrRemoteSupervisionCannotLeakSsh()
     {
         var state = new CodexTurnLifetime();

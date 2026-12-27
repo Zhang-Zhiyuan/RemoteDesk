@@ -58,6 +58,21 @@ nav small { display: block; color: var(--sub); font-size: .8rem; margin-top: .25
 nav time { float: right; margin: .3rem 0 0 .5rem; color: var(--sub); font-size: .78rem; font-variant-numeric: tabular-nums; }
 nav span b { color: var(--accent); font-size: .83rem; font-weight: 600; }
 #chat { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#taskStrip {
+    display: flex; align-items: center; gap: .45rem; flex: none;
+    padding: .35rem .7rem; background: var(--pane); border-bottom: 1px solid var(--line);
+    overflow-x: auto; scrollbar-width: thin; overscroll-behavior-inline: contain;
+}
+#taskStrip button {
+    flex: none; padding: .3rem .65rem; min-height: 2.35rem; max-width: min(17rem,80vw);
+    font-size: .85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#taskStrip b { margin-right: .4rem; color: var(--accent); }
+#taskStrip [data-attention=true] { border-color: var(--accent); background: var(--selected); }
+@media (max-height:480px) {
+    #taskStrip { padding-block: .15rem; }
+    #taskStrip button { min-height: 1.95rem; padding-block: .15rem; }
+}
 #threadInfo { border-bottom: 1px solid var(--line); overflow: auto; max-height: 38%; flex-shrink: 0; }
 summary {
     display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center;
@@ -166,6 +181,16 @@ article.user { background: var(--bubble); border-radius: .9rem; padding: .6rem .
 }
 #cwdRow,.actions label { color: var(--sub); font-size: .85rem; }
 #cwd { flex: 1; min-width: 0; }
+.draftLine { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .45rem; align-items: center; }
+#attach { font-size: .9rem; color: var(--accent); white-space: nowrap; padding-inline: .5rem; }
+#pendingImages { display: grid; grid-template-columns: repeat(4, minmax(0, 4.5rem)); gap: .5rem; padding: .15rem; }
+.draftImage { position: relative; }
+.draftImage button { display: block; width: 100%; padding: 0; }
+.draftImage img { width: 100%; height: 3.6rem; display: block; border-radius: .5rem; object-fit: contain; }
+.draftImage .discard { position: absolute; top: -2px; right: -2px; border-radius: 50%; width: 1.8rem; min-height: 1.8rem;
+    background: #192d46; color: white; line-height: 1; }
+#uploadNote { font-size: .85rem; overflow-wrap: anywhere; color: var(--sub); }
+#compose[data-drop=true] { outline: 2px dashed var(--accent); outline-offset: -3px; background: var(--selected); }
 textarea { width: 100%; resize: vertical; min-height: 2.9rem; }
 @supports (field-sizing: content) {
     textarea { field-sizing: content; min-height: 4rem; max-height: min(10rem, 24dvh); }

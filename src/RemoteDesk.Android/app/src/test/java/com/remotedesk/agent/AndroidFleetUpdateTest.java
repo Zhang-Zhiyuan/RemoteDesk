@@ -12,6 +12,18 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public final class AndroidFleetUpdateTest {
+    @Test public void updateCenterShowsProgressAndNeverEchoesUntrustedStatusText() throws Exception {
+        JSONObject info = new JSONObject().put("stage", "download").put("target", "1.0.102").put("percent", 71);
+        JSONObject device = new JSONObject().put("appVersion", "1.0.101").put("updateStatus", info);
+        assertEquals("当前 1.0.101  ·  中继 1.0.102\n下载中 71%", AndroidFleetUpdate.describeDevice(device));
+        info.put("percent", -1);
+        assertTrue(AndroidFleetUpdate.describeDevice(device).endsWith("下载中"));
+        info.put("stage", "viewing");
+        assertTrue(AndroidFleetUpdate.describeDevice(device).endsWith("正在控制其他设备"));
+        info.put("stage", "untrusted").put("target", "unknown");
+        assertEquals("当前 1.0.101\n中继未提供更新状态", AndroidFleetUpdate.describeDevice(device));
+    }
+
     @Test public void manualCheckComparesNumericVersionsAndRejectsMalformedAnnouncements() {
         assertTrue(AndroidFleetUpdate.compareVersions("1.10.0", "1.9.999") > 0);
         assertTrue(AndroidFleetUpdate.compareVersions("1.0.9", "1.0.76") < 0);

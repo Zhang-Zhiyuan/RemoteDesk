@@ -9,9 +9,14 @@ internal sealed class CodexTurnLifetime
     private readonly object sync = new();
     private readonly MemoryStream line = new();
     private bool protectedRemote, skip;
-    private string? thread, turn;
-    private long? request;
-    private readonly HashSet<string> completed = new();
+    private sealed class Submission(string thread)
+    {
+        internal readonly string Thread = thread;
+        internal string? Turn;
+        internal bool Pending = true;
+        internal readonly HashSet<string> Completed = new();
+    }
+    private readonly Dictionary<long, Submission> submissions = new();
 
     internal void Sending(JsonElement msg)
     {
@@ -20,16 +25,15 @@ internal sealed class CodexTurnLifetime
             !msg.GetProperty("params").TryGetProperty("threadId", out var t) || t.ValueKind != JsonValueKind.String) return;
         lock (sync)
         {
-            if (protectedRemote || thread != null) return;
-            thread = t.GetString();
-            request = seq;
+            if (!protectedRemote && t.GetString() is { Length: > 0 } thread)
+                submissions.TryAdd(seq, new Submission(thread));
         }
     }
 
     internal bool KeepAlive(TimeSpan detached)
     {
         lock (sync)
-            return thread != null && detached < (turn == null ? TimeSpan.FromSeconds(15) : TimeSpan.FromHours(6));
+            return submissions.Values.Any(s => detached < (s.Turn == null ? TimeSpan.FromSeconds(15) : TimeSpan.FromHours(6)));
     }
 
     // Single reader. Only buffer small control lines. Large images/deltas
@@ -55,8 +59,8 @@ internal sealed class CodexTurnLifetime
     {
         lock (sync)
         {
-            if (data.Span.SequenceEqual("RD-CODEX-STDIO/2\r"u8)) { protectedRemote = true; return; }
-            if (thread == null) return;
+            if (data.Span.SequenceEqual("RD-CODEX-STDIO/2\r"u8)) { protectedRemote = true; submissions.Clear(); return; }
+            if (submissions.Count == 0) return;
             try
             {
                 using var doc = JsonDocument.Parse(data);
@@ -66,32 +70,36 @@ internal sealed class CodexTurnLifetime
                 {
                     if (method.ValueKind != JsonValueKind.String ||
                         !msg.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object ||
-                        !p.TryGetProperty("threadId", out var t) || t.ValueKind != JsonValueKind.String || !t.ValueEquals(thread) ||
+                        !p.TryGetProperty("threadId", out var t) || t.ValueKind != JsonValueKind.String ||
                         !p.TryGetProperty("turn", out var value) || value.ValueKind != JsonValueKind.Object ||
                         !value.TryGetProperty("id", out var key) || key.ValueKind != JsonValueKind.String) return;
-                    if (method.ValueEquals("turn/started") && !completed.Contains(key.GetString()!)) turn ??= key.GetString();
-                    if (method.ValueEquals("turn/completed"))
+                    if (!method.ValueEquals("turn/started") && !method.ValueEquals("turn/completed")) return;
+                    foreach (var (seq, state) in submissions)
                     {
-                        if (turn != null && key.ValueEquals(turn)) End();
-                        else if (request.HasValue && completed.Count < 64) completed.Add(key.GetString()!);
+                        if (!t.ValueEquals(state.Thread)) continue;
+                        if (method.ValueEquals("turn/started"))
+                        {
+                            if (!state.Completed.Contains(key.GetString()!)) state.Turn ??= key.GetString();
+                        }
+                        else if (state.Turn != null && key.ValueEquals(state.Turn)) submissions.Remove(seq);
+                        else if (state.Pending && state.Completed.Count < 64) state.Completed.Add(key.GetString()!);
                     }
                 }
-                else if (request.HasValue && msg.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number &&
-                    id.TryGetInt64(out var seq) && seq == request)
+                else if (msg.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number &&
+                    id.TryGetInt64(out var seq) && submissions.TryGetValue(seq, out var state) && state.Pending)
                 {
-                    request = null;
-                    if (msg.TryGetProperty("error", out _)) { End(); return; }
+                    state.Pending = false;
+                    if (msg.TryGetProperty("error", out _)) { submissions.Remove(seq); return; }
                     if (!msg.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object ||
                         !result.TryGetProperty("turn", out var value) || value.ValueKind != JsonValueKind.Object ||
                         !value.TryGetProperty("id", out var key) || key.ValueKind != JsonValueKind.String) return;
-                    if (completed.Contains(key.GetString()!) || (value.TryGetProperty("status", out var status) &&
-                        status.ValueKind == JsonValueKind.String && status.GetString() is "completed" or "failed" or "interrupted")) End();
-                    else turn = key.GetString();
+                    if (state.Completed.Contains(key.GetString()!) || (value.TryGetProperty("status", out var status) &&
+                        status.ValueKind == JsonValueKind.String && status.GetString() is "completed" or "failed" or "interrupted")) submissions.Remove(seq);
+                    else state.Turn = key.GetString();
                 }
             }
             catch (JsonException) { /* Not a control line. */ }
         }
     }
 
-    private void End() { thread = turn = null; request = null; completed.Clear(); }
 }

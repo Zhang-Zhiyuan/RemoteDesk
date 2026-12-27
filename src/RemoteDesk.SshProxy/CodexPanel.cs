@@ -17,7 +17,7 @@ namespace RemoteDesk;
 
 internal static class CodexPanel
 {
-    private const int MaxRequest = 256 * 1024;
+    private const int MaxRequest = CodexUpload.MaxControl;
     private const string UnknownSystemCommand = "codex -c thread_unload_delay_secs=1 app-server";
     private static byte[] Asset(string name)
     {
@@ -73,7 +73,8 @@ internal static class CodexPanel
         var start = new ProcessStartInfo(SshTerminalLauncher.ExecutablePath) { UseShellExecute = false,
             RedirectStandardInput = true, RedirectStandardOutput = true };
         string[] options = ["-T", "-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes",
-            "-o", "ForwardAgent=no", "-o", "ConnectTimeout=20", ..route, RemoteCommand(args[^1])];
+            "-o", "ForwardAgent=no", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=2", ..route, RemoteCommand(args[^1])];
         foreach (string argument in options) start.ArgumentList.Add(argument);
         return ServeAsync(start, label, url => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }), stop);
     }
@@ -82,24 +83,29 @@ internal static class CodexPanel
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory });
         builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(k => { k.AddServerHeader = false; k.Limits.MaxRequestBodySize = MaxRequest; k.Listen(IPAddress.Loopback, 0); });
+        builder.WebHost.ConfigureKestrel(k => { k.AddServerHeader = false; k.Limits.MaxRequestBodySize = CodexUpload.MaxTurn; k.Listen(IPAddress.Loopback, 0); });
         await using var app = builder.Build();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
         using var writer = new SemaphoreSlim(1);
-        using var ssh = new Process { StartInfo = start };
+        using var poller = new SemaphoreSlim(1);
+        Process ssh = null!;
+        Task reader = Task.CompletedTask;
         string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        string key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
-        string accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+        string accept = "", previousAccept = "";
+        bool retryable = false, initialized = false, retryOptionsSet = false;
+        long lastSequence = -1;
+        byte[]? lastBatch = null;
         byte[] bearer = Encoding.ASCII.GetBytes("Bearer " + token);
-        string authority = "", origin = "", reason = "远端 Codex 已退出。请确认目标系统账号已安装 Codex 并已登录。";
-        var frames = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(8) { FullMode = BoundedChannelFullMode.Wait });
+        string authority = "", origin = "", reason = ExitMessage(0);
+        Channel<byte[]> frames = null!;
         long lastSeen = Environment.TickCount64;
+        long endedAt = 0;
         int opened = 0;
         var turns = new CodexTurnLifetime();
         var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool stdio = start.ArgumentList.LastOrDefault() == UnknownSystemCommand;
         bool knownStdio = stdio;
-        if (knownStdio) frames.Writer.TryWrite("RD-CODEX-STDIO/1\r\n"u8.ToArray());
+        bool MatchesSession(string session) => session == accept || (session.Length == 0 && previousAccept.Length == 0);
         app.Run(async context =>
         {
             var req = context.Request;
@@ -129,7 +135,8 @@ internal static class CodexPanel
             { res.StatusCode = 403; return; }
             if (!req.HasJsonContentType()) { res.StatusCode = 415; return; }
             if (detached.Task.IsCompleted) { res.StatusCode = 410; return; }
-            if (req.ContentLength is not (> 0 and <= MaxRequest)) { res.StatusCode = 413; return; }
+            if (req.ContentLength is not (> 0 and <= CodexUpload.MaxTurn) || (path != "/api/send" && req.ContentLength > MaxRequest))
+            { res.StatusCode = 413; return; }
             Interlocked.Exchange(ref lastSeen, Environment.TickCount64);
             res.ContentType = "application/json; charset=utf-8";
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, context.RequestAborted);
@@ -144,26 +151,65 @@ internal static class CodexPanel
                     return;
                 }
                 if (Volatile.Read(ref opened) == 0) { res.StatusCode = 409; return; }
+                var msg = incoming.RootElement;
+                string session = req.Headers["X-RemoteDesk-Session"].ToString();
+                if (path == "/api/reconnect")
+                {
+                    if (msg.ValueKind != JsonValueKind.Object || !msg.TryGetProperty("accept", out var challenge) ||
+                        challenge.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(challenge.GetString()))
+                    { res.StatusCode = 400; return; }
+                    // Replace an exited process only after the final event was consumed.
+                    // The previous nonce can retry a dropped reconnect response until the first poll.
+                    await poller.WaitAsync(ct);
+                    try
+                    {
+                        await writer.WaitAsync(ct);
+                        try
+                        {
+                            if (detached.Task.IsCompleted) { res.StatusCode = 410; return; }
+                            if (challenge.GetString() == accept)
+                            {
+                                if (!retryable || !frames.Reader.Completion.IsCompleted) { res.StatusCode = 409; return; }
+                                await reader;
+                                try { await StartSession(); }
+                                catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception)
+                                { res.StatusCode = 503; return; }
+                            }
+                            else if (challenge.GetString() != previousAccept || lastSequence >= 0)
+                            { res.StatusCode = 409; return; }
+                        }
+                        finally { writer.Release(); }
+                        await JsonSerializer.SerializeAsync(res.Body, new { label, accept }, cancellationToken: ct);
+                    }
+                    finally { poller.Release(); }
+                    return;
+                }
                 if (path == "/api/events")
                 {
-                    // A killed browser cannot run pagehide. This event stream
-                    // has a single reader and cannot recover a lost batch.
-                    using var aborted = context.RequestAborted.Register(() => detached.TrySetResult());
-                    using var poll = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    poll.CancelAfter(TimeSpan.FromSeconds(15));
-                    try { await frames.Reader.WaitToReadAsync(poll.Token); }
-                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
-                    using var packet = new MemoryStream();
-                    using (var json = new Utf8JsonWriter(packet))
+                    if (msg.ValueKind != JsonValueKind.Object) { res.StatusCode = 400; return; }
+                    bool numbered = msg.TryGetProperty("sequence", out var number);
+                    long sequence = -1;
+                    if (numbered && (number.ValueKind != JsonValueKind.Number || !number.TryGetInt64(out sequence) ||
+                        sequence is < 0 or > 9007199254740991)) { res.StatusCode = 409; return; }
+                    if (!MatchesSession(session)) { res.StatusCode = 409; return; }
+                    using var aborted = numbered ? default : context.RequestAborted.Register(() => detached.TrySetResult());
+                    byte[] batch;
+                    await poller.WaitAsync(ct);
+                    try
                     {
-                        json.WriteStartObject(); json.WriteStartArray("wire");
-                        int bytes = 0;
-                        while (bytes < MaxRequest && frames.Reader.TryRead(out var frame))
-                        { json.WriteBase64StringValue(frame); bytes += frame.Length; }
-                        json.WriteEndArray(); json.WriteBoolean("closed", frames.Reader.Completion.IsCompleted);
-                        json.WriteString("error", reason); json.WriteEndObject();
+                        if (!MatchesSession(session)) { res.StatusCode = 409; return; }
+                        if (numbered && sequence == lastSequence && lastBatch != null) batch = lastBatch;
+                        else
+                        {
+                            if (numbered ? sequence != lastSequence + 1 : lastSequence >= 0)
+                            { res.StatusCode = 409; return; }
+                            batch = await ReadBatch(ct);
+                            // Keep one response until its successor acknowledges it. Never replay a send.
+                            if (numbered) { lastSequence = sequence; lastBatch = batch; }
+                        }
                     }
-                    await res.Body.WriteAsync(packet.GetBuffer().AsMemory(0, (int)packet.Length), ct);
+                    finally { poller.Release(); }
+                    await res.Body.WriteAsync(batch, ct);
                     return;
                 }
                 if (path == "/api/close")
@@ -172,9 +218,8 @@ internal static class CodexPanel
                     finally { detached.TrySetResult(); }
                     return;
                 }
-                var msg = incoming.RootElement;
                 byte[] outgoing;
-                if (path == "/api/send" && Allowed(msg))
+                if (path == "/api/send" && Allowed(msg, req.ContentLength.Value))
                     outgoing = Volatile.Read(ref stdio) ? [.. JsonSerializer.SerializeToUtf8Bytes(msg), (byte)'\n']
                         : ClientFrame(1, Encoding.UTF8.GetBytes(msg.GetRawText()));
                 else if (path == "/api/pong" && !Volatile.Read(ref stdio) && msg.ValueKind == JsonValueKind.String &&
@@ -185,6 +230,9 @@ internal static class CodexPanel
                 try
                 {
                     if (detached.Task.IsCompleted) { res.StatusCode = 410; return; }
+                    if (!MatchesSession(session)) { res.StatusCode = 409; return; }
+                    if (path == "/api/send" && msg.TryGetProperty("method", out var method) && method.GetString() == "initialized")
+                        Volatile.Write(ref initialized, true);
                     if (Volatile.Read(ref stdio)) turns.Sending(msg);
                     await ssh.StandardInput.BaseStream.WriteAsync(outgoing, lifetime.Token);
                     await ssh.StandardInput.BaseStream.FlushAsync(lifetime.Token);
@@ -196,14 +244,35 @@ internal static class CodexPanel
             catch (IOException) when (!res.HasStarted)
             {
                 res.StatusCode = 410;
-                await JsonSerializer.SerializeAsync(res.Body, new { error = ssh.HasExited ? ExitMessage(ssh.ExitCode) : reason }, cancellationToken: ct);
+                await JsonSerializer.SerializeAsync(res.Body, new { error = reason }, cancellationToken: ct);
             }
         });
         await app.StartAsync(stop);
         var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!;
         origin = addresses.Addresses.Single();
         authority = new Uri(origin).Authority;
-        ssh.Start();
+        async Task<byte[]> ReadBatch(CancellationToken ct)
+        {
+            using var poll = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            poll.CancelAfter(TimeSpan.FromSeconds(15));
+            try { await frames.Reader.WaitToReadAsync(poll.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            using var packet = new MemoryStream();
+            using (var json = new Utf8JsonWriter(packet))
+            {
+                json.WriteStartObject(); json.WriteStartArray("wire");
+                int bytes = 0;
+                while (bytes < 256 * 1024 && frames.Reader.TryRead(out var frame))
+                { json.WriteBase64StringValue(frame); bytes += frame.Length; }
+                json.WriteEndArray();
+                bool closed = frames.Reader.Completion.IsCompleted;
+                json.WriteBoolean("closed", closed);
+                json.WriteBoolean("retryable", closed && retryable);
+                json.WriteString("error", reason);
+                json.WriteEndObject();
+            }
+            return packet.ToArray();
+        }
         async Task ReadFrames()
         {
             try
@@ -229,17 +298,51 @@ internal static class CodexPanel
                 }
                 using var exitWait = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 exitWait.CancelAfter(TimeSpan.FromSeconds(1));
-                try { await ssh.WaitForExitAsync(exitWait.Token); reason = ExitMessage(ssh.ExitCode); }
+                try
+                {
+                    await ssh.WaitForExitAsync(exitWait.Token);
+                    reason = ExitMessage(ssh.ExitCode);
+                    retryable = ssh.ExitCode is not (78 or 127) && (Volatile.Read(ref initialized) || previousAccept.Length > 0);
+                }
                 catch (OperationCanceledException) when (exitWait.IsCancellationRequested) { }
             }
             catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException)
             { reason = "SSH 输出不符合 Codex 协议或单条消息过大。请核对目标系统和 Codex 版本。"; }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-            finally { frames.Writer.TryComplete(); }
+            finally
+            {
+                Interlocked.Exchange(ref endedAt, Environment.TickCount64);
+                frames.Writer.TryComplete();
+            }
         }
-        var reader = ReadFrames();
-        try
+        async Task StartSession()
         {
+            if (accept.Length > 0 && !retryOptionsSet &&
+                Path.GetFileNameWithoutExtension(start.FileName).Equals("ssh", StringComparison.OrdinalIgnoreCase))
+            {
+                // Only use authentication already available to OpenSSH. Never
+                // prompt or accept a changed host identity on a background retry.
+                start.ArgumentList.Insert(0, "-oBatchMode=yes");
+                start.ArgumentList.Insert(0, "-oStrictHostKeyChecking=yes");
+                retryOptionsSet = true;
+            }
+            lifetime.Token.ThrowIfCancellationRequested();
+            var next = Process.Start(start) ?? throw new IOException("无法启动 SSH。");
+            ssh?.Dispose();
+            ssh = next;
+            previousAccept = accept;
+            string key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
+            accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+            lastBatch = null;
+            lastSequence = -1;
+            Interlocked.Exchange(ref endedAt, 0);
+            initialized = retryable = false;
+            reason = ExitMessage(0);
+            turns = new CodexTurnLifetime();
+            frames = Channel.CreateBounded<byte[]>(8);
+            stdio = knownStdio;
+            if (knownStdio) frames.Writer.TryWrite("RD-CODEX-STDIO/1\r\n"u8.ToArray());
+            reader = ReadFrames();
             var handshake = Encoding.ASCII.GetBytes($"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n");
             try
             {
@@ -250,12 +353,18 @@ internal static class CodexPanel
                 }
             }
             catch (IOException) { /* ReadFrames reports the SSH exit reason to the panel. */ }
+        }
+        try
+        {
+            await StartSession();
             Console.Error.WriteLine("Codex 会话已打开。首次连接时，请在此窗口核对 SSH 主机指纹或登录。");
             open(origin + "/#" + token);
             while (!lifetime.IsCancellationRequested && !detached.Task.IsCompleted)
             {
                 long idle = Environment.TickCount64 - Interlocked.Read(ref lastSeen);
-                if (idle > 180000 || (reader.IsCompleted && Volatile.Read(ref opened) != 0 && idle > 3000)) break;
+                long finished = Interlocked.Read(ref endedAt);
+                if (idle > 180000 || (finished != 0 && Volatile.Read(ref opened) != 0 &&
+                    (retryable ? Environment.TickCount64 - finished > 120000 : idle > 3000))) break;
                 await Task.WhenAny(detached.Task, Task.Delay(500, lifetime.Token));
             }
             detached.TrySetResult();
@@ -273,9 +382,13 @@ internal static class CodexPanel
         finally
         {
             lifetime.Cancel();
-            if (!ssh.HasExited) ssh.Kill(entireProcessTree: true);
-            await reader;
+            if (ssh != null)
+            {
+                if (!ssh.HasExited) ssh.Kill(entireProcessTree: true);
+                await reader;
+            }
             await app.StopAsync();
+            ssh?.Dispose();
         }
     }
 
@@ -302,13 +415,14 @@ internal static class CodexPanel
         return frame;
     }
 
-    private static bool Allowed(JsonElement msg)
+    private static bool Allowed(JsonElement msg, long bytes)
     {
         if (msg.ValueKind != JsonValueKind.Object) return false;
         if (!msg.TryGetProperty("method", out var method))
-            return msg.TryGetProperty("id", out _) && (msg.TryGetProperty("result", out _) ^ msg.TryGetProperty("error", out _));
+            return bytes <= MaxRequest && msg.TryGetProperty("id", out _) && (msg.TryGetProperty("result", out _) ^ msg.TryGetProperty("error", out _));
         return method.ValueKind == JsonValueKind.String && Methods.TryGetValue(method.GetString()!, out var keys) &&
             msg.TryGetProperty("params", out var args) && args.ValueKind == JsonValueKind.Object &&
-            args.EnumerateObject().All(p => Array.IndexOf(keys, p.Name) >= 0);
+            args.EnumerateObject().All(p => Array.IndexOf(keys, p.Name) >= 0) &&
+            (method.ValueEquals("turn/start") ? CodexUpload.Allowed(args, bytes) : bytes <= MaxRequest);
     }
 }

@@ -9,6 +9,23 @@ namespace RemoteDesk.Tests;
 public sealed class FleetUpdateTests
 {
     [Fact]
+    public void UpdateDirectoryUsesOnlyKnownCodesAndBoundedVersionsAndProgress()
+    {
+        var progress = FleetStatus.Read(JsonSerializer.SerializeToElement(new
+            { updateStatus = new { stage = "download", target = "1.0.102", percent = 45 } }));
+        Assert.Equal("下载中 45%", progress.Display);
+        Assert.Equal("1.0.102", progress.Target);
+        Assert.Equal("已暂缓 · 正在控制其他设备", new FleetStatus("viewing", "1.0.102").Display);
+        var invalid = FleetStatus.Read(JsonSerializer.SerializeToElement(new
+            { updateStatus = new { stage = "download", target = "x", percent = 101 } }));
+        Assert.Null(invalid.Percent);
+        Assert.Equal("", invalid.Target);
+        var fallback = FleetStatus.Read(JsonSerializer.SerializeToElement(new { }));
+        Assert.Equal(fallback.Display, new FleetStatus("untrusted relay output", "").Display);
+        Assert.Equal("download", JsonSerializer.SerializeToElement(progress).GetProperty("stage").GetString());
+    }
+
+    [Fact]
     public void OnlyTheSignedWindowsPackageCanBeScheduled()
     {
         using var key = RSA.Create(2048);

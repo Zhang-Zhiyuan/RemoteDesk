@@ -3,9 +3,55 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace RemoteDesk;
+
+// Only fixed state codes and the candidate version go on the host heartbeat.
+// Do not put exception messages or local process details on the wire.
+internal sealed record FleetStatus(
+    [property: JsonPropertyName("stage")] string Stage,
+    [property: JsonPropertyName("target")] string Target,
+    [property: JsonPropertyName("percent")] int? Percent = null)
+{
+    internal static FleetStatus Read(JsonElement device)
+    {
+        if (!device.TryGetProperty("updateStatus", out var value) || value.ValueKind != JsonValueKind.Object)
+            return new("", "");
+        string stage = value.TryGetProperty("stage", out var code) && code.ValueKind == JsonValueKind.String ?
+            code.GetString()! : "";
+        string target = value.TryGetProperty("target", out var version) && version.ValueKind == JsonValueKind.String &&
+            version.GetString() is { Length: <= 17 } raw && Version.TryParse(raw, out var parsed) &&
+            parsed.Build >= 0 && parsed.Revision == -1 ? parsed.ToString(3) : "";
+        int? percent = stage == "download" && value.TryGetProperty("percent", out var progress) &&
+            progress.ValueKind == JsonValueKind.Number && progress.TryGetInt32(out int n) && n is >= 0 and <= 100 ? n : null;
+        return new(stage, target, percent);
+    }
+
+    internal string Display => Stage switch
+    {
+        "current" => "已是最新",
+        "available" => "有新版 · 等待设备上报",
+        "unpublished" => "中继暂无此平台的更新包",
+        "unsupported" => "当前安装方式不支持自动更新",
+        "disabled" => "自动更新已关闭",
+        "viewing" => "已暂缓 · 正在控制其他设备",
+        "hosting" => "已暂缓 · 正在被控",
+        "ssh" => "已暂缓 · SSH 会话中",
+        "busy" => "已暂缓 · 设备忙碌",
+        "download" => Percent is int p ? $"下载中 {p}%" : "下载中",
+        "verify" => "正在校验",
+        "install" => "安装中 · 等待重新上线",
+        "approval" => "等待本机确认安装",
+        "network" => "下载中断 · 稍后重试",
+        "invalid" => "签名或更新包校验失败",
+        "retry" => "上次安装未完成 · 等待重试",
+        "space" => "存储空间不足",
+        "failed" => "更新失败 · 请检查设备日志",
+        _ => "中继未提供更新状态"
+    };
+}
 
 internal sealed record FleetUpdate(Version Version, string Build, long Size, string Sha256)
 {
@@ -45,7 +91,8 @@ internal sealed record FleetUpdate(Version Version, string Build, long Size, str
         return new(memory.ToArray());
     }
 
-    internal async Task DownloadAsync(RelayConnectionOptions options, string path, CancellationToken token)
+    internal async Task DownloadAsync(RelayConnectionOptions options, string path, CancellationToken token,
+        Action<int>? progress = null)
     {
         var (client, stream) = await RelayTls.ConnectAsync(options, token).ConfigureAwait(false);
         using (client)
@@ -60,6 +107,7 @@ internal sealed record FleetUpdate(Version Version, string Build, long Size, str
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var buffer = new byte[65536];
             long remaining = Size;
+            int previous = 0;
             while (remaining > 0)
             {
                 int read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), token).ConfigureAwait(false);
@@ -67,6 +115,8 @@ internal sealed record FleetUpdate(Version Version, string Build, long Size, str
                 hash.AppendData(buffer, 0, read);
                 await file.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
                 remaining -= read;
+                int percent = (int)((Size - remaining) * 100 / Size);
+                if (percent != previous) progress?.Invoke(previous = percent);
             }
             if (!string.Equals(Convert.ToHexString(hash.GetHashAndReset()), Sha256, StringComparison.OrdinalIgnoreCase))
                 throw new CryptographicException("更新包 SHA-256 校验失败。");

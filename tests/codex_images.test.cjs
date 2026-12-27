@@ -118,6 +118,111 @@ test('switching threads releases both slots, late replies cannot steal the new l
     assert.deepEqual(p.writes,[png]);
 });
 
+test('reconnecting resumes visible cards without letting a late read overwrite the new one', async () => {
+    const p = panel();
+    const cards = p.render(ref('a'),ref('b'),ref('c'),ref('d'));
+    p.show(...cards);
+    p.requests[0].resolve({url:png});
+    await tick();
+    const loaded = cards[0].firstElementChild;
+    loaded.onload();
+    p.ctx.closed = true;
+    p.ctx.disconnectImages();
+    p.ctx.closed = false;
+    p.ctx.resumeImages();
+    p.show(...cards);
+    assert.equal(p.requests.length,5);
+    p.requests[1].reject(Error('stale'));
+    p.requests[2].resolve({url:png});
+    await tick();
+    assert.equal(p.requests.length,5);
+    assert.deepEqual(p.writes,[png]);
+    assert.equal(cards[0].firstElementChild,loaded);
+    p.requests[3].resolve({url:png});
+    await tick();
+    assert.equal(p.requests.length,6);
+    assert.deepEqual(p.writes,[png,png]);
+});
+
+test('scrolling during a connection outage defers newly visible pictures until the transport resumes', async () => {
+    const p = panel();
+    const cards = p.render(ref('a'));
+    p.ctx.disconnectImages();
+    p.show(...cards);
+    await tick();
+    assert.equal(p.requests.length,0);
+    p.ctx.resumeImages();
+    p.show(...cards);
+    assert.equal(p.requests.length,1);
+    p.requests[0].resolve({url:png});
+    await tick();
+    assert.deepEqual(p.writes,[png]);
+});
+
+test('attachment headers bound size before decoding JPEG, PNG and WebP', async () => {
+    const p = panel();
+    function size(bytes) {
+        return Array.from(p.ctx.uploadDimensions(Uint8Array.from(bytes).buffer));
+    }
+    assert.deepEqual(size(Buffer.from(png.split(',')[1],'base64')),[1,1]);
+    assert.deepEqual(size([255,216,255,224,0,4,1,2,255,194,0,17,8,1,0,0,100,...Array(12).fill(0)]), [100,256]);
+    const webp = Buffer.alloc(30);
+    webp.write('RIFF'); webp.write('WEBPVP8X',8);
+    webp.writeUIntLE(799,24,3); webp.writeUIntLE(599,27,3);
+    assert.deepEqual(size(webp),[800,600]);
+    assert.equal(p.ctx.uploadDimensions(new ArrayBuffer(0)),null);
+    assert.equal(p.ctx.uploadDimensions(new ArrayBuffer(512)),null);
+    await assert.rejects(p.ctx.encodeUpload({size:16 * 1024 * 1024+1}), /16 MB/);
+    p.ctx.uploadData = async () => {
+        const bytes = Uint8Array.from(Buffer.from(png.split(',')[1],'base64'));
+        new DataView(bytes.buffer).setUint32(16,0x7fffffff);
+        return bytes.buffer;
+    };
+    await assert.rejects(p.ctx.encodeUpload({size:128}), /分辨率过大/);
+});
+
+test('attachment selection does not submit, enforces the four-image limit, and preserves text and draft order', async () => {
+    const p = panel(), events = {};
+    p.ctx.controls = () => {};
+    p.ctx.document.addEventListener = (key, handler) => { events[key] = handler; };
+    for (const id of ['attach','pickImages','pendingImages','uploadNote','chat','compose']) {
+        p.elements[id]=p.ctx.document.createElement('div');
+    }
+    const proto = Object.getPrototypeOf(p.elements.attach);
+    proto.setAttribute = () => {};
+    p.ctx.encodeUpload = async file => ({url:file.url,width:1,height:1});
+    const a = vm.runInContext('attachments',p.ctx);
+    a.init(); a.lock(false);
+    const file = {url:png, name:'private.png',path:'/private.png'};
+    const paste = n => p.elements.compose.onpaste({clipboardData:{files:Array(n).fill(file)},preventDefault(){}});
+    paste(2);
+    assert.equal(a.busy, true);
+    await tick();
+    assert.equal(a.count,2);
+    const draft = a.snapshot();
+    a.clear(); assert.equal(a.count,0);
+    a.restore(draft);
+    events.drop({dataTransfer:{files:[file,file]},preventDefault(){}});
+    await tick();
+    assert.equal(a.count,4);
+    assert.equal(p.elements.attach.disabled,true);
+    paste(1);
+    assert.match(p.elements.uploadNote.textContent,/最多附 4 张/);
+    assert.equal(a.count,4);
+    const expected = {type:'image',url:png};
+    assert.deepEqual(JSON.parse(JSON.stringify(a.input('',draft))),[expected,expected]);
+    assert.deepEqual(JSON.parse(JSON.stringify(a.input(' 缩进\n',draft))),
+        [{type:'text',text:' 缩进\n',text_elements:[]},expected,expected]);
+    p.elements.pendingImages.children[1].children[1].onclick();
+    assert.equal(a.count,3);
+    assert.equal(p.requests.length,0);
+    a.clear();
+    a.lock(true);
+    paste(1); await tick(); assert.equal(a.count,0);
+    a.lock(false);
+    paste(1); a.restore(); await tick(); assert.equal(a.count,0);
+});
+
 test('refresh preserves unchanged cards and ignores superseded image replies', async () => {
     const p = panel();
     const initial = p.render(ref('u'),ref('v'));

@@ -29,7 +29,7 @@ final class AndroidSshConnection implements AutoCloseable {
         boolean confirmHostKey(String fingerprint) throws Exception;
         void status(String text);
         void output(byte[] bytes) throws Exception; // Backpressure: caller acknowledges parsing before returning.
-        void ended(String text);
+        void ended(String text, boolean transientFailure);
     }
     private static final ScheduledExecutorService DEADLINES = Executors.newSingleThreadScheduledExecutor(
         r -> AndroidRelay.thread("SshDeadline", r));
@@ -47,14 +47,21 @@ final class AndroidSshConnection implements AutoCloseable {
     private volatile int columns = 80, rows = 24;
     private volatile boolean resizePending = true;
     private volatile String trustFailure;
+    private volatile String hostFingerprint;
+    String hostFingerprint() { return hostFingerprint; }
 
     AndroidSshConnection(Context context, Listener listener) {
         this(context, listener, false);
     }
 
     AndroidSshConnection(Context context, Listener listener, boolean codex) {
+        this(context, listener, codex, null);
+    }
+
+    AndroidSshConnection(Context context, Listener listener, boolean codex, String expectedFingerprint) {
         this.context = context.getApplicationContext(); this.listener = listener;
         this.codex = codex;
+        hostFingerprint = expectedFingerprint;
         hostKeys = new AndroidSshHostKeys(this.context);
     }
 
@@ -74,7 +81,7 @@ final class AndroidSshConnection implements AutoCloseable {
         for (AndroidRelay.Device device : AndroidRelay.listDevices(context, target, operation -> {
             if (operation != null) try { dial.add(operation); } catch (IOException ex) { AndroidRelay.close(operation); }
         })) if (AndroidSshProtocol.advertisesSsh(device, target.deviceId)) available = true;
-        if (!available) throw new IOException("目标未上线或未启用 SSH；请返回刷新在线列表。");
+        if (!available) throw new java.net.ConnectException("目标未上线或未启用 SSH；请返回刷新在线列表。");
         checkOpen();
         SSLSocket socket = AndroidRelay.connectDirectoryPage(dial, page -> AndroidRelayNetworkSelector.connect(context, target, page));
         socket.setSoTimeout(20000);
@@ -103,6 +110,7 @@ final class AndroidSshConnection implements AutoCloseable {
 
     private void run(AndroidRelay.Options target, AndroidDirectSshTarget direct, String key, String username, byte[] password, byte[] privateKey) {
         JSch jsch = new JSch();
+        boolean readingOutput = false;
         try {
             listener.status(direct == null ? "正在核对 SSH 能力与设备身份……" : "正在直连 " + direct.address() + "……");
             ScheduledFuture<?> timeout = DEADLINES.schedule(dial::close, 20, TimeUnit.SECONDS);
@@ -120,8 +128,12 @@ final class AndroidSshConnection implements AutoCloseable {
                         if (!alias.equals(host)) return CHANGED;
                         String fingerprint = AndroidSshProtocol.fingerprint(keyBytes);
                         String saved = hostKeys.get(alias);
+                        if (hostFingerprint != null && (!hostFingerprint.equals(fingerprint) || !hostFingerprint.equals(saved))) {
+                            trustFailure = "SSH 主机身份已变化，已停止重连。请重新核对目标主机。";
+                            return CHANGED;
+                        }
                         if (!saved.isEmpty()) {
-                            if (saved.equals(fingerprint)) return OK;
+                            if (saved.equals(fingerprint)) { hostFingerprint = fingerprint; return OK; }
                             trustFailure = "SSH 主机密钥已变化，已拒绝连接。请先在目标主机核实；不会自动覆盖已保存身份。";
                             return CHANGED;
                         }
@@ -130,6 +142,7 @@ final class AndroidSshConnection implements AutoCloseable {
                         }
                         checkOpen();
                         hostKeys.trustFirst(alias, fingerprint);
+                        hostFingerprint = fingerprint;
                         return OK;
                     } catch (Exception ex) {
                         trustFailure = "SSH 主机身份确认或保存未完成，连接已取消。"; return NOT_INCLUDED;
@@ -187,6 +200,7 @@ final class AndroidSshConnection implements AutoCloseable {
             writer.start();
             byte[] buffer = new byte[8192];
             int count;
+            readingOutput = true;
             while (!closed.get() && (count = output.read(buffer)) != -1)
                 if (count > 0) listener.output(Arrays.copyOf(buffer, count));
             if (!closed.get()) {
@@ -195,7 +209,7 @@ final class AndroidSshConnection implements AutoCloseable {
                     ? "SSH 已连接，但此系统账号找不到 Codex。请安装 Codex CLI 或 VS Code 的 Codex 扩展。"
                     : channel.getExitStatus() == 78 ? "远端 Codex 后台服务未就绪。请在目标账号的普通终端运行 codex app-server daemon start，并确认该版本支持 app-server proxy。"
                     : "远端 Codex 已退出。请确认所选系统账号已安装 Codex 并已登录。";
-                listener.ended(message);
+                listener.ended(message, codex && channel.getExitStatus() != 78 && channel.getExitStatus() != 127);
             }
         } catch (Exception ex) {
             if (!closed.get()) listener.ended(trustFailure != null ? trustFailure :
@@ -206,11 +220,34 @@ final class AndroidSshConnection implements AutoCloseable {
                 ex instanceof com.jcraft.jsch.JSchException && String.valueOf(ex.getMessage()).contains("Auth") ?
                     privateKey != null ? "SSH 私钥认证失败。请核对目标用户名、私钥口令和目标账号已授权的公钥。" :
                         "SSH 验证失败。请核对目标系统用户名和密码。未设置密码时，请选择与已授权公钥配对的私钥。" :
-                    "SSH 连接未完成或已断开，请检查网络与目标 SSH 服务后重试。");
+                    "SSH 连接未完成或已断开，请检查网络与目标 SSH 服务后重试。",
+                    codex && trustFailure == null && (readingOutput && ex instanceof IOException || networkFailure(ex)));
         } finally {
             Arrays.fill(password, (byte) 0);
             if (privateKey != null) Arrays.fill(privateKey, (byte) 0);
             try { jsch.removeAllIdentity(); } catch (com.jcraft.jsch.JSchException ignored) { }
+            close();
+        }
+    }
+
+    static boolean networkFailure(Exception failure) {
+        if (failure instanceof AndroidRelay.IdentityFailure || failure instanceof javax.net.ssl.SSLHandshakeException ||
+                failure instanceof javax.net.ssl.SSLPeerUnverifiedException) return false;
+        if (failure instanceof com.jcraft.jsch.JSchException) {
+            String reason = String.valueOf(failure.getMessage());
+            if (reason.contains("Auth") || reason.contains("HostKey")) return false;
+            return reason.contains("Connection is closed") || reason.contains("session is down") ||
+                reason.contains("channel is not opened") || reason.contains("SocketTimeoutException") ||
+                failure.getCause() instanceof java.net.SocketException;
+        }
+        return failure instanceof java.net.SocketException || failure instanceof java.net.SocketTimeoutException ||
+            failure instanceof java.net.UnknownHostException || failure instanceof java.io.EOFException ||
+            failure instanceof javax.net.ssl.SSLException;
+    }
+
+    void handshakeLost() {
+        if (codex && !closed.get()) {
+            listener.ended("Codex 连接已断开。", true);
             close();
         }
     }
@@ -222,7 +259,14 @@ final class AndroidSshConnection implements AutoCloseable {
 
     boolean send(byte[] bytes) {
         synchronized (input) {
-            if (closed.get() || channel == null || !channel.isConnected() || bytes.length == 0 || bytes.length > (codex ? 262144 + 14 : 8192)) return false;
+            if (closed.get() || channel == null || !channel.isConnected() || bytes.length == 0 ||
+                    bytes.length > (codex ? AndroidCodexUpload.MAX_TURN + 14 : 8192)) return false;
+            if (codex) {
+                // Keep large image turns from multiplying the 16-slot input queue's memory budget.
+                int total = bytes.length;
+                for (byte[] queued : input) total += queued.length;
+                if (total > 4 * 1024 * 1024 + 16 * 14) return false;
+            }
             byte[] copy = bytes.clone();
             if (input.offer(copy)) return true; // Never let congested SSH block the UI/IME thread.
             Arrays.fill(copy, (byte) 0); return false;
@@ -242,7 +286,7 @@ final class AndroidSshConnection implements AutoCloseable {
                 finally { Arrays.fill(bytes, (byte) 0); }
             }
         } catch (Exception ex) {
-            if (!closed.get()) listener.ended("SSH 输入通道已断开；未发送的输入已丢弃。");
+            if (!closed.get()) listener.ended("SSH 输入通道已断开；未发送的输入已丢弃。", codex);
             close();
         }
     }

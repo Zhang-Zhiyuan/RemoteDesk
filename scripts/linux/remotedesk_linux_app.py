@@ -5996,6 +5996,7 @@ class RemoteDeskLinuxApp:
         directory_actions = ttk.Frame(tab)
         directory_actions.pack(fill=tk.X, pady=8)
         ttk.Button(directory_actions, text="刷新在线设备", command=self._refresh_relay).pack(side=tk.LEFT)
+        ttk.Button(directory_actions, text="更新中心", command=self._show_fleet_center).pack(side=tk.LEFT, padx=8)
         ttk.Button(directory_actions, text="立即上报本机 IP", command=self._report_relay_address).pack(side=tk.LEFT, padx=8)
         self.relay_rename_button = ttk.Button(directory_actions, text="修改共享名称", command=self._rename_relay_device)
         self.relay_rename_button.pack(side=tk.LEFT)
@@ -6103,12 +6104,136 @@ class RemoteDeskLinuxApp:
             self.fleet_switch.set(self.fleet_enabled)
             self.relay_status.configure(text=f"无法保存软件更新设置：{error}")
 
+    def _show_fleet_center(self):
+        if self.relay_options is None:
+            self.relay_status.configure(text="请先登录中继服务器。")
+            return
+        existing = getattr(self, "fleet_center", None)
+        if existing is not None and existing.winfo_exists():
+            existing.deiconify()
+            existing.lift()
+            return
+        self.fleet_center = window = tk.Toplevel(self.root)
+        window.title("更新中心 · RemoteDesk")
+        window.geometry(f"{min(920, window.winfo_screenwidth()-32)}x{min(510, window.winfo_screenheight()-80)}")
+        options = self.relay_options
+        controls = ttk.Frame(window)
+        controls.pack(fill=tk.X, padx=12, pady=8)
+        refresh = ttk.Button(controls, text="刷新状态", command=lambda: request(False))
+        notify = ttk.Button(controls, text="通知设备检查更新", command=lambda: request(True), style="Accent.TButton")
+        self._wrap_action_buttons(controls, (refresh, notify))
+        status = self._wrapping_label(window, text="正在读取在线设备…", wraplength=620)
+        status.bind("<Configure>", lambda event: status.configure(wraplength=max(100, event.width - 10)))
+        status.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=8)
+        table = self._device_table(window, columns=("platform", "installed", "target", "state"), height=10)
+        table.configure(displaycolumns=("state", "installed", "target", "platform"))
+        table.master.pack_configure(expand=True, fill=tk.BOTH, padx=12)
+        for column, name in zip(("#0", *table["columns"]), ("设备", "平台", "当前版本", "中继版本", "更新状态")):
+            table.heading(column, text=name)
+        fit_table_columns(table, {
+            "#0": (145, 110, ()), "platform": (85, 75, ("Windows",)),
+            "installed": (105, 95, ("1.0.100",)), "target": (105, 95, ("1.0.100",)),
+            "state": (230, 192, ("已暂缓 · 正在控制其他设备", "当前安装方式不支持自动更新")),
+        })
+        replies = queue.Queue()
+        busy, next_refresh, notice = False, None, ""
+        snapshot = None
+
+        def cleanup(event):
+            if event.widget is window:
+                if next_refresh is not None:
+                    window.after_cancel(next_refresh)
+                if self.fleet_center is window:
+                    self.fleet_center = None
+        window.bind("<Destroy>", cleanup, add="+")
+
+        def valid():
+            if self.closing or not window.winfo_exists():
+                return False
+            if self.relay_options != options:
+                window.destroy()
+                return False
+            return True
+
+        def request(check):
+            nonlocal busy, next_refresh
+            if busy or not valid():
+                return
+            if next_refresh is not None:
+                window.after_cancel(next_refresh)
+                next_refresh = None
+            if window.state() == "iconic":
+                next_refresh = window.after(5000, request, False)
+                return
+            busy = True
+            refresh.configure(state=tk.DISABLED)
+            notify.configure(state=tk.DISABLED)
+            if check:
+                status.configure(text="正在通知设备检查更新…")
+            def work():
+                try:
+                    count = relay.notify_updates(options) if check else None
+                    replies.put((relay.list_devices(options, updates=True), count))
+                except Exception:
+                    replies.put((None, None))
+            threading.Thread(target=work, name="RemoteDeskUpdateDirectory", daemon=True).start()
+            next_refresh = window.after(100, finish)
+
+        def finish():
+            nonlocal busy, next_refresh, notice, snapshot
+            if not valid():
+                return
+            try:
+                devices, count = replies.get_nowait()
+            except queue.Empty:
+                next_refresh = window.after(100, finish)
+                return
+            busy = False
+            refresh.configure(state=tk.NORMAL)
+            notify.configure(state=tk.NORMAL)
+            if devices is None:
+                notice = ""
+                status.configure(text="更新状态读取失败，当前列表可能已过期。请检查中继连接和版本。")
+            else:
+                if count is not None:
+                    notice = f"已通知 {count} 台可升级设备。"
+                rows = [(d["deviceId"], d["machineName"], d["platform"], d["updateColumns"]) for d in devices]
+                if rows != snapshot:
+                    snapshot = rows
+                    previous = table.yview()[0]
+                    selection = table.selection()
+                    table.delete(*table.get_children())
+                    for device_id, name, platform, columns in rows:
+                        label = name + ("（本机）" if device_id == options.device_id else "")
+                        table.insert("", tk.END, iid=device_id, text=label, values=(platform, *columns))
+                    table.yview_moveto(previous)
+                    if selection and table.exists(selection[0]):
+                        table.selection_set(selection[0])
+                status.configure(text=f"{time.strftime('%H:%M:%S')} · 在线 {len(devices)} 台。{notice}每 5 秒刷新，设备空闲后按本机设置安装。")
+            next_refresh = window.after(5000, request, False)
+        request(False)
+
     def _handle_fleet_offer(self, connector, ticket):
         def idle():
             return (not self.closing and self.fleet_enabled and self.relay_host is connector and connector.online.is_set()
                     and self.viewer is None and self.viewer_reconnect_after_id is None
                     and not self.ssh_sessions and not connector.ssh_tasks and not connector.desktop_tasks)
-        if not idle() or getattr(self, "fleet_busy", False) or time.monotonic() < getattr(self, "fleet_retry_at", 0):
+        def report(stage, percent=None):
+            connector.report_update(ticket, stage, percent)
+        def deferred():
+            if not self.fleet_enabled:
+                return "disabled"
+            if self.viewer is not None or self.viewer_reconnect_after_id is not None:
+                return "viewing"
+            if self.ssh_sessions or connector.ssh_tasks:
+                return "ssh"
+            return "hosting" if connector.desktop_tasks else "busy"
+        if self.closing or self.relay_host is not connector or getattr(self, "fleet_busy", False):
+            return
+        if not idle():
+            report(deferred())
+            return
+        if time.monotonic() < getattr(self, "fleet_retry_at", 0):
             return
         self.fleet_busy = True
         self.relay_status.configure(text="正在校验并下载已发布的更新。")
@@ -6117,7 +6242,7 @@ class RemoteDeskLinuxApp:
             try:
                 with fleet_update.activity_lock(exclusive=True):
                     pass
-                result.put((fleet_update.apply(connector.options, ticket, idle), None))
+                result.put((fleet_update.apply(connector.options, ticket, idle, report), None))
             except Exception as error:
                 result.put((None, error))
         def finish():
@@ -6133,6 +6258,7 @@ class RemoteDeskLinuxApp:
             else:
                 self.fleet_busy = False
                 if isinstance(error, fleet_update.DownloadInterrupted):
+                    report("network")
                     delays = fleet_update.DOWNLOAD_RETRY_DELAYS
                     digest, step = getattr(self, "fleet_interrupted", (None, 0))
                     if digest != ticket["sha256"]:
@@ -6141,8 +6267,11 @@ class RemoteDeskLinuxApp:
                     self.fleet_interrupted = (ticket["sha256"], min(step + 1, len(delays) - 1))
                     message = f"更新下载中断，约 {delay} 秒后在空闲时自动重试。"
                 elif isinstance(error, BlockingIOError):
+                    report(deferred() if not idle() else "hosting")
                     delay, message = 15, "正在使用，将在空闲时重试。"
                 else:
+                    report("invalid" if isinstance(error, ValueError) or type(error).__name__ == "InvalidSignature"
+                           else "space" if isinstance(error, OSError) and error.errno == 28 else "failed")
                     self.fleet_interrupted = (None, 0)
                     delay, message = 300, f"自动更新稍后重试：{str(error) or '安装失败'}"
                 # Heartbeats already carry the latest offer. Don't keep a stale

@@ -368,6 +368,7 @@ final class AndroidRelay {
 
     static final class Device {
         final String deviceId, name, platform;
+        final String updateText;
         final String sharedName, originalName, namingUnavailableReason;
         final boolean canRename;
         final boolean busy;
@@ -399,6 +400,13 @@ final class AndroidRelay {
         Device(String id, String name, String platform, boolean busy, List<String> addresses, int port,
                String sharedName, String originalName, boolean canRename, String namingUnavailableReason,
                boolean sshAvailable, boolean desktopAvailable, java.util.Map<String,String> sshTargets) {
+            this(id, name, platform, busy, addresses, port, sharedName, originalName, canRename, namingUnavailableReason,
+                sshAvailable, desktopAvailable, sshTargets, "");
+        }
+        Device(String id, String name, String platform, boolean busy, List<String> addresses, int port,
+               String sharedName, String originalName, boolean canRename, String namingUnavailableReason,
+               boolean sshAvailable, boolean desktopAvailable, java.util.Map<String,String> sshTargets, String updateText) {
+            this.updateText = updateText;
             this.sshTargets = java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(sshTargets));
             this.deviceId = id; this.name = name; this.platform = platform; this.busy = busy;
             this.sharedName = sharedName; this.originalName = originalName; this.canRename = canRename;
@@ -436,7 +444,8 @@ final class AndroidRelay {
                     JSONObject response;
                     try (SSLSocket socket = connectDirectoryPage(dial,
                             pageDial -> AndroidRelayNetworkSelector.connect(context, options, pageDial))) {
-                try { response = exchange(socket, request(options, "directory").put("pageSize", 16).put("offset", offset).put("sshTargets", true)); }
+                try { response = exchange(socket, request(options, "directory").put("pageSize", 16)
+                    .put("offset", offset).put("sshTargets", true).put("updateStatus", true)); }
                         finally { dial.release(socket); }
                     }
                     JSONArray devices = response.optJSONArray("devices");
@@ -455,7 +464,7 @@ final class AndroidRelay {
                                 response.optString("deviceNamingError", "").isEmpty() ? AndroidRelayDeviceName.UNSUPPORTED :
                                     AndroidRelayDeviceName.errorMessage(response.optString("deviceNamingError")),
                                 AndroidSshProtocol.available(response, item), AndroidSshProtocol.desktopAvailable(item),
-                                AndroidSshProtocol.destinations(item, id)));
+                                AndroidSshProtocol.destinations(item, id), AndroidFleetUpdate.describeDevice(item)));
                         } catch (IllegalArgumentException ignored) { }
                     }
                     dial.checkOpen();
@@ -622,14 +631,15 @@ final class AndroidRelay {
                 socket.setSoTimeout(45000);
                 report("已上线到中转 " + options.serverAddress + ":" + options.port + " · 本地地址 " + socket.getLocalAddress().getHostAddress() +
                     (registered.optBoolean("addressReporting", false) ? " · IP / 端口自动更新已启用" : " · 服务器需更新才能显示 IP"));
+                java.util.function.BooleanSupplier idle = () -> !stopped.get() && !controlClosed.get() &&
+                    updateIdle.getAsBoolean() && bridges.availablePermits() == 8;
                 Runnable beat = () -> {
                     try { write(socket.getOutputStream(), AndroidRelayAddresses.attach(
-                        new JSONObject().put("version", 1).put("type", "heartbeat"), localPort, addressProvider.get())); }
+                        new JSONObject().put("version", 1).put("type", "heartbeat")
+                            .put("updateStatus", AndroidFleetUpdate.report(context, options, idle)), localPort, addressProvider.get())); }
                     catch (Exception ex) { AndroidRelay.close(socket); }
                 };
                 addressHeartbeat = beat;
-                java.util.function.BooleanSupplier idle = () -> !stopped.get() && !controlClosed.get() &&
-                    updateIdle.getAsBoolean() && bridges.availablePermits() == 8;
                 AndroidFleetUpdate.offer(context, options, registered.optJSONObject("update"), idle, this::report);
                 heartbeat = timers.scheduleWithFixedDelay(beat, 10, 10, TimeUnit.SECONDS);
                 while (!stopped.get()) {

@@ -46,6 +46,10 @@ public final class AndroidSshTerminalActivity extends Activity {
     private Button connect, ctrl, moreSettings, devicesButton, chooseKey, usePassword;
     private WebView terminal;
     private AndroidCodexView codexView;
+    private android.widget.CheckBox reconnectCodex;
+    private AndroidCodexRecovery recovery;
+    private Runnable pendingRetry;
+    private boolean codexOpened;
     private volatile AndroidSshConnection connection;
     private volatile boolean destroyed;
     private boolean pageReady;
@@ -154,8 +158,13 @@ public final class AndroidSshTerminalActivity extends Activity {
         status.setMinHeight(AndroidDisplay.dp(this, 48));
         status.setPaddingRelative(AndroidDisplay.dp(this, 6), 0, AndroidDisplay.dp(this, 8), 0);
         status.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        status.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("SSH 状态")
-            .setMessage(status.getText()).setPositiveButton("关闭", null).show());
+        status.setOnClickListener(v -> {
+            var dialog = new AlertDialog.Builder(this).setTitle("SSH 状态")
+                .setMessage(status.getText()).setPositiveButton("关闭", null);
+            if (codexView != null && connection == null && pendingRetry == null)
+                dialog.setNeutralButton("返回登录", (d,w) -> disconnect("可重新登录后，从历史对话继续。"));
+            dialog.show();
+        });
         LinearLayout header = new LinearLayout(this);
         header.setGravity(android.view.Gravity.CENTER_VERTICAL);
         header.setBackgroundColor(AndroidUiTheme.SURFACE);
@@ -204,6 +213,13 @@ public final class AndroidSshTerminalActivity extends Activity {
                 addLoginField(advanced, deviceKey);
             }
         }
+        reconnectCodex = new android.widget.CheckBox(this);
+        reconnectCodex.setText("Codex 断线后自动重连");
+        reconnectCodex.setTextColor(AndroidUiTheme.TEXT);
+        reconnectCodex.setChecked(true);
+        reconnectCodex.setMinHeight(AndroidDisplay.dp(this, 48));
+        form.addView(reconnectCodex);
+        form.addView(AndroidUiTheme.createSectionSubtitle(this, "开启时，登录凭据仅在本次 Codex 会话内暂存于内存。不会重发消息。"));
         moreSettings = button("更多设置 ▸", v -> setAdvanced(advanced.getVisibility() != View.VISIBLE));
         AndroidUiTheme.styleInlineAction(this, moreSettings, true);
         setAdvanced(false);
@@ -317,7 +333,7 @@ public final class AndroidSshTerminalActivity extends Activity {
     }
 
     private void startConnection(boolean asCodex) {
-        if (connection != null || (!asCodex && !pageReady) || identityBusy) return;
+        if (connection != null || codexView != null || (!asCodex && !pageReady) || identityBusy) return;
         if (readingKey) { status.setText(R.string.ssh_key_reading); return; }
         if (direct == null) try {
             AndroidRelay.Options saved = AndroidRelaySettings.load(this);
@@ -358,18 +374,24 @@ public final class AndroidSshTerminalActivity extends Activity {
         }
         keepAliveId = sessionId;
         ++selectionGeneration; // A pending provider read must not replace the chosen authentication mode.
-        final int sessionGeneration = ++inputGeneration;
         password.setText(""); deviceKey.setText("");
-        final AndroidSshConnection[] owner = new AndroidSshConnection[1];
         if (asCodex) {
             try {
                 codexView = new AndroidCodexView(this, new AndroidCodexView.Callbacks() {
                     public boolean send(byte[] bytes) {
                         AndroidSshConnection current = connection;
-                        return current != null && current == owner[0] && current.send(bytes);
+                        return current != null && current.isCodexSession() && current.send(bytes);
                     }
-                    public void ack(int seq) { if (connection == owner[0] && seq == outputSequence && outputWait != null) outputWait.countDown(); }
-                    public void close(String note) { if (connection == owner[0]) disconnect(note); }
+                    public void initialized() {
+                        codexOpened = true;
+                        if (recovery != null) recovery.initialized(android.os.SystemClock.elapsedRealtime());
+                    }
+                    public void transportLost() {
+                        AndroidSshConnection current = connection;
+                        if (current != null) current.handshakeLost();
+                    }
+                    public void ack(int seq) { if (seq == outputSequence && outputWait != null) outputWait.countDown(); }
+                    public void close(String note) { disconnect(note); }
                 });
                 root.addView(codexView.web, new LinearLayout.LayoutParams(-1, 0, 1));
             } catch (IOException | org.json.JSONException | RuntimeException ex) {
@@ -377,6 +399,16 @@ public final class AndroidSshTerminalActivity extends Activity {
             }
         }
         loginPanel.setVisibility(View.GONE); terminalPanel.setVisibility(asCodex ? View.GONE : View.VISIBLE);
+        byte[] privateKey = selectedPrivateKey; selectedPrivateKey = null;
+        updateKeyMode();
+        if (asCodex && reconnectCodex.isChecked()) recovery = new AndroidCodexRecovery(secret, privateKey);
+        connectAttempt(asCodex, sessionId, key, user, secret, privateKey, null);
+    }
+
+    private void connectAttempt(boolean asCodex, String sessionId, String key, String user,
+                                byte[] secret, byte[] privateKey, String expectedFingerprint) {
+        final int sessionGeneration = ++inputGeneration;
+        final AndroidSshConnection[] owner = new AndroidSshConnection[1];
         AndroidSshConnection next = new AndroidSshConnection(this, new AndroidSshConnection.Listener() {
             private boolean current() { return !destroyed && connection == owner[0]; }
             @Override public boolean confirmHostKey(String fingerprint) throws Exception {
@@ -435,15 +467,50 @@ public final class AndroidSshTerminalActivity extends Activity {
                 }
                 ui.post(() -> { if (current() && outputWait == wait) pendingOutput = null; });
             }
-            @Override public void ended(String text) { ui.post(() -> { if (current()) disconnect(text); }); }
-        }, asCodex);
+            @Override public void ended(String text, boolean transientFailure) {
+                ui.post(() -> { if (current()) connectionEnded(text, transientFailure, sessionId, key, user); });
+            }
+        }, asCodex, expectedFingerprint);
         // Listener callbacks must be fenced to the exact session, never a later retry.
         owner[0] = next;
         connection = next;
-        byte[] privateKey = selectedPrivateKey; selectedPrivateKey = null;
-        updateKeyMode();
         if (direct == null) next.start(target, key, user, secret, privateKey);
         else next.startDirect(direct, user, secret, privateKey);
+    }
+
+    private void connectionEnded(String reason, boolean transientFailure, String sessionId, String key, String user) {
+        AndroidSshConnection old = connection;
+        if (destroyed || old == null || !sessionId.equals(keepAliveId)) return;
+        if (!codexOpened || codexView == null) { disconnect(reason); return; }
+        String pin = old.hostFingerprint();
+        AndroidCodexRecovery state = recovery;
+        int delay = transientFailure && state != null && pin != null ?
+            state.nextDelay(android.os.SystemClock.elapsedRealtime()) : -1;
+        if (delay < 0) {
+            finishConnection(reason + " 点上方状态可返回登录。", true);
+            return;
+        }
+        // Release the old queues and latches before opening another transport.
+        connection = null;
+        sshConnected = false;
+        pendingOutput = null;
+        if (outputWait != null) { outputWait.countDown(); outputWait = null; }
+        old.close();
+        status.setText("Codex 正在重连 · " + state.attempts() + "/" + state.limit());
+        codexView.reconnecting(state.attempts(), state.limit());
+        pendingRetry = () -> {
+            pendingRetry = null;
+            if (destroyed || recovery != state || codexView == null || !sessionId.equals(keepAliveId)) return;
+            if (direct == null) try {
+                if (!AndroidRelaySettings.sameSshLogin(target, AndroidRelaySettings.load(this))) {
+                    disconnect("服务器登录已变化，请从在线列表重新打开 SSH。"); return;
+                }
+            } catch (Exception failure) {
+                disconnect("无法确认服务器登录，已停止重连。"); return;
+            }
+            connectAttempt(true, sessionId, key, user, state.password(), state.privateKey(), pin);
+        };
+        ui.postDelayed(pendingRetry, delay);
     }
 
     private void displayPendingOutput() {
@@ -460,7 +527,7 @@ public final class AndroidSshTerminalActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart(); foreground = true;
-        if (connection != null && direct == null) {
+        if ((connection != null || pendingRetry != null) && direct == null) {
             try {
                 AndroidRelay.Options saved = AndroidRelaySettings.load(this);
                 if (!AndroidRelaySettings.sameSshLogin(target, saved)) disconnect("服务器登录已变化，SSH 已断开。");
@@ -482,12 +549,12 @@ public final class AndroidSshTerminalActivity extends Activity {
         home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(MainActivity.EXTRA_SSH_RELAY_ROUTE, direct == null);
         startActivity(home);
-        if (!sshConnected) finish();
+        if (!sshConnected && !(codexOpened && recovery != null)) finish();
     }
 
     private void leaveTerminal() {
         AndroidCodexView panel = codexView;
-        if (panel != null && sshConnected) {
+        if (panel != null && (sshConnected || codexOpened)) {
             if (handlingWebBack) return;
             handlingWebBack = true;
             panel.web.evaluateJavascript("typeof codexBack === 'function' && codexBack()", consumed -> {
@@ -503,6 +570,10 @@ public final class AndroidSshTerminalActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == AndroidCodexView.IMAGE_REQUEST) {
+            if (codexView != null) codexView.finishImageSelection(result == RESULT_OK ? data : null);
+            return;
+        }
         if (request != 7101 || result != RESULT_OK || data == null || data.getData() == null) return;
         clearPrivateKey();
         final int generation = selectionGeneration;
@@ -648,10 +719,20 @@ public final class AndroidSshTerminalActivity extends Activity {
     }
 
     private void disconnect(String message) {
+        finishConnection(message, false);
+    }
+
+    private void finishConnection(String message, boolean keepTranscript) {
         AndroidSshConnection current = connection; connection = null;
+        if (pendingRetry != null) { ui.removeCallbacks(pendingRetry); pendingRetry = null; }
+        if (recovery != null) { recovery.close(); recovery = null; }
         handlingWebBack = false;
         if (devicesButton != null) devicesButton.setContentDescription("返回设备");
-        if (codexView != null) { codexView.destroy(); codexView = null; }
+        if (keepTranscript && codexView != null) codexView.offline(message);
+        else {
+            codexOpened = false;
+            if (codexView != null) { codexView.destroy(); codexView = null; }
+        }
         sshConnected = false; pendingOutput = null;
         String previous = keepAliveId; keepAliveId = null;
         if (previous != null) AndroidSshKeepAliveService.release(this, previous);
@@ -662,7 +743,7 @@ public final class AndroidSshTerminalActivity extends Activity {
         if (current != null) current.close();
         if (terminal != null && !destroyed && pageReady) terminal.evaluateJavascript("sshEnabled(false," + inputGeneration + ")", null);
         if (status != null) status.setText(message);
-        if (loginPanel != null) { loginPanel.setVisibility(View.VISIBLE); terminalPanel.setVisibility(View.GONE); }
+        if (!keepTranscript && loginPanel != null) { loginPanel.setVisibility(View.VISIBLE); terminalPanel.setVisibility(View.GONE); }
     }
     @Override protected void onStop() {
         foreground = false;

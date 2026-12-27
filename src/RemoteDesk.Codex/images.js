@@ -59,20 +59,35 @@ function itemContent(item, threadId, turnId) {
 
 // Use the card itself as the read token. A late reply from a previous
 // conversation cannot release one of the new conversation's two slots.
-const imageTasks = new Set(), imageReads = new Set();
+const imageTasks = new Set(), imageReads = new Set(), offlineCards = new Set();
 let imageObserver, previewTarget;
+let imageEpoch = 0, imageOffline = false;
 function resetImages() {
+    ++imageEpoch;
     imageObserver?.disconnect();
     imageObserver = null;
     imageTasks.clear();
     imageReads.clear();
+    offlineCards.clear();
     closeImage();
 }
 function disconnectImages() {
+    imageOffline = true;
+    ++imageEpoch;
     for (const card of imageTasks) card.offline();
     for (const card of imageReads) card.offline();
     imageTasks.clear();
     imageReads.clear();
+}
+function resumeImages() {
+    imageOffline = false;
+    for (const card of offlineCards) {
+        if (!card.isConnected) continue;
+        card.textContent = card.placeholder;
+        if (typeof IntersectionObserver !== 'undefined') observeImage(card);
+        else enqueueImage(card);
+    }
+    offlineCards.clear();
 }
 function closeImage() {
     const dialog = el('preview');
@@ -111,14 +126,15 @@ function readImages() {
         unwatchImage(card);
         if (!card.isConnected) continue;
         imageReads.add(card);
+        const epoch = imageEpoch;
         card.loadImage().finally(() => {
-            if (imageReads.delete(card)) readImages();
+            if (epoch === imageEpoch && imageReads.delete(card)) readImages();
         });
     }
 }
 function enqueueImage(card) {
     if (!card.isConnected || imageReads.has(card) || imageTasks.has(card)) return;
-    if (closed) return card.offline();
+    if (closed || imageOffline) return card.offline();
     card.onclick = null;
     card.disabled = true;
     card.textContent = '正在读取图片…';
@@ -178,9 +194,10 @@ function imageCard(source, index) {
         img.src = data;
     }
     if (params) {
-        card.offline = () => { unwatchImage(card); failed('连接已断开'); };
-        const valid = () => imageReads.has(card) && card.isConnected && current?.id === params.threadId;
+        card.offline = () => { offlineCards.add(card); unwatchImage(card); failed('连接已断开'); };
         card.loadImage = async () => {
+            const epoch = imageEpoch;
+            const valid = () => epoch === imageEpoch && imageReads.has(card) && card.isConnected && current?.id === params.threadId;
             try {
                 if (!valid()) return;
                 const reply = await rpc('thread/images/read', params);
@@ -225,6 +242,7 @@ function renderImages(body, images) {
         unwatchImage(card);
         imageTasks.delete(card);
         imageReads.delete(card);
+        offlineCards.delete(card);
         if (previewTarget && card.contains(previewTarget)) closeImage();
     }
     for (let i = 0; i < images.length; i++) {
@@ -254,3 +272,185 @@ function renderImages(body, images) {
     }
     readImages();
 }
+
+// Reject oversized rasters before handing potentially tiny compressed files
+// to the platform decoder. All accepted input is drawn to a fresh canvas:
+// neither a file name/path nor the original metadata leaves this client.
+function uploadDimensions(header) {
+    const data = new DataView(header);
+    if (data.byteLength < 24) return null;
+    if (data.getUint32(0) === 0x89504e47 && data.getUint32(4) === 0x0d0a1a0a && data.getUint32(12) === 0x49484452)
+        return [data.getUint32(16), data.getUint32(20)];
+    if (data.getUint32(0) === 0x52494646 && data.getUint32(8) === 0x57454250 && data.byteLength >= 30) {
+        if (data.getUint32(12) === 0x56503858)
+            return [1 + (data.getUint32(24, true) & 0xffffff), 1 + (data.getUint32(26, true) >>> 8)];
+        if (data.getUint32(12) === 0x5650384c) {
+            const size = data.getUint32(21, true);
+            return [1 + (size & 0x3fff), 1 + ((size >>> 14) & 0x3fff)];
+        }
+        if (data.getUint32(12) === 0x56503820)
+            return [data.getUint16(26, true) & 0x3fff, data.getUint16(28, true) & 0x3fff];
+    }
+    if (data.getUint16(0) === 0xffd8) {
+        for (let i = 2; i + 8 < data.byteLength && data.getUint8(i) === 0xff;) {
+            const marker = data.getUint8(i + 1);
+            if (marker === 0xff) { ++i; continue; }
+            if (marker >= 0xc0 && marker <= 0xc3) return [data.getUint16(i+7), data.getUint16(i+5)];
+            const length = data.getUint16(i+2);
+            if (length < 2 || marker === 0xda || marker === 0xd9) break;
+            i += length + 2;
+        }
+    }
+    return null;
+}
+function uploadData(file, header = false) {
+    return new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onabort = reader.onerror = () => reject(new Error());
+        if (header) reader.readAsArrayBuffer(file.slice(0, 512 * 1024));
+        else reader.readAsDataURL(file);
+    });
+}
+async function encodeUpload(file) {
+    if (!file.size || file.size > 16 * 1024 * 1024) throw Error('单张图片需在 16 MB 以内');
+    const size = uploadDimensions(await uploadData(file, true));
+    if (!size || !size[0] || !size[1]) throw Error('请使用 PNG、JPEG 或 WebP 图片');
+    if (size[0] * size[1] > 32 * 1024 * 1024 || Math.max(...size) > 16384)
+        throw Error('图片分辨率过大，请裁剪后再试');
+    let image;
+    const canvas = document.createElement('canvas');
+    try {
+        if (typeof createImageBitmap === 'function') image = await createImageBitmap(file);
+        else {
+            image = new Image();
+            image.src = await uploadData(file);
+            await image.decode();
+        }
+        const ctx = canvas.getContext('2d');
+        const encode = (type, quality) => new Promise(resolve => canvas.toBlob(resolve, type, quality));
+        const fits = blob => blob && blob.size && blob.size <= 336 * 1024 - 24;
+        let scale = Math.min(1, 2048 / Math.max(image.width, image.height));
+        for (let step = 0; step < 6; ++step, scale *= .75) {
+            canvas.width = Math.max(1,Math.round(image.width * scale));
+            canvas.height = Math.max(1,Math.round(image.height * scale));
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+            // Prefer lossless for text and screenshots. Flatten transparency
+            // against white when a JPEG is needed for high-entropy photos.
+            let blob = step === 0 && file.type !== 'image/jpeg' ? await encode('image/png') : null;
+            if (!fits(blob)) {
+                ctx.globalCompositeOperation = 'destination-over';
+                ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+                blob = await encode('image/jpeg', step ? .84 : .91);
+            }
+            if (fits(blob)) return {url:await uploadData(blob),width:canvas.width,height:canvas.height};
+        }
+    } catch { /* File errors must not expose provider paths. */ }
+    finally { image?.close?.(); canvas.width = canvas.height = 0; }
+    throw Error('图片解码或压缩失败，请换一张再试');
+}
+
+const attachments = (() => {
+    const limit = 4;
+    let files = [], locked = true, busy = false, generation = 0, pickerGeneration = -1;
+    function note(text) {
+        el('uploadNote').textContent = text;
+        el('uploadNote').hidden = !text;
+    }
+    function lock(value) {
+        locked = value;
+        el('attach').disabled = locked || busy || files.length >= limit;
+        for (const button of el('pendingImages').querySelectorAll?.('.discard') || []) button.disabled = locked || busy;
+    }
+    function render() {
+        const box = el('pendingImages');
+        box.replaceChildren();
+        box.hidden = !files.length;
+        for (const [index, file] of files.entries()) {
+            const slot = document.createElement('div'), img = document.createElement('img');
+            const preview = document.createElement('button'), remove = document.createElement('button');
+            slot.className = 'draftImage'; preview.type = remove.type = 'button';
+            img.alt = '待发送图片 ' + (index + 1); img.src = file.url;
+            preview.title = file.width + ' × ' + file.height + ' · 点击预览';
+            preview.append(img);
+            preview.onclick = () => previewImage(img);
+            remove.className = 'discard'; remove.textContent = '×';
+            remove.setAttribute('aria-label','移除图片 ' + (index + 1));
+            remove.onclick = () => {
+                if (locked || busy || files[index] !== file) return;
+                files.splice(index, 1); note(''); render(); controls();
+            };
+            slot.append(preview, remove); box.append(slot);
+        }
+        lock(locked);
+    }
+    function restore(saved) {
+        ++generation;
+        busy = false; files = saved?.slice(0, limit) || [];
+        note(''); render();
+    }
+    async function add(selected) {
+        if (locked || !selected?.length) return;
+        if (busy) return note('正在处理图片，请稍候。');
+        if (selected.length > limit - files.length)
+            return note('最多附 4 张图片，请减少选择数量。');
+        const batch = Array.from(selected), current = generation;
+        busy = true; controls(); lock(locked);
+        let failed = 0, reason = '';
+        for (const [index, file] of batch.entries()) {
+            note('正在处理图片 ' + (index + 1) + ' / ' + batch.length + '…');
+            try {
+                const item = await encodeUpload(file);
+                if (current !== generation) return;
+                files.push(item);
+            } catch (error) {
+                if (current !== generation) return;
+                ++failed; reason = error.message || '无法读取图片';
+            }
+        }
+        busy = false;
+        note(failed ? failed + ' 张未添加。' + reason : '');
+        render(); controls();
+    }
+    function init() {
+        const picker = el('pickImages');
+        el('attach').onclick = () => {
+            if (locked || busy || files.length >= limit) return;
+            pickerGeneration = generation;
+            picker.click();
+        };
+        picker.onchange = () => {
+            if (pickerGeneration === generation) void add(picker.files);
+            picker.value = '';
+        };
+        el('compose').onpaste = event => {
+            if (!event.clipboardData?.files?.length) return;
+            event.preventDefault();
+            void add(event.clipboardData.files);
+        };
+        const clearDrop = () => el('compose').removeAttribute('data-drop');
+        document.addEventListener('dragover', event => {
+            if (!event.dataTransfer?.types.includes('Files')) return;
+            event.preventDefault();
+            const accept = !locked && !busy && !el('chat').inert;
+            event.dataTransfer.dropEffect = accept ? 'copy' : 'none';
+            if (accept) el('compose').setAttribute('data-drop','true');
+        });
+        document.addEventListener('dragleave', event => { if (!event.relatedTarget) clearDrop(); });
+        document.addEventListener('drop', event => {
+            clearDrop();
+            if (!event.dataTransfer?.files?.length) return;
+            event.preventDefault();
+            if (!el('chat').inert) void add(event.dataTransfer.files);
+        });
+    }
+    return {
+        init, lock, restore, clear:() => restore(), snapshot:() => files.slice(),
+        get busy() { return busy; }, get count() { return files.length; },
+        input:(text, saved) => [
+            ...(text.trim() ? [{type:'text',text,text_elements:[]}] : []),
+            ...saved.map(file => ({type:'image',url:file.url}))
+        ]
+    };
+})();

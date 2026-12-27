@@ -30,7 +30,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.78"
+RELAY_RELEASE_VERSION = "1.0.102"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -253,6 +253,27 @@ def normalize_address_report(message):
     return bounded, port if bounded else 0
 
 
+# Reports are transient diagnostics on the authenticated control connection.
+# Never forward host-supplied text, paths or the update ticket to the directory.
+UPDATE_STAGES = frozenset(("viewing", "hosting", "ssh", "disabled", "busy", "download",
+                           "verify", "install", "approval", "network", "invalid", "retry",
+                           "failed", "unsupported", "space"))
+
+
+def update_report(message):
+    report = message.get("updateStatus")
+    if not isinstance(report, dict):
+        return None
+    stage, target = report.get("stage"), report.get("target")
+    if not isinstance(stage, str) or stage not in UPDATE_STAGES or not update_version(target):
+        return None
+    safe = {"stage": stage, "target": target}
+    percent = report.get("percent")
+    if stage == "download" and type(percent) is int and 0 <= percent <= 100:
+        safe["percent"] = percent
+    return safe
+
+
 @dataclass
 class HostConnection:
     device_id: str
@@ -273,6 +294,20 @@ class HostConnection:
     update_platform: str = ""
     app_version: str = ""
     wsl_targets: dict = field(default_factory=dict)
+    update_report: Optional[dict] = None
+
+    def update_status(self, tickets):
+        if not self.update_platform:
+            return {"stage": "unsupported"}
+        ticket = tickets.get(self.update_platform)
+        if not ticket:
+            return {"stage": "unpublished"}
+        target = ticket["version"]
+        if update_version(self.app_version) >= update_version(target):
+            return {"stage": "current", "target": target}
+        if self.update_report and self.update_report["target"] == target:
+            return self.update_report
+        return {"stage": "available", "target": target}
 
     def update_addresses(self, message):
         # Missing fields mean a legacy heartbeat; an explicit empty/invalid
@@ -482,6 +517,7 @@ class RelayServer:
             host.ssh_session_limit = min(limit, MAX_SSH_SESSIONS_PER_HOST)
         if isinstance(hello.get("updatePlatform"), str) and hello["updatePlatform"] in UPDATE_PLATFORMS and update_version(hello.get("appVersion")):
             host.update_platform, host.app_version = hello["updatePlatform"], hello["appVersion"]
+            host.update_report = update_report(hello)
 
         old_host = None
         async with self.state_lock:
@@ -502,6 +538,7 @@ class RelayServer:
                 if message.get("type") != "heartbeat":
                     raise ValueError("主机控制消息无效")
                 host.last_seen = time.monotonic()
+                host.update_report = update_report(message)
                 host.update_addresses(message)
                 host.update_services(message)
                 await self._write_host(host, {"type": "heartbeat", "addressReporting": True, **self.updates.offer(hello)})
@@ -530,6 +567,9 @@ class RelayServer:
         if (type(offset) is not int or not 0 <= offset < MAX_CONNECTIONS or
                 type(page_size) is not int or not 1 <= page_size <= 32):
             raise ValueError("目录分页参数无效")
+        include_updates = paged and request.get("updateStatus") is True and page_size <= 16
+        if include_updates:
+            self.updates.refresh()
         now = time.monotonic()
         async with self.state_lock:
             devices = [
@@ -541,6 +581,7 @@ class RelayServer:
                     "platform": host.platform,
                     "buildStamp": host.build_stamp,
                     "appVersion": host.app_version,
+                    **({"updateStatus": host.update_status(self.updates.tickets)} if include_updates else {}),
                     "busy": host.active_sessions > 0
                     or any(
                         item.device_id == host.device_id and item.service == "desktop"
@@ -974,6 +1015,9 @@ async def run(config_path: str) -> None:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--version"]:
+        print(RELAY_RELEASE_VERSION)
+        return 0
     config_path = (
         sys.argv[1]
         if len(sys.argv) > 1

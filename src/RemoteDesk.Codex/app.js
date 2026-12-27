@@ -10,6 +10,7 @@ let readFailed = false, observedTurn = null;
 let threadBusy = false, archived = false, preferencesChanged = false, requestInFlight = false;
 let speed = '', speedModel = '';
 let transport, closeTransport, closed = false, privateStdio = false;
+let connectionEpoch = 0, reconnecting = false, initializedOnce = false;
 let deferredImages = true, remoteDrain = false;
 let fullHistoryOnly = false, omitExcludeTurns = false, awaitingTurn = false;
 let release = Promise.resolve(), writerConflict = false;
@@ -18,6 +19,136 @@ const queuedItems = new Map();
 let paint = 0, paintDelay = 0, lastPaint = 0, queuedChars = 0, listedArchive = null;
 function status(text) { el('status').textContent = text; }
 function errorText(e) { return e && e.message || String(e); }
+// A single wire can carry many conversations. Keep background work separate
+// from the visible transcript, and never acquire a writer just to observe it.
+const tasks = new Map();
+let detachedTimer = 0;
+function taskLabel(task) {
+    if (task.done) return task.done === 'completed' ? '已完成' : task.done === 'failed' ? '失败' :
+        task.done === 'interrupted' ? '已停止' : '查看进度';
+    if (!connected) return '待恢复';
+    if (task.approvals.size || task.thread.status?.activeFlags?.includes('waitingOnApproval')) return '待确认';
+    if (task.thread.status?.activeFlags?.includes('waitingOnUserInput')) return '待补充';
+    return task.check ? '核对中' : '进行中';
+}
+function renderTasks() {
+    const strip = el('taskStrip');
+    const other = [...tasks.values()].filter(t => t.thread.id !== current?.id);
+    strip.hidden = !other.length;
+    const buttons = other.map(task => {
+        const b = document.createElement('button'), badge = document.createElement('b');
+        b.type = 'button';
+        badge.textContent = taskLabel(task);
+        b.dataset.attention = String(['待确认','待补充','失败'].includes(badge.textContent));
+        const thread = task.thread;
+        const name = thread.name || thread.preview || thread.cwd || '未命名对话';
+        b.title = badge.textContent + ' · ' + name;
+        b.append(badge, name);
+        b.disabled = !connected || sending || joining !== null;
+        b.onclick = () => { if (tasks.get(thread.id) === task) void openThread(thread, false); };
+        return b;
+    });
+    strip.replaceChildren(...buttons);
+    for (const button of el('threads').children) button.updateNote();
+}
+function trackTurn(thread, turnId) {
+    const previous = tasks.get(thread.id);
+    if (previous?.turnId === turnId && !previous.done) return previous;
+    const task = {thread, turnId, live:true, approvals:new Map(), output:new Map()};
+    tasks.set(thread.id,task);
+    renderTasks();
+    return task;
+}
+function finishTask(task, result) {
+    if (!task || task.done) return;
+    task.done = result || 'unknown';
+    task.approvals.clear();
+    if (task.live && !closed && connected) releaseThread(task.thread.id);
+    task.live = false;
+    if (task.thread.id === current?.id && !loading) tasks.delete(task.thread.id);
+    // Bound unread completed cards even during a long session.
+    const finished = [...tasks.values()].filter(t => t.done);
+    if (finished.length > 8) tasks.delete(finished[0].thread.id);
+    renderTasks();
+}
+function backgroundEvent(task, method, p) {
+    if (task.done) return;
+    if (method === 'thread/name/updated') task.thread.name = p.threadName;
+    else if (method === 'thread/status/changed') task.thread.status = p.status;
+    else if (method === 'turn/completed' && task.turnId === p.turn?.id) {
+        finishTask(task, p.turn.status); return;
+    } else return;
+    renderTasks();
+}
+// Some app-server versions persist only completed items. Cache a bounded
+// text tail for a running turn so switching away cannot split a live reply.
+function cacheOutput(task, method, p) {
+    if (task.done || (p.turnId && task.turnId !== p.turnId)) return;
+    const delta = method === 'item/agentMessage/delta';
+    if (!delta && (p.item?.type !== 'agentMessage' || !['item/started','item/completed'].includes(method))) return;
+    const id = delta ? p.itemId : p.item.id;
+    if (!id) return;
+    const prior = task.output.get(id);
+    if (delta && prior === null) return;
+    const value = delta ? (prior || '') + (p.delta || '') : (p.item.text || '');
+    task.output.set(id,value.length <= 262144 ? value : null);
+    if (task.output.size > 4) task.output.delete(task.output.keys().next().value);
+}
+function restoreTask(task, last) {
+    task.thread = current;
+    task.check = false;
+    // A reconnect only observes history. Only the exact turn we started
+    // may be interrupted, never work that a different client began later.
+    task.observed = !task.live && threadBusy && last?.id === task.turnId && last.status === 'inProgress';
+    const show = task.live && !task.done &&
+        !(last?.id === task.turnId && ['completed','interrupted','failed'].includes(last.status));
+    if (!show && !task.done && (!threadBusy || task.live)) finishTask(task,last?.id === task.turnId ? last.status : 'unknown');
+    const box = el('transcript'), pinned = atLatest(box);
+    for (const [id,text] of task.output) {
+        const history = rows.get(id)?.mdSource || '';
+        if (text && (!history || (show && text.length > history.length && text.startsWith(history))))
+            message(id,'agentMessage',text,true,el('messages'));
+    }
+    if (pinned) box.scrollTop = box.scrollHeight;
+    if (show) {
+        activeTurn = startedTurn = task.turnId;
+        resumed = threadBusy = true;
+        for (const request of task.approvals.values()) serverRequest(request);
+    } else if (task.done) {
+        threadBusy = current.status?.type === 'active' && last?.status === 'inProgress' && last.id !== task.turnId;
+        tasks.delete(current.id);
+    }
+    renderTasks();
+}
+function stoppableTurn() {
+    if (startedTurn && startedTurn === activeTurn) return startedTurn;
+    const task = tasks.get(current?.id);
+    return threadBusy && !loading && !readFailed && task?.observed && !task.done ? task.turnId : null;
+}
+function observeDetached() {
+    clearTimeout(detachedTimer);
+    const candidates = [...tasks.values()].filter(t => !t.live && !t.done && t.thread.id !== current?.id);
+    if (!candidates.length || !connected) return;
+    const epoch = connectionEpoch;
+    detachedTimer = setTimeout(async () => {
+        for (const task of candidates) {
+            const id = task.thread.id;
+            if (!connected || epoch !== connectionEpoch) return;
+            if (id === current?.id || task.done || tasks.get(id) !== task) continue;
+            try {
+                const {thread} = await rpc('thread/read',{threadId:id,includeTurns:false});
+                if (epoch !== connectionEpoch || id === current?.id || tasks.get(id) !== task) continue;
+                task.thread = thread; task.check = false;
+                if (thread.status?.type !== 'active') {
+                    const latest = fullHistoryOnly ? null : (await turnPage(id,null)).data?.[0];
+                    if (epoch !== connectionEpoch || id === current?.id || tasks.get(id) !== task) continue;
+                    finishTask(task,latest?.id === task.turnId ? latest.status : 'unknown');
+                } else renderTasks();
+            } catch { task.check = true; }
+        }
+        if (connected && epoch === connectionEpoch) observeDetached();
+    },5000);
+}
 function replyStatus() {
     if (privateStdio) return window.RemoteCodex ? '正在回复 · 请保持连接，关闭面板可能中断任务' :
         '正在回复 · 可关闭面板，请保留本机 SSH 窗口和网络连接';
@@ -26,7 +157,7 @@ function replyStatus() {
 function leaveWarning() {
     if (closed) return '';
     if (awaitingTurn || unconfirmed.size) return '远端尚未确认收到这条消息。断开后请先检查历史对话，避免重复发送。仍要断开吗？';
-    if (privateStdio && window.RemoteCodex && startedTurn) return '兼容连接断开后，这一轮回复可能中断。仍要断开吗？';
+    if (privateStdio && window.RemoteCodex && (startedTurn || [...tasks.values()].some(t => !t.done))) return '兼容连接断开后，进行中的回复可能中断。仍要断开吗？';
     return '';
 }
 function controls() {
@@ -34,33 +165,37 @@ function controls() {
     const blocked = readFailed || checkSend;
     el('retryRead').hidden = !connected || !blocked || loading || sending || Boolean(activeTurn);
     el('retryRead').textContent = checkSend ? '核对发送结果' : '重新加载';
-    el('send').disabled = blocked || !connected || loading || sending || joining !== null || threadBusy || archived || !el('prompt').value.trim();
-    el('stop').hidden = !startedTurn || startedTurn !== activeTurn || !connected;
+    const noInput = attachments.busy || (!el('prompt').value.trim() && !attachments.count);
+    el('send').disabled = blocked || !connected || loading || sending || joining !== null || threadBusy || archived || noInput;
+    el('stop').hidden = !stoppableTurn() || !connected;
     el('send').hidden = !el('stop').hidden;
-    el('stop').disabled = sending || requestInFlight || startedTurn !== activeTurn;
+    el('stop').disabled = sending || requestInFlight || el('stop').hidden;
     el('reviewRequest').hidden = blocked || !connected || archived || resumed || !current?.status?.activeFlags?.includes('waitingOnApproval');
     el('reviewRequest').disabled = loading || sending || joining !== null;
     el('model').disabled = el('effort').disabled = el('speed').disabled = loading || sending || threadBusy || archived || !connected;
     el('prompt').disabled = connected && (loading || sending || archived);
     el('prompt').readOnly = !connected;
+    attachments.lock(el('prompt').readOnly || el('prompt').disabled);
     el('cwd').disabled = !connected || sending;
-    el('newChat').disabled = !connected || sending || Boolean(activeTurn);
-    el('fork').hidden = blocked || !connected || archived || !current || (!writerConflict && !(threadBusy && !activeTurn));
-    el('fork').disabled = loading || sending || joining !== null || !el('prompt').value.trim();
+    el('newChat').disabled = !connected || sending || joining !== null;
+    for (const button of el('taskStrip').children) button.disabled = el('newChat').disabled;
+    el('fork').hidden = blocked || !connected || archived || !current || (!writerConflict && !(threadBusy && !activeTurn && !tasks.has(current.id)));
+    el('fork').disabled = loading || sending || joining !== null || noInput;
 }
 function rpc(method, params) {
-    if (closed) return Promise.reject(new Error('连接已断开'));
+    if (closed || (reconnecting && !connected && method !== 'initialize')) return Promise.reject(new Error('连接已断开'));
     const id = ++sequence;
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => { pending.delete(id); reject(new Error('远端响应超时，请刷新状态后重试。')); }, 60000);
         pending.set(id, { method, resolve, reject, timer });
-        Promise.resolve().then(() => transport({id, method, params})).catch(e => {
+        Promise.resolve().then(() => pending.has(id) && transport({id, method, params})).catch(e => {
             clearTimeout(timer); pending.delete(id); reject(e);
         });
     });
 }
 function stopClient(note) {
     if (closed) return;
+    clearTimeout(detachedTimer);
     stopFollowing();
     flushItems();
     closed = true; connected = false; renderSpeed(true);
@@ -118,6 +253,23 @@ function setHeading(thread) {
     el('title').textContent = thread?.name || thread?.preview || '已有对话';
     el('project').textContent = thread?.cwd || '';
 }
+function canSwitch() {
+    if (!connected || sending || joining !== null) return false;
+    if (attachments.busy) { status('图片还在处理中，请稍后切换。'); return false; }
+    // Keep unsent image bytes in memory only, with a bound across all threads.
+    if (attachments.count) {
+        let size = 0;
+        for (const [id,draft] of drafts) {
+            if (id !== (current?.id || '')) for (const f of draft.files || []) size += f.url.length;
+        }
+        for (const f of attachments.snapshot()) size += f.url.length;
+        if (size > 8 * 1024 * 1024) {
+            closeHistoryOverlay();
+            status('图片草稿占用已达上限。请先发送或移除几张图片。'); return false;
+        }
+    }
+    return true;
+}
 function newView(thread, isArchived) {
     stopFollowing();
     resetImages();
@@ -125,14 +277,14 @@ function newView(thread, isArchived) {
     codeQueue.clear();
     joining = null;
     el('approvals').replaceChildren();
-    if (resumed && current && !activeTurn && !unconfirmed.has(current.id)) releaseThread(current.id);
+    if (resumed && current && !activeTurn && !unconfirmed.has(current.id) && !tasks.get(current.id)?.live) releaseThread(current.id);
     readFailed = false;
     writerConflict = false;
     const old = current?.id || '';
     if (old !== (thread?.id || '')) speed = '';
     drafts.delete(old);
-    if (el('prompt').value || preferencesChanged || (!old && el('cwd').value)) {
-        drafts.set(old,{text:el('prompt').value,cwd:el('cwd').value,model:el('model').value,effort:el('effort').value,changed:preferencesChanged});
+    if (el('prompt').value || attachments.count || preferencesChanged || (!old && el('cwd').value)) {
+        drafts.set(old,{text:el('prompt').value,files:attachments.snapshot(),cwd:el('cwd').value,model:el('model').value,effort:el('effort').value,changed:preferencesChanged});
         if (drafts.size > 30) drafts.delete(drafts.keys().next().value);
     }
     ++view; current = thread; archived = isArchived; activeTurn = startedTurn = null; resumed = false;
@@ -149,6 +301,7 @@ function newView(thread, isArchived) {
     }
     if (mobile.matches) showHistory(false);
     const draft = drafts.get(thread?.id || '');
+    attachments.restore(draft?.files);
     if (draft) {
         el('prompt').value = draft.text; el('cwd').value = draft.cwd;
     }
@@ -156,6 +309,7 @@ function newView(thread, isArchived) {
         preferencesChanged = true; el('model').value = draft.model;
         reasoning(draft.effort); renderSpeed();
     } else chooseDefaults();
+    renderTasks(); observeDetached();
     controls();
 }
 const speedLabels = new Map([['priority','Fast 快速'],['ultrafast','Ultrafast 极速']]);
@@ -269,8 +423,10 @@ function threadButton(t, isArchived) {
     let busy = t.status?.type === 'active';
     button.updateNote = (active = busy) => {
         busy = active;
+        const draft = drafts.get(t.id);
         note.textContent = unconfirmed.has(t.id) ? '待核对 · ' :
-            current?.id !== t.id && drafts.get(t.id)?.text ? '草稿 · ' :
+            tasks.has(t.id) ? taskLabel(tasks.get(t.id)) + ' · ' :
+            current?.id !== t.id && (draft?.text || draft?.files?.length) ? '草稿 · ' :
             !isArchived && busy ? '进行中 · ' : '';
     };
     button.updateNote(current?.id === t.id ? threadBusy : busy);
@@ -290,9 +446,9 @@ function threadButton(t, isArchived) {
     }
     const sub = document.createElement('small'); sub.textContent = t.cwd || ''; button.append(sub);
     button.onclick = () => {
-        if (activeTurn || sending) {
+        if (sending || joining !== null) {
             closeHistoryOverlay();
-            status(startedTurn ? '请先等待当前回复结束，或点「停止生成」后切换对话。' : '当前对话正在运行，请稍后切换。');
+            status('正在等待远端确认，请稍后切换。');
         } else void openThread(t, isArchived);
     };
     return button;
@@ -448,10 +604,12 @@ function lastTurnStatus(turn) {
     if (turn?.status === 'interrupted') return '上轮记录为已中断 · 可在原应用核对进度。';
     return turn?.status === 'completed' ? '本轮已完成 · 可继续此对话' : '可继续此对话';
 }
-async function openThread(t, isArchived) {
-    if (closed || sending || activeTurn || joining !== null) return;
+async function openThread(t, isArchived, recovering = false) {
+    if (closed || !connected || sending || joining !== null) return;
     const same = current?.id === t.id && archived === isArchived;
+    if (same && activeTurn) { closeHistoryOverlay(); return; }
     if (same && loading) return;
+    if (!same && !canSwitch()) return;
     if (same) {
         stopFollowing();
         closeHistoryOverlay();
@@ -465,12 +623,16 @@ async function openThread(t, isArchived) {
         const last = await loadTurns(thread, false, generation, same && rows.size > 0);
         if (!closed && generation === view && !activeTurn) {
             readFailed = false;
-            const checked = unconfirmed.delete(thread.id);
+            const checked = !recovering && unconfirmed.delete(thread.id);
             if (checked && !threadBusy) releaseThread(thread.id);
+            const task = tasks.get(thread.id);
+            if (task) restoreTask(task,last);
             updateCurrentNote();
-            status(isArchived ? '已归档 · 可查看历史' : threadBusy ? observingStatus() :
+            status(isArchived ? '已归档 · 可查看历史' :
+                unconfirmed.has(thread.id) ? '已恢复连接。请先核对发送结果。' :
+                task?.approvals.size ? '远端正在等待操作确认。' : activeTurn ? replyStatus() : threadBusy ? observingStatus() :
                 checked ? '已刷新。请核对最后一条消息，再决定是否重发。' : lastTurnStatus(last));
-            if (threadBusy && !isArchived) followThread(thread.id, generation);
+            if (threadBusy && !isArchived && !activeTurn) followThread(thread.id, generation);
         }
     } catch (e) {
         if (!closed && generation === view && !activeTurn) {
@@ -503,8 +665,14 @@ function followThread(id, generation) {
             if (!observing()) return;
             current.status = thread.status;
             threadBusy = thread.status?.type === 'active';
+            const task = tasks.get(id);
+            if (task && !task.live) {
+                task.thread = current;
+                task.observed = threadBusy && last?.id === task.turnId && last.status === 'inProgress';
+            }
             updateCurrentNote();
             if (!threadBusy) {
+                finishTask(tasks.get(id),last?.status);
                 syncPreferences(thread);
                 el('approvals').replaceChildren();
                 if (resumed && !activeTurn) releaseThread(id);
@@ -525,14 +693,18 @@ async function refreshFinishedThread(thread) {
             loadTurns(thread, false, view, true)
         ]);
         if (epoch === followEpoch && !threadBusy && !sending) {
+            finishTask(tasks.get(thread.id),last?.status);
             syncPreferences(read.thread);
             status(lastTurnStatus(last));
         }
     } catch (e) { if (epoch === followEpoch) status('刷新对话失败 · ' + errorText(e)); }
 }
 function releaseThread(threadId) {
-    resumed = false;
-    release = rpc('thread/unsubscribe',{threadId}).catch(() => {});
+    const releasing = rpc('thread/unsubscribe',{threadId}).catch(() => {});
+    if (current?.id === threadId) {
+        resumed = false;
+        release = releasing;
+    }
 }
 function writerBusy(e) { return /active writer|already.*writ|thread.*in use/i.test(errorText(e)); }
 async function attachThread(method, params) {
@@ -548,24 +720,34 @@ async function attachThread(method, params) {
     }
 }
 async function resumeThread(params) {
+    const epoch = connectionEpoch;
     try { return await attachThread('thread/resume', params); }
     catch (error) {
         if (!writerBusy(error)) throw error;
         // Another panel may have just unsubscribed. Only retry acquiring the thread, never a submitted turn.
         await new Promise(resolve => setTimeout(resolve, 1500));
+        if (closed || epoch !== connectionEpoch) throw error;
         return attachThread('thread/resume', params);
     }
 }
 async function sendTurn(fork = false) {
     const input = el('prompt').value;
-    if (!input.trim() || (fork ? el('fork').disabled || el('fork').hidden : el('send').disabled)) return;
+    if (attachments.busy || (!input.trim() && !attachments.count) ||
+        (fork ? el('fork').disabled || el('fork').hidden : el('send').disabled)) return;
+    const files = attachments.snapshot();
+    const modalities = models.get(el('model').value)?.inputModalities;
+    if (files.length && Array.isArray(modalities) && modalities.length && !modalities.includes('image')) {
+        status('当前模型不支持图片，请切换模型或移除图片。'); return;
+    }
     const source = current, generation = view, conflict = writerConflict;
     sending = true; controls();
     try {
         await release;
+        if (closed || generation !== view) return;
         if (!resumed || fork) {
             if (current && !fork) {
                 const read = await rpc('thread/read',{threadId:current.id,includeTurns:false});
+                if (closed || generation !== view) return;
                 if (read.thread.status?.type === 'active') {
                     current.status = read.thread.status; threadBusy = true;
                     followThread(current.id, generation);
@@ -589,7 +771,7 @@ async function sendTurn(fork = false) {
             setHeading(current); el('cwdRow').hidden = true;
         }
         stopFollowing();
-        const params = {threadId:current.id, input:[{type:'text', text:input, text_elements:[]}]};
+        const params = {threadId:current.id, input:attachments.input(input,files)};
         const model = el('model').value;
         if (model && (preferencesChanged || speed || fork)) params.model = model;
         if ((preferencesChanged || fork) && model) {
@@ -607,7 +789,8 @@ async function sendTurn(fork = false) {
             // This writer can receive the turn notification before the RPC reply.
             // Missing both is ambiguous. Never repeat the write automatically.
             if (closed || generation !== view) return;
-            if (e.code != null) {
+            // DOMException.code (e.g. AbortError = 20) is not a server rejection.
+            if (e.rpcRejected || (Number.isInteger(e.code) && e.code < 0) || [400,413].includes(e.httpStatus)) {
                 if (!source || fork) {
                     releaseThread(current.id);
                     current = source; writerConflict = conflict;
@@ -633,10 +816,12 @@ async function sendTurn(fork = false) {
         if (params.effort) current.reasoningEffort = params.effort;
         drafts.delete(source?.id || '');
         if (el('prompt').value === input) el('prompt').value = '';
-        if (!current.preview) current.preview = input.slice(0,100);
+        attachments.clear();
+        if (!current.preview) current.preview = input.slice(0,100) || files.length + ' 张图片';
         setHeading(current);
         if (result.turn && result.turn.status === 'inProgress' && !completed.has(result.turn.id)) {
             activeTurn = startedTurn = result.turn.id; threadBusy = true;
+            trackTurn(current,startedTurn);
             status(replyStatus());
         }
         rememberCurrent();
@@ -647,10 +832,18 @@ async function sendTurn(fork = false) {
             } else status(errorText(e));
         }
     }
-    finally { awaitingTurn = false; observedTurn = null; if (generation === view) { sending = false; controls(); } }
+    finally {
+        if (generation === view) {
+            awaitingTurn = false; observedTurn = null; sending = false; controls();
+        }
+    }
 }
 function serverRequest(msg) {
     const p = msg.params || {}, method = msg.method;
+    const task = tasks.get(p.threadId);
+    if (task?.live && (!p.turnId || task.turnId === p.turnId)) {
+        task.approvals.set(msg.id,msg); renderTasks();
+    } else if (task && (task.done || p.turnId && task.turnId !== p.turnId)) return;
     if (!current || p.threadId !== current.id || (!resumed && joining !== current.id)) return;
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
         if (Array.from(el('approvals').children).some(card => card.dataset.request === String(msg.id))) return;
@@ -662,10 +855,12 @@ function serverRequest(msg) {
         for (const [label,decision] of [['拒绝','decline'],['允许这一次','accept']]) {
             const choice = document.createElement('button'); choice.type = 'button'; choice.textContent = label;
             choice.onclick = async () => {
-                if (closed || !card.isConnected || current?.id !== p.threadId || (!resumed && joining !== p.threadId)) return;
+                if (closed || !connected || !card.isConnected || current?.id !== p.threadId || (!resumed && joining !== p.threadId)) return;
+                if (task && task.approvals.get(msg.id) !== msg) return;
+                task?.approvals.delete(msg.id);
                 card.remove();
                 try { await transport({id:msg.id, result:{decision}}); }
-                catch (e) { stopClient(errorText(e)); }
+                catch (e) { if (!closed && connected) status('审批结果未确认，请在远端核对。' + errorText(e)); }
             };
             card.append(choice);
         }
@@ -680,13 +875,25 @@ function receive(msg) {
         if (msg.method) { serverRequest(msg); return; }
         const wait = pending.get(msg.id); if (!wait) return;
         pending.delete(msg.id); clearTimeout(wait.timer);
-        if (msg.error) { const e = new Error(msg.error.message || '远端请求失败'); e.code = msg.error.code; wait.reject(e); }
+        if (msg.error) { const e = new Error(msg.error.message || '远端请求失败'); e.code = msg.error.code; e.rpcRejected = true; wait.reject(e); }
         else wait.resolve(msg.result); return;
     }
     const p = msg.params || {};
     if (msg.method === 'serverRequest/resolved') {
+        for (const task of tasks.values()) {
+            if ((!p.threadId || p.threadId === task.thread.id) && task.approvals.delete(p.requestId)) renderTasks();
+        }
+        if (p.threadId && p.threadId !== current?.id) return;
         for (const card of el('approvals').children) if (card.dataset.request === String(p.requestId)) card.remove();
         return;
+    }
+    const task = tasks.get(p.threadId);
+    if (task) {
+        cacheOutput(task,msg.method,p);
+        if (p.threadId !== current?.id || loading) {
+            backgroundEvent(task,msg.method,p);
+            return;
+        }
     }
     if (!current || p.threadId !== current.id) return;
     if (!resumed && joining !== current.id && msg.method !== 'thread/status/changed' && msg.method !== 'thread/name/updated') return;
@@ -703,7 +910,10 @@ function receive(msg) {
     }
     if (msg.method === 'turn/started') {
         if (completed.has(p.turn.id)) return;
-        if (awaitingTurn) observedTurn = p.turn;
+        if (awaitingTurn) {
+            observedTurn = p.turn;
+            trackTurn(current,p.turn.id);
+        }
         activeTurn = p.turn.id; threadBusy = true; status(replyStatus());
     }
     else if (msg.method === 'turn/completed') {
@@ -719,6 +929,7 @@ function receive(msg) {
         if (pinned) box.scrollTop = box.scrollHeight;
         updateJump();
         el('approvals').replaceChildren();
+        if (task?.turnId === p.turn.id) finishTask(task,p.turn.status);
         if (resumed) releaseThread(p.threadId);
         status(p.turn.status === 'interrupted' ? '已停止生成' : lastTurnStatus(p.turn));
     } else if (msg.method === 'thread/status/changed') {
@@ -742,7 +953,52 @@ function receive(msg) {
     else return;
     updateCurrentNote(); controls();
 }
+function beginReconnect(attempt, maxAttempts) {
+    if (closed) return;
+    // Invalidate every callback from the old socket, including delayed
+    // writer retries. Keep the mounted history, viewport and unsent files.
+    ++connectionEpoch; ++directory; ++view;
+    stopFollowing(); clearTimeout(detachedTimer);
+    flushItems(); disconnectImages();
+    if (awaitingTurn && current) {
+        if (!observedTurn) unconfirmed.set(current.id,current);
+        else { el('prompt').value = ''; attachments.clear(); }
+    }
+    for (const task of tasks.values()) {
+        if (task.done) continue;
+        task.approvals.clear(); task.live = false; task.check = true;
+    }
+    for (const item of pending.values()) { clearTimeout(item.timer); item.reject(Error('连接已中断')); }
+    pending.clear();
+    activeTurn = startedTurn = observedTurn = joining = null;
+    release = Promise.resolve();
+    reconnecting = true;
+    connected = loading = sending = awaitingTurn = requestInFlight = resumed = false;
+    el('approvals').replaceChildren();
+    for (const id of ['refresh','archived','older','moreThreads']) el(id).disabled = true;
+    for (const button of el('threads').children) button.disabled = true;
+    el('compat').textContent = '正在重连';
+    status('连接中断，正在重连（' + attempt + '/' + maxAttempts + '）…');
+    renderTasks(); controls();
+}
+async function restoreConnection(epoch) {
+    if (closed || epoch !== connectionEpoch) return;
+    reconnecting = false;
+    for (const id of ['refresh','archived','older','moreThreads']) el(id).disabled = false;
+    for (const button of el('threads').children) button.disabled = false;
+    resumeImages();
+    renderTasks();
+    const t = current;
+    status('已重新连接。');
+    const reading = t ? openThread(t,archived,true) : Promise.resolve();
+    observeDetached();
+    await Promise.all([reading,listThreads()]);
+    if (closed || epoch !== connectionEpoch) return;
+    if (!models.size) await getModels().catch(() => {});
+    controls();
+}
 async function initialize(label) {
+    const epoch = connectionEpoch;
     el('hostName').textContent = label || '';
     el('compat').textContent = privateStdio ? (window.RemoteCodex ? '需保持连接' : '需保留 SSH') :
         remoteDrain ? '可后台运行 6 小时' : '可后台运行';
@@ -758,12 +1014,19 @@ async function initialize(label) {
             deferredImages = false;
             await rpc('initialize',{clientInfo,capabilities:{}});
         }
+        if (closed || epoch !== connectionEpoch) return;
         await transport({method:'initialized',params:{}});
-        if (closed) return;
-        connected = true; el('compat').hidden = false;
+        if (closed || epoch !== connectionEpoch) return;
+        connected = initializedOnce = true; el('compat').hidden = false;
+        if (reconnecting) { await restoreConnection(epoch); return; }
         status(privateStdio ? el('host').title : '已连接 · 选择历史对话或开始新对话'); controls();
         await Promise.all([listThreads(), getModels().catch(e => { if (!closed) status('模型列表暂不可用，可用远端默认模型。'+errorText(e)); })]);
-    } catch (e) { stopClient('无法连接远端 Codex · '+errorText(e)); }
+    } catch (e) {
+        if (epoch === connectionEpoch && !closed) {
+            stopClient('无法连接远端 Codex · '+errorText(e));
+            void closeTransport?.();
+        }
+    }
 }
 el('compose').onsubmit = e => { e.preventDefault(); void sendTurn(); };
 el('fork').onclick = () => { void sendTurn(true); };
@@ -778,7 +1041,7 @@ el('model').onchange = () => {
 el('effort').onchange = () => { preferencesChanged = true; };
 el('speed').onchange = changeSpeed;
 el('newChat').onclick = () => {
-    if (el('newChat').disabled) return;
+    if (el('newChat').disabled || !canSwitch()) return;
     if (el('archived').checked) {
         el('archived').checked = false;
         void listThreads();
@@ -797,21 +1060,23 @@ el('older').onclick = () => {
 el('historyToggle').onclick = () => showHistory(el('history').hidden);
 el('reviewRequest').onclick = async () => {
     if (!current || el('reviewRequest').disabled || el('reviewRequest').hidden) return;
-    const id = current.id, generation = view;
+    const id = current.id, generation = view, epoch = connectionEpoch;
     joining = id; controls();
     try {
         await attachThread('thread/resume',{threadId:id,excludeTurns:true});
         if (generation === view) resumed = true;
-        else if (current?.id !== id && !closed) await rpc('thread/unsubscribe',{threadId:id});
+        else if (epoch === connectionEpoch && current?.id !== id && !closed) await rpc('thread/unsubscribe',{threadId:id});
     } catch (e) { if (!closed && generation === view) status('请在原 Codex 窗口处理本次确认 · '+errorText(e)); }
     finally { if (generation === view) { joining = null; controls(); } }
 };
 el('stop').onclick = async () => {
-    if (!current || !activeTurn || el('stop').disabled) return;
+    const turnId = stoppableTurn();
+    if (!current || !turnId || el('stop').disabled) return;
+    const generation = view, epoch = connectionEpoch;
     requestInFlight = true; controls(); status('正在停止生成…');
-    try { await rpc('turn/interrupt',{threadId:current.id,turnId:activeTurn}); }
-    catch(e) { status(errorText(e)); }
-    finally { requestInFlight=false; controls(); }
+    try { await rpc('turn/interrupt',{threadId:current.id,turnId}); }
+    catch(e) { if (generation === view && !closed) status(errorText(e)); }
+    finally { if (epoch === connectionEpoch) { requestInFlight=false; controls(); } }
 };
 el('disconnect').onclick = async () => {
     const warning = leaveWarning();
@@ -819,16 +1084,23 @@ el('disconnect').onclick = async () => {
     stopClient('已断开。');
     try { await closeTransport(); } catch { /* The SSH transport may already have closed. */ }
 };
+attachments.init();
 window.codexClosed = stopClient;
 let wire;
 function connectWire(label, accept, pong) {
+    const epoch = connectionEpoch;
     wire = new CodexWire(accept, (stdio, drain) => {
         remoteDrain = Boolean(drain);
         privateStdio = stdio && !remoteDrain;
         void initialize(label);
     }, receive, data => {
-        Promise.resolve().then(() => pong(data)).catch(e => stopClient(errorText(e)));
-    }, () => stopClient('已离开远端 Codex 后台服务'), id => {
+        Promise.resolve().then(() => !closed && epoch === connectionEpoch && pong(data)).catch(() => {
+            if (epoch === connectionEpoch && !closed) status('连接不稳定，正在等待远端响应…');
+        });
+    }, () => {
+        stopClient('已离开远端 Codex 后台服务');
+        void closeTransport?.();
+    }, id => {
         const request = pending.get(id);
         if (!['thread/images/read','thread/turns/list','thread/read'].includes(request?.method)) return false;
         receive({id,error:{code:-32090,message:'远端返回的图片或对话过大，请在原应用中查看。'}});
@@ -836,53 +1108,108 @@ function connectWire(label, accept, pong) {
     });
 }
 if (window.RemoteCodex) {
+    let session = '', lastChunk = -1;
     window.codexBack = panelBack;
-    transport = msg => { if (!window.RemoteCodex.send(JSON.stringify(msg))) throw new Error('SSH 未就绪或发送队列已满。'); };
+    transport = msg => { if (!window.RemoteCodex.send(JSON.stringify(msg),session)) throw new Error('SSH 未就绪或发送队列已满。'); };
     closeTransport = () => window.RemoteCodex.close();
-    window.codexConnected = (label, accept) => connectWire(label, accept, data => {
-        if (!window.RemoteCodex.pong(data)) throw new Error('无法发送 Codex 心跳。');
-    });
-    let lastChunk = -1;
-    window.codexOutput = (base64, sequence) => {
+    window.codexReconnecting = (attempt,limit) => { session = ''; beginReconnect(attempt,limit); };
+    window.codexConnected = (label,accept) => {
+        if (closed) return;
+        session = accept; lastChunk = -1;
+        connectWire(label,accept,data => {
+            if (!window.RemoteCodex.pong(data,accept)) throw new Error('无法发送 Codex 心跳。');
+        });
+    };
+    window.codexOutput = (base64, sequence, accept) => {
+        if (closed || !session || session !== accept) return;
         try {
             if (sequence <= lastChunk) return;
             if (lastChunk >= 0 && sequence !== lastChunk + 1) throw new Error('Codex 消息接收不完整，请重新连接。');
             lastChunk = sequence;
             wire.push(base64);
         } catch (e) { stopClient(errorText(e)); window.RemoteCodex.close(); }
-        finally { window.RemoteCodex.ack(sequence); }
+        finally { window.RemoteCodex.ack(sequence,accept); }
     };
     window.RemoteCodex.ready();
 } else {
     const token = location.hash.slice(1);
+    let session = '';
     const post = async (name, data) => {
-        const response = await fetch('/api/'+name,{method:'POST',cache:'no-store',credentials:'omit',keepalive:name === 'close',
-            headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(data)});
-        if (!response.ok) {
-            const detail = await response.json().catch(() => ({}));
-            throw new Error(detail.error || (response.status === 409 ? '此面板已在其他标签页打开。请返回原标签页，或从 RemoteDesk 重新打开。' :
-                response.status === 410 ? 'SSH 已结束。请核对目标系统、SSH 登录和 Codex 安装。' : '本机面板请求失败（HTTP '+response.status+'）'));
-        }
-        return response.json();
+        const headers = {Authorization:'Bearer '+token,'Content-Type':'application/json'};
+        if (session && ['send','pong','events'].includes(name)) headers['X-RemoteDesk-Session'] = session;
+        const abort = new AbortController();
+        const timeout = setTimeout(() => abort.abort(),name === 'events' ? 35000 : 45000);
+        try {
+            const response = await fetch('/api/'+name,{method:'POST',cache:'no-store',credentials:'omit',keepalive:name === 'close',
+                signal:abort.signal,headers,body:JSON.stringify(data)});
+            if (!response.ok) {
+                const detail = await response.json().catch(() => ({}));
+                const error = new Error(detail.error || (response.status === 409 ? '面板连接已变更。请返回原标签页，或从 RemoteDesk 重新打开。' :
+                    response.status === 410 ? 'SSH 已结束。请核对目标系统、SSH 登录和 Codex 安装。' : '本机面板请求失败（HTTP '+response.status+'）'));
+                error.httpStatus = response.status;
+                throw error;
+            }
+            return await response.json();
+        } finally { clearTimeout(timeout); }
     };
     transport = msg => post('send',msg);
-    closeTransport = () => post('close',{});
+    closeTransport = () => post('close',{}).catch(() => {});
+    const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
+    // Only retry reads with the same sequence. The local bridge holds the last
+    // batch until the next sequence is requested. Never retry writes here.
+    async function readBatch(sequence) {
+        for (let i=0; !closed; i++) {
+            try { return await post('events',{sequence}); }
+            catch (e) {
+                if (i >= 3 || (e.httpStatus && e.httpStatus !== 503)) throw e;
+                await delay([400,1200,3000][i]);
+            }
+        }
+    }
+    const waits = [1000,3000,8000,15000];
+    let attempt = 0, connectedSince = 0;
+    async function reopen() {
+        if (connectedSince && Date.now() - connectedSince > 30000 && connected) attempt = 0;
+        while (attempt < waits.length) {
+            beginReconnect(++attempt,waits.length);
+            await delay(waits[attempt-1]);
+            if (closed) return;
+            try { return await post('reconnect',{accept:session}); }
+            catch (e) {
+                if (e.httpStatus && e.httpStatus !== 503) throw e;
+            }
+        }
+        throw Error('重连未成功。请重新打开 Codex 面板，核对历史对话。');
+    }
     (async () => {
         try {
-            const info = await post('open',{});
-            connectWire(info.label, info.accept, data => post('pong',data));
+            let info = await post('open',{});
             window.addEventListener('beforeunload', e => {
                 if (leaveWarning()) { e.preventDefault(); e.returnValue = true; }
             });
-            window.addEventListener('pagehide', e => { if (!e.persisted && !closed) void closeTransport().catch(() => {}); });
-            while (!closed) {
-                const batch = await post('events',{});
-                for (const bytes of batch.wire || []) wire.push(bytes);
-                if (batch.closed) stopClient(batch.error);
+            window.addEventListener('pagehide', e => {
+                if (!e.persisted && !closed) { stopClient('已离开面板。'); void closeTransport(); }
+            });
+            while (!closed && info) {
+                session = info.accept;
+                connectedSince = Date.now();
+                connectWire(info.label,session,data => post('pong',data));
+                for (let seq=0; !closed; ++seq) {
+                    const batch = await readBatch(seq);
+                    if (closed) return;
+                    for (const bytes of batch.wire || []) wire.push(bytes);
+                    if (closed) return;
+                    if (!batch.closed) continue;
+                    if (!initializedOnce || !batch.retryable) { stopClient(batch.error); return; }
+                    // Let acknowledgements in the final batch settle first.
+                    await Promise.resolve();
+                    info = await reopen();
+                    break;
+                }
             }
         } catch (e) {
             stopClient(errorText(e));
-            if (wire) void closeTransport().catch(() => {});
+            if (wire) void closeTransport();
         }
     })();
 }

@@ -1,4 +1,4 @@
-"""Private browser UI for one authenticated SSH stdio session."""
+"""Private browser UI for one authenticated SSH target at a time."""
 import base64
 import collections
 import hashlib
@@ -27,10 +27,41 @@ FILES = {"index.html": "text/html", "app.js": "application/javascript", "wire.js
 METHODS = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
 MAX_FRAME = 8 * 1024 * 1024
 MAX_CONTROL_LINE = 256 * 1024
+MAX_IMAGE_TURN = 2 * 1024 * 1024
+MAX_IMAGE_URL = 448 * 1024
 UNREAD_QUEUE_TIMEOUT = 15
 UNKNOWN_SYSTEM_COMMAND = "codex -c thread_unload_delay_secs=1 app-server"
 STDIO_V1 = b"RD-CODEX-STDIO/1\r\n"
 STDIO_V2 = b"RD-CODEX-STDIO/2\r\n"
+
+
+def check_turn_input(parts, size):
+    """Only inline, locally encoded images. Never accept remote paths or URLs."""
+    if not isinstance(parts, list) or len(parts) > 5:
+        raise ValueError()
+    pictures = text = 0
+    for part in parts:
+        if not isinstance(part, dict):
+            raise ValueError()
+        if part.get("type") == "text":
+            text += 1
+            if (text > 1 or set(part).difference({"type", "text", "text_elements"})
+                    or not isinstance(part.get("text"), str) or len(part["text"]) > 32000
+                    or part.get("text_elements", []) != []):
+                raise ValueError()
+            continue
+        pictures += 1
+        url = part.get("url")
+        if (pictures > 4 or part.get("type") != "image" or set(part) != {"type", "url"}
+                or not isinstance(url, str) or len(url) > MAX_IMAGE_URL):
+            raise ValueError()
+        mime, _, payload = url.partition(",")
+        signature = {"data:image/jpeg;base64": b"\xff\xd8\xff", "data:image/png;base64": b"\x89PNG\r\n\x1a\n"}.get(mime)
+        if not signature or len(payload) % 4 or not base64.b64decode(payload, validate=True).startswith(signature):
+            raise ValueError()
+        size -= len(url)
+    if size > MAX_CONTROL_LINE:
+        raise ValueError()
 
 
 def remote_command(system):
@@ -118,24 +149,36 @@ class StdioTurns:
 
 
 class Panel:
-    def __init__(self, command, label, *, system="auto"):
+    def __init__(self, command, label, *, system="auto", previous=None):
         self.label = label
         self.system = system
-        self.token = secrets.token_urlsafe(32)
+        self.token = previous.token if previous else secrets.token_urlsafe(32)
+        self.previous_accept = previous.accept if previous else None
+        self.command = command
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
         self.accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
         self.condition = threading.Condition()
         self.writer = threading.Lock()
+        self.poller = threading.Lock()
+        self.last_sequence = -1
+        self.last_batch = None
+        self.retryable = False
+        self.initialized = False
+        self.closed_at = None
         self.messages = collections.deque()
         self.size = 0
         self.closed = False
         self.detached = False
         self.reason = ""
-        self.claimed = False
+        self.claimed = previous is not None
         self.stdio = command[-1] == UNKNOWN_SYSTEM_COMMAND
         self.turns = StdioTurns() if self.stdio else None
         self.last_visit = time.monotonic()
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        launch = command
+        if previous and Path(command[0]).name in ("ssh", "ssh.exe"):
+            # Never repeat interactive prompts or trust a new key on an automatic retry.
+            launch = [command[0], "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", *command[1:]]
+        self.process = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         if self.stdio:
             self.messages.append(STDIO_V1)
             self.size = len(STDIO_V1)
@@ -148,10 +191,12 @@ class Panel:
         except OSError:
             pass  # read_output reports SSH's specific exit status.
 
-    def end(self, reason):
+    def end(self, reason, retryable=False):
         with self.condition:
             if self.closed:
                 return
+            self.closed_at = time.monotonic()
+            self.retryable = retryable and (self.initialized or self.previous_accept is not None)
             self.closed, self.reason = True, reason
             self.condition.notify_all()
         if self.process.poll() is None:
@@ -178,12 +223,14 @@ class Panel:
         reason = "远端 Codex 已退出。请确认目标系统账号已安装 Codex，并在其环境中登录。"
         first = not self.stdio
         prefix = b""
+        retryable = False
         try:
             while True:
                 chunk = os.read(self.process.stdout.fileno(), 32768)
                 if not chunk:
                     try:
                         code = self.process.wait(timeout=1)
+                        retryable = code not in (78, 127)
                         if code == 127:
                             reason = "SSH 已连接，但此系统账号找不到 Codex。请安装 Codex CLI 或 VS Code 的 Codex 扩展。"
                         elif code == 78:
@@ -221,9 +268,9 @@ class Panel:
         except (OSError, ValueError, RecursionError):
             reason = "SSH 输出不符合 Codex 协议。请核对目标系统和 Codex 版本。"
         finally:
-            self.end(reason)
+            self.end(reason, retryable)
 
-    def send(self, msg):
+    def send(self, msg, request_size=0):
         if not isinstance(msg, dict):
             raise ValueError()
         if "method" in msg:
@@ -234,11 +281,20 @@ class Panel:
         elif "id" not in msg or ("result" in msg) == ("error" in msg):
             raise ValueError()
         encoded = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode()
+        size = max(len(encoded), request_size)
+        if size > MAX_IMAGE_TURN:
+            raise ValueError()
+        if msg.get("method") == "turn/start":
+            check_turn_input(params.get("input"), size)
+        elif size > MAX_CONTROL_LINE:
+            raise ValueError()
         request = None
         if msg.get("method") == "turn/start" and type(msg.get("id")) in (int, str):
             thread = msg.get("params", {}).get("threadId")
             if isinstance(thread, str) and thread:
                 request = (msg["id"], thread)
+        if msg.get("method") == "initialized":
+            self.initialized = True
         self.write(encoded + b"\n" if self.stdio else client_frame(1, encoded), request)
 
     def write(self, data, turn_request=None):
@@ -269,7 +325,35 @@ class Panel:
             self.size -= total
             self.condition.notify_all()
             return json.dumps({"wire": batch, "closed": self.detached or (self.closed and not self.messages),
+                               "retryable": self.retryable and not self.detached,
                                "error": self.reason}, separators=(",", ":")).encode()
+
+    def read_batch(self, sequence):
+        # Only advance the SSH byte stream once. Replaying a lost loopback
+        # response must not replay a client command or split a websocket frame.
+        with self.poller:
+            if type(sequence) is not int or not 0 <= sequence <= 2**53 - 1:
+                return None
+            if sequence == self.last_sequence:
+                return self.last_batch
+            if sequence != self.last_sequence + 1:
+                return None
+            self.last_batch = self.events()
+            self.last_sequence = sequence
+            return self.last_batch
+
+    def reconnect(self):
+        with self.condition:
+            if not (self.closed and self.retryable and not self.detached and not self.messages):
+                return None
+        # Wait for any failed write to finish against its original, dead pipe.
+        with self.writer:
+            for stream in (self.process.stdin, self.process.stdout):
+                try:
+                    stream.close()
+                except BrokenPipeError:
+                    pass
+            return Panel(self.command, self.label, system=self.system, previous=self)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -293,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
             # A tab can close during the events poll. Do not report its socket
             # as an SSH failure or attempt another response on that socket.
             self.close_connection = True
-            if self.path == "/api/events" and status == 200:
+            if self.path == "/api/events" and status == 200 and not getattr(self, "replayable", False):
                 self.server.panel.detach()
 
     def do_GET(self):
@@ -311,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(415)
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if size < 1 or size > 256 * 1024:
+            if size < 1 or size > (MAX_IMAGE_TURN if self.path == "/api/send" else MAX_CONTROL_LINE):
                 return self.respond(413)
             msg = json.loads(self.rfile.read(size))
             panel.last_visit = time.monotonic()
@@ -323,12 +407,45 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, json.dumps({"label": panel.label, "accept": panel.accept}).encode())
             if not panel.claimed:
                 return self.respond(409)
-            if self.path == "/api/events":
-                return self.respond(200, panel.events())
+            if self.path == "/api/reconnect":
+                accept = msg.get("accept") if isinstance(msg, dict) else None
+                if not isinstance(accept, str) or not accept:
+                    return self.respond(400)
+                with self.server.replacing:
+                    current = self.server.panel
+                    if current.detached:
+                        return self.respond(410)
+                    if accept == current.accept:
+                        try:
+                            replacement = current.reconnect()
+                        except OSError:
+                            return self.respond(503)
+                        if replacement is None:
+                            return self.respond(409)
+                        self.server.panel = current = replacement
+                    elif accept != current.previous_accept or current.last_sequence >= 0:
+                        return self.respond(409)
+                    info = {"label": current.label, "accept": current.accept}
+                return self.respond(200, json.dumps(info).encode())
             if self.path == "/api/close":
-                panel.detach()
-            elif self.path == "/api/send":
-                panel.send(msg)
+                with self.server.replacing:
+                    self.server.panel.detach()
+                return self.respond(200)
+            session = self.headers.get("X-RemoteDesk-Session")
+            if ((session is not None or getattr(panel, "previous_accept", None)) and session != panel.accept):
+                return self.respond(409)
+            if self.path == "/api/events":
+                if isinstance(msg, dict) and "sequence" in msg:
+                    self.replayable = True
+                    batch = panel.read_batch(msg["sequence"])
+                    if batch is None:
+                        return self.respond(409)
+                    return self.respond(200, batch)
+                if getattr(panel, "last_sequence", -1) >= 0:
+                    return self.respond(409)
+                return self.respond(200, panel.events())
+            if self.path == "/api/send":
+                panel.send(msg, size)
             elif self.path == "/api/pong":
                 if panel.stdio or not isinstance(msg, str) or len(msg) > 168:
                     return self.respond(400)
@@ -348,19 +465,28 @@ class Handler(BaseHTTPRequestHandler):
 def serve(command, label, opener=webbrowser.open, *, system="auto"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.authority = f"127.0.0.1:{server.server_port}"
+        server.replacing = threading.Lock()
         panel = server.panel = Panel(command, label, system=system)
         try:
             if not opener("http://" + server.authority + "/#" + panel.token):
                 raise OSError("无法打开本机浏览器。")
             server.timeout = 0.5
-            while not panel.detached and time.monotonic() - panel.last_visit < 180:
+            while True:
                 server.handle_request()
-                if panel.closed and panel.claimed:
-                    # Deliver the final frames/exit reason even if SSH ended before the first poll.
-                    if time.monotonic() - panel.last_visit > 3:
+                with server.replacing:
+                    panel = server.panel
+                    if panel.detached or time.monotonic() - panel.last_visit >= 180:
                         break
+                    if panel.closed and panel.claimed:
+                        # Keep the authenticated browser endpoint for bounded
+                        # reconnects only after a previously established session.
+                        deadline = panel.closed_at + 120 if panel.retryable else max(panel.closed_at, panel.last_visit) + 3
+                        if time.monotonic() > deadline:
+                            break
         finally:
-            panel.detach()
+            with server.replacing:
+                panel = server.panel
+                panel.detach()
             server.server_close()
             try:
                 panel.drain()
@@ -389,7 +515,8 @@ def main(args):
         route = [shutil.which("ssh") or "ssh", "-F", str(Path.home() / ".ssh/remotedesk_aliases.conf"), "--", label]
     else:
         raise ValueError("请选择 RemoteDesk 中的 SSH 目标。")
-    options = ["-T", "-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=20"]
+    options = ["-T", "-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=20",
+               "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
     serve([route[0], *options, *route[1:], remote_command(system)], label, system=system)
 
 

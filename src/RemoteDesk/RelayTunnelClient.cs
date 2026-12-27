@@ -194,6 +194,7 @@ internal static class RelayTunnelClient
                         role = "directory",
                         token = options.AccessToken,
                         pageSize = 16,
+                        updateStatus = true,
                         sshTargets = true,
                         offset
                     },
@@ -237,6 +238,7 @@ internal static class RelayTunnelClient
                 {
                     DirectAddresses = report.Addresses, DirectPort = report.Port,
                     AppVersion = GetString(device, "appVersion"),
+                    UpdateStatus = FleetStatus.Read(device),
                     SharedName = GetString(device, "sharedName") ?? "",
                     OriginalMachineName = GetString(device, "originalMachineName") ?? GetString(device, "machineName") ?? "",
                     CanRename = GetBoolean(root, "deviceNaming"),

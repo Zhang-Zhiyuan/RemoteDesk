@@ -33,8 +33,12 @@ class Model(BaseHTTPRequestHandler):
             data = subprocess.run([*zstd, "-qd", "-c"], input=data, capture_output=True, check=True).stdout
         request = json.loads(data)
         effort = (request.get("reasoning") or {}).get("effort")
+        images = sum(part.get("type") == "input_image" and str(part.get("image_url", "")).startswith("data:image/")
+                     for item in request.get("input", []) if isinstance(item, dict)
+                     for part in item.get("content", []) if isinstance(part, dict))
         with self.server.lock:
             self.server.calls.append({"model": request.get("model"), "effort": effort,
+                                      "images": images,
                                       "receivedTier": request.get("service_tier")})
             self.server.report.write_text(json.dumps(self.server.calls))
         # QA can hold a reply until after all of its submitting clients have exited.
@@ -109,9 +113,11 @@ supports_websockets = false
             info = json.loads((root / "connection.json").read_text())
             (destination / "fixture-location.txt").write_text(str(root))
             route = relay.RelayOptions("127.0.0.1", info["port"], info["token"], info["tlsCertificateSha256"], info["deviceId"])
+            connections = set()
             async def proxy(reader, writer):
                 peer = None
                 try:
+                    connections.add(writer)
                     remote, peer = await ssh.connect_ssh(route, info["deviceKey"], allow_lan=False)
                     async def copy(source, sink):
                         while data := await source.read(65536):
@@ -122,6 +128,7 @@ supports_websockets = false
                     for task in pending: task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                 finally:
+                    connections.discard(writer)
                     writer.close()
                     if peer: peer.close()
             bridge = await asyncio.start_server(proxy, "127.0.0.1", 0)
@@ -146,6 +153,13 @@ supports_websockets = false
                 for _ in range(2400):
                     if (destination / "stop").exists():
                         break
+                    # Interrupt the temporary relay socket only. The browser,
+                    # local bridge, SSH target and test Codex daemon stay up.
+                    drop = destination / "interrupt-relay"
+                    if drop.is_file():
+                        for writer in list(connections):
+                            writer.close()
+                        drop.unlink(missing_ok=True)
                     if disconnect_test:
                         if (destination / "kill-client").is_file() and clients["direct"].poll() is None:
                             clients["direct"].kill()

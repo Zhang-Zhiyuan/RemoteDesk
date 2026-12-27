@@ -8,6 +8,39 @@ namespace RemoteDesk.Tests;
 public sealed class MainViewerDpiLayoutTests
 {
     [Fact]
+    public void FleetCenterShowsUpdateReasonAndKeepsSelectionAcrossRefresh() => OnSta(() =>
+    {
+        string? identity = RemoteDeviceIdentity.LocalId;
+        try
+        {
+            using var main = new MainForm(new RemoteDeskSettings(), Path.Combine(Path.GetTempPath(), "RemoteDeskDpiPreview"));
+            var entry = Get<Button>(main, "_fleetCheck");
+            Assert.Equal("更新中心", entry.Text);
+            Assert.Same(Get<Button>(main, "_relayConnectButton").Parent, entry.Parent);
+            using var center = main.CreateFleetCenter();
+            var layout = Assert.IsType<TableLayoutPanel>(center.Controls[0]);
+            var table = Assert.Single(layout.Controls.OfType<DataGridView>());
+            var fixture = new RelayOnlineDevice("1", "设备 A", "Windows", null, false, 0)
+            { AppVersion = "1.0.101", UpdateStatus = new("viewing", "1.0.102") };
+            var next = fixture with { DeviceId = "2", UpdateStatus = new("download", "1.0.102", 38) };
+            foreach (int width in new[] { 920, 430, 740 })
+            {
+                center.ClientSize = new Size(width, 480);
+                center.PerformLayout();
+                MainForm.PopulateFleetRows(table, [fixture, next], "1");
+                Assert.Equal("设备 A（本机）", table.Rows[0].Cells[0].Value);
+                Assert.Equal("已暂缓 · 正在控制其他设备", table.Rows[0].Cells[4].Value);
+                table.CurrentCell = table.Rows[1].Cells[0];
+                MainForm.PopulateFleetRows(table, [next, fixture], "1");
+                Assert.Equal("2", table.CurrentRow!.Tag);
+                Assert.Equal("下载中 38%", table.CurrentRow.Cells[4].Value);
+                Assert.True(table.Width <= center.ClientSize.Width);
+            }
+        }
+        finally { RemoteDeviceIdentity.LocalId = identity; }
+    });
+
+    [Fact]
     public void ParkedViewerCommandsRemainInOwningFormsDpiNotificationTree() => OnSta(() =>
     {
         using var client = new RemoteViewerClient();

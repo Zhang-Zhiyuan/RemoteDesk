@@ -3,6 +3,9 @@ package com.remotedesk.agent;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.webkit.ValueCallback;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsResult;
 import android.webkit.WebChromeClient;
@@ -27,6 +30,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class AndroidCodexView {
+    static final int IMAGE_REQUEST = 7102;
+    private ValueCallback<Uri[]> imageSelection;
     private static final String ORIGIN = "https://codex.remotedesk.invalid/";
     final WebView web;
     private final Activity activity;
@@ -36,11 +41,14 @@ final class AndroidCodexView {
     private boolean pageReady, initialized;
     private String label;
     private volatile boolean closed;
+    private volatile String activeAccept;
     private boolean receivedTransport;
     private volatile boolean stdio;
 
     interface Callbacks {
         boolean send(byte[] bytes);
+        void initialized();
+        void transportLost();
         void ack(int sequence);
         void close(String message);
     }
@@ -104,6 +112,22 @@ final class AndroidCodexView {
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (closed || !isTrustedPage(view) || imageSelection != null) {
+                    callback.onReceiveValue(null);
+                    return true;
+                }
+                imageSelection = callback;
+                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/png", "image/jpeg", "image/webp"});
+                try { activity.startActivityForResult(picker, IMAGE_REQUEST); }
+                catch (android.content.ActivityNotFoundException | SecurityException error) {
+                    finishImageSelection(null);
+                    android.widget.Toast.makeText(activity, "无法打开系统图片选择器。", android.widget.Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            }
             @Override public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
                 if (closed || !url.equals(ORIGIN + "index.html")) { result.cancel(); return true; }
                 new AlertDialog.Builder(activity).setTitle("远端 Codex").setMessage(message)
@@ -116,7 +140,63 @@ final class AndroidCodexView {
         web.postDelayed(() -> { if (!closed && !pageReady) callbacks.close("Codex 面板加载失败，请检查 Android System WebView。"); }, 15000);
     }
 
+    private static boolean isTrustedPage(WebView view) {
+        return (ORIGIN + "index.html").equals(view.getUrl());
+    }
+
+    void finishImageSelection(Intent data) {
+        ValueCallback<Uri[]> pending = imageSelection;
+        if (pending == null) return;
+        imageSelection = null;
+        Uri[] uris = null;
+        if (!closed && isTrustedPage(web) && data != null) {
+            android.content.ClipData clip = data.getClipData();
+            int count = clip == null ? 1 : clip.getItemCount();
+            if (count > 4) android.widget.Toast.makeText(activity, "每条消息最多附 4 张图片。", android.widget.Toast.LENGTH_SHORT).show();
+            else if (count > 0) {
+                uris = new Uri[count];
+                for (int i = 0; i < count; ++i) {
+                    Uri uri = clip == null ? data.getData() : clip.getItemAt(i).getUri();
+                    // Only the user-selected content grants from the system picker.
+                    if (uri == null || !"content".equals(uri.getScheme()) ||
+                            activity.checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        uris = null;
+                        android.widget.Toast.makeText(activity, "无法读取图片，请重新选择。", android.widget.Toast.LENGTH_SHORT).show();
+                        break;
+                    }
+                    uris[i] = uri;
+                }
+            }
+        }
+        pending.onReceiveValue(uris);
+    }
+
     void connected(String label) { this.label = label; initialize(); }
+    private synchronized void resetLink() {
+        activeAccept = null;
+        label = null;
+        initialized = receivedTransport = stdio = false;
+    }
+
+    void reconnecting(int attempt, int limit) {
+        resetLink();
+        if (!closed && pageReady)
+            web.evaluateJavascript("codexReconnecting(" + attempt + "," + limit + ")", null);
+    }
+
+    void offline(String reason) {
+        resetLink();
+        if (!closed && pageReady)
+            web.evaluateJavascript("codexClosed(" + JSONObject.quote(reason) + ")", null);
+    }
+
+    private boolean current(String accept) { return !closed && accept != null && accept.equals(activeAccept); }
+    private synchronized boolean sendCurrent(String accept, byte[] data) {
+        // An upload may finish serialization on the JS bridge after SSH was replaced.
+        return current(accept) && callbacks.send(data);
+    }
+
     private void initialize() {
         if (!closed && pageReady && label != null && !initialized) {
             initialized = true;
@@ -130,14 +210,15 @@ final class AndroidCodexView {
             } catch (NoSuchAlgorithmException unavailable) { throw new IllegalStateException(unavailable); }
             String handshake = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+            activeAccept = accept;
             web.evaluateJavascript("codexConnected(" + JSONObject.quote(label) + "," + JSONObject.quote(accept) + ")", ignored -> {
-                if (!closed && !callbacks.send(handshake.getBytes(StandardCharsets.US_ASCII)))
-                    callbacks.close("Codex 后台连接已断开，请重新打开。");
+                if (current(accept) && !sendCurrent(accept, handshake.getBytes(StandardCharsets.US_ASCII)))
+                    callbacks.transportLost();
             });
         }
     }
 
-    private boolean sendFrame(int opcode, byte[] data) {
+    private boolean sendFrame(int opcode, byte[] data, String accept) {
         int size = data.length;
         int extra = size < 126 ? 0 : size <= 65535 ? 2 : 8;
         ByteBuffer frame = ByteBuffer.allocate(6 + extra + size);
@@ -149,7 +230,7 @@ final class AndroidCodexView {
         random.nextBytes(mask);
         frame.put(mask);
         for (int i = 0; i < size; i++) frame.put((byte)(data[i] ^ mask[i % 4]));
-        return callbacks.send(frame.array());
+        return sendCurrent(accept, frame.array());
     }
 
     void output(String encoded, int sequence) {
@@ -158,22 +239,22 @@ final class AndroidCodexView {
             stdio = Base64.getDecoder().decode(encoded.substring(0, Math.min(4, encoded.length())))[0] == 'R';
             receivedTransport = true;
         }
-        web.evaluateJavascript("codexOutput('" + encoded + "'," + sequence + ")", null);
+        web.evaluateJavascript("codexOutput('" + encoded + "'," + sequence + "," + JSONObject.quote(activeAccept) + ")", null);
     }
 
     private final class Bridge {
         @JavascriptInterface public void ready() { activity.runOnUiThread(() -> { if (!closed) { pageReady = true; initialize(); } }); }
-        @JavascriptInterface public void ack(int sequence) { activity.runOnUiThread(() -> { if (!closed) callbacks.ack(sequence); }); }
+        @JavascriptInterface public void ack(int sequence, String accept) { activity.runOnUiThread(() -> { if (current(accept)) callbacks.ack(sequence); }); }
         @JavascriptInterface public void close() { activity.runOnUiThread(() -> { if (!closed) callbacks.close("Codex 会话已断开。"); }); }
-        @JavascriptInterface public boolean pong(String value) {
-            if (closed || stdio || value == null || value.length() > 168) return false;
+        @JavascriptInterface public boolean pong(String value, String accept) {
+            if (!current(accept) || stdio || value == null || value.length() > 168) return false;
             try {
                 byte[] data = Base64.getDecoder().decode(value);
-                return data.length <= 125 && sendFrame(10, data);
+                return data.length <= 125 && sendFrame(10, data, accept);
             } catch (IllegalArgumentException invalid) { return false; }
         }
-        @JavascriptInterface public boolean send(String value) {
-            if (closed || value == null || value.length() > 262144) return false;
+        @JavascriptInterface public boolean send(String value, String accept) {
+            if (!current(accept) || value == null || value.length() > AndroidCodexUpload.MAX_TURN) return false;
             try {
                 JSONObject msg = new JSONObject(value);
                 if (msg.has("method")) {
@@ -187,15 +268,20 @@ final class AndroidCodexView {
                     }
                 } else if (!msg.has("id") || msg.has("result") == msg.has("error")) return false;
                 byte[] bytes = msg.toString().getBytes(StandardCharsets.UTF_8);
-                if (bytes.length > 262144) return false;
-                if (!stdio) return sendFrame(1, bytes);
-                return callbacks.send(ByteBuffer.allocate(bytes.length + 1).put(bytes).put((byte)'\n').array());
+                if (!AndroidCodexUpload.valid(msg, bytes.length)) return false;
+                boolean sent = stdio ? sendCurrent(accept, ByteBuffer.allocate(bytes.length + 1).put(bytes).put((byte)'\n').array())
+                    : sendFrame(1, bytes, accept);
+                if (sent && "initialized".equals(msg.optString("method")))
+                    activity.runOnUiThread(() -> { if (current(accept)) callbacks.initialized(); });
+                return sent;
             } catch (JSONException invalid) { return false; }
         }
     }
 
     void destroy() {
         closed = true;
+        resetLink();
+        finishImageSelection(null);
         web.removeJavascriptInterface("RemoteCodex");
         if (web.getParent() instanceof android.view.ViewGroup parent) parent.removeView(web);
         web.destroy();

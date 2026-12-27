@@ -185,7 +185,7 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             android = dict(updatePlatform="android", appVersion="1.0.54")
             _, _, empty = await request("update-check", **android)
             self.assertEqual({"ok": True, "updatePlatform": "android", "versions": {}}, empty)
-            reader, _, initial = await request("host-control", **host)
+            reader, reporting, initial = await request("host-control", **host)
             self.assertNotIn("update", initial)
             server.publish_updates(self.channel, io.BytesIO(data))
             with mock.patch.object(relay, "_write_host", wraps=relay._write_host) as notify:
@@ -206,13 +206,33 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             _, _, check = await request("update-check")
             self.assertEqual(1, check["notified"])
             self.assertEqual(tickets["linux-python"], (await client.read_json(reader))["update"])
+            with mock.patch.object(client, "connect_tls", side_effect=dial):
+                for report, expected in (
+                    ({"stage": "viewing", "target": "1.0.55"}, "已暂缓 · 正在控制其他设备"),
+                    ({"stage": "download", "percent": 42, "target": "1.0.55", "error": "private"}, "下载中 42%"),
+                    ({"stage": "download", "percent": True, "target": "1.0.55"}, "下载中"),
+                    ({"stage": [], "target": "1.0.55"}, "有新版 · 等待设备上报"),
+                    ({"stage": "private", "target": "1.0.55"}, "有新版 · 等待设备上报"),
+                    ({"stage": "failed", "target": "1.0.54"}, "有新版 · 等待设备上报"),
+                ):
+                    await client.write_json(reporting, dict(type="heartbeat", updateStatus=report))
+                    self.assertEqual("heartbeat", (await client.read_json(reader))["type"])
+                    info = (await client.list_devices_async(options, updates=True))[0]
+                    self.assertEqual(("1.0.54", "1.0.55", expected), info["updateColumns"])
+                    _, _, page = await request("directory", pageSize=16, updateStatus=True)
+                    self.assertNotIn("private", json.dumps(page))
+                _, _, legacy = await request("directory", pageSize=16)
+                self.assertNotIn("updateStatus", legacy["devices"][0])
             _, _, rejoined = await request("host-control", **host)
             self.assertEqual(tickets["linux-python"], rejoined["update"])
             _, _, up_to_date = await request("host-control", **dict(host, appVersion="1.0.55"))
             self.assertNotIn("update", up_to_date)
             with mock.patch.object(client, "connect_tls", dial):
                 output = self.root / "download"
-                await update.download(options, tickets["linux-python"], output)
+                changes = []
+                await update.download(options, tickets["linux-python"], output, lambda *args: changes.append(args))
+                self.assertEqual(("download", 0), changes[0])
+                self.assertEqual([("download", 100), ("verify",)], changes[-2:])
                 self.assertEqual(files["linux-python"], output.read_bytes())
                 payload = self.channel / (tickets["linux-python"]["sha256"] + ".bin")
                 payload.write_bytes(b"x" * payload.stat().st_size)

@@ -1448,8 +1448,8 @@ public sealed partial class MainForm : Form
         _relayLogoutButton = CreateSecondaryButton("退出服务器");
         _relayConfigureButton = CreateSecondaryButton("部署 / 更新服务器");
         _relayRefreshButton = CreateSecondaryButton("刷新在线设备");
-        _fleetCheck = CreateSecondaryButton("更新在线设备");
-        _fleetCheck.Click += async (_, _) => await CheckFleetAsync();
+        _fleetCheck = CreateSecondaryButton("更新中心");
+        _fleetCheck.Click += (_, _) => ShowFleetCenter();
         _relayReportAddressButton = CreateSecondaryButton("立即上报本机 IP");
         _relayAddressButton = CreateSecondaryButton("查看直连地址");
         _relayConnectButton = CreatePrimaryButton("连接所选设备");
@@ -1494,7 +1494,6 @@ public sealed partial class MainForm : Form
         AddSettingRow(_relaySettings, 3, "网络", networkOptions);
         AddSettingRow(_relaySettings, 4, "本机 SSH", CreateSshHostSettings());
         AddSettingRow(_relaySettings, 5, "软件更新", _fleetAutoUpdate);
-        AddSettingRow(_relaySettings, 6, "批量更新", _fleetCheck);
         ShowRelaySettings(false);
         _relaySettings.ResumeLayout(false);
         configuration.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -1534,6 +1533,7 @@ public sealed partial class MainForm : Form
         _relayRenameButton = CreateSecondaryButton("共享名称");
         _relayRenameButton.Click += async (_, _) => await RenameRelayDeviceAsync();
         deviceActions.Controls.Add(_relayRenameButton);
+        deviceActions.Controls.Add(_fleetCheck);
         AddSshDeviceActions(deviceActions);
 
         var online = CreateSection(

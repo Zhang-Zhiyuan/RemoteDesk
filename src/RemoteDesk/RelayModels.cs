@@ -26,6 +26,7 @@ internal sealed record RelayOnlineDevice(
     public IReadOnlyList<SshDestination> WslDestinations { get; init; } = [];
     public bool SupportsDesktop { get; init; } = true;
     public string? AppVersion { get; init; }
+    internal FleetStatus UpdateStatus { get; init; } = new("", "");
     public string NamingUnavailableReason { get; init; } = RelayDeviceName.UnsupportedMessage;
     public string AddressDisplay => DirectAddresses.Count > 0
         ? string.Join(" / ", DirectAddresses.Select(address => NetworkUtils.FormatEndpoint(address, DirectPort)))

@@ -53,7 +53,7 @@ def verify(ticket, platform, current, cert):
         base64.b64decode(ticket["signature"], validate=True), content, padding.PKCS1v15(), hashes.SHA256())
 
 
-async def download(options, ticket, path):
+async def download(options, ticket, path, progress=None):
     import remotedesk_linux_relay as relay
     reader, writer = await relay.connect_tls(options)
     try:
@@ -62,6 +62,9 @@ async def download(options, ticket, path):
         if reply.get("size") != ticket["size"]:
             raise ValueError("更新包长度不符。")
         remaining, digest = ticket["size"], hashlib.sha256()
+        previous = 0
+        if progress:
+            progress("download", 0)
         with path.open("xb") as dest:
             while remaining:
                 data = await asyncio.wait_for(reader.read(min(65536, remaining)), 30)
@@ -70,6 +73,12 @@ async def download(options, ticket, path):
                 dest.write(data)
                 digest.update(data)
                 remaining -= len(data)
+                percent = 100 * (ticket["size"] - remaining) // ticket["size"]
+                if progress and percent != previous:
+                    previous = percent
+                    progress("download", percent)
+        if progress:
+            progress("verify")
         if digest.hexdigest() != ticket["sha256"]:
             raise ValueError("更新包 SHA-256 校验失败。")
     finally:
@@ -219,13 +228,13 @@ def install_deb_admin(source):
         subprocess.run(["/usr/bin/dpkg", "--install", str(deb)], stdout=sys.stderr, check=True)
 
 
-def apply(options, ticket, idle):
+def apply(options, ticket, idle, progress=None):
     platform, current = installed()
     verify(ticket, platform, current, (APP / "fleet-publisher.cer").read_bytes())
     with tempfile.TemporaryDirectory(prefix="remotedesk-update-") as folder:
         path = Path(folder) / "package"
         try:
-            asyncio.run(asyncio.wait_for(download(options, ticket, path), 600))
+            asyncio.run(asyncio.wait_for(download(options, ticket, path, progress), 600))
         except (EOFError, ConnectionError, ssl.SSLEOFError, TimeoutError, asyncio.TimeoutError) as error:
             # Discard the partial file. A later heartbeat must re-verify the current
             # offer and re-check idle state, never resume a stale or unsigned blob.
@@ -233,9 +242,13 @@ def apply(options, ticket, idle):
         if not idle():
             raise BlockingIOError("本机正在使用。")
         if platform != "linux-deb-amd64":
+            if progress:
+                progress("install")
             return install_portable(path, ticket, idle)
         # The desktop remains available while the OS displays its password dialog.
         import select
+        if progress:
+            progress("approval")
         with subprocess.Popen(["/usr/bin/pkexec", "/usr/bin/python3", "-I", str(APP / "remotedesk_linux_update.py"),
                                "--install-deb"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as installer:
             try:
@@ -245,6 +258,8 @@ def apply(options, ticket, idle):
                 if not idle():
                     raise BlockingIOError("本机正在使用。")
                 with activity_lock(exclusive=True):
+                    if progress:
+                        progress("install")
                     installer.stdin.write(json.dumps(ticket, separators=(",", ":")).encode("ascii") + b"\n")
                     with path.open("rb") as package:
                         shutil.copyfileobj(package, installer.stdin)

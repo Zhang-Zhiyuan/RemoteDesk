@@ -59,6 +59,20 @@ internal sealed class RelayHostConnector : IDisposable
     public event Action? Registered;
     public event Action<RelayConnectionOptions, JsonElement, CancellationToken>? UpdateOffered;
     public bool HasActiveBridges => !_dataBridges.IsEmpty || !_sshBridges.IsEmpty;
+    internal bool HasActiveSsh => !_sshBridges.IsEmpty;
+    private FleetStatus? _updateStatus;
+    private long _lastUpdateReport;
+    internal void ReportUpdate(FleetStatus status)
+    {
+        var previous = Interlocked.Exchange(ref _updateStatus, status);
+        if (status == previous || _disposed) return;
+        // Share the existing heartbeat pipe. Avoid a heartbeat/offer loop and
+        // avoid re-enumerating network addresses on each download chunk.
+        long now = Environment.TickCount64;
+        if (previous?.Stage == status.Stage && now - Interlocked.Read(ref _lastUpdateReport) < 3000) return;
+        Interlocked.Exchange(ref _lastUpdateReport, now);
+        try { _addressRefresh.Release(); } catch (SemaphoreFullException) { }
+    }
 
     private void NotifyUpdate(RelayConnectionOptions options, JsonElement message, CancellationToken token)
     {
@@ -583,6 +597,7 @@ internal sealed class RelayHostConnector : IDisposable
                     {
                         version = 1,
                         type = "heartbeat",
+                        updateStatus = Volatile.Read(ref _updateStatus),
                         timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                         directAddresses = currentAddresses,
                         directPort = localHostPort,

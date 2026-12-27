@@ -751,3 +751,141 @@ test('refresh preserves older messages, pagination and scroll position and leave
     assert.equal(element('prompt').value,'unsent');
     assert.equal(element('send').disabled,true);
 });
+
+function multitaskPanel() {
+    const harness = submissionPanel();
+    const {run} = harness;
+    run(`
+        document.createElement = () => ({
+            dataset:{},children:[],isConnected:true,setAttribute(){},
+            append(...children){ this.children.push(...children); },
+            remove(){ this.isConnected=false; }
+        });
+        for (const id of ['taskStrip','approvals','pendingImages']) {
+            const box = el(id);
+            box.append = item => box.children.push(item);
+            box.replaceChildren = (...children) => { box.children = children; };
+        }
+        const calls = [], originalRpc = rpc;
+        rpc = async (method,p) => {
+            calls.push([method,p]);
+            if (method === 'turn/interrupt') return {};
+            if (method === 'turn/start') return {turn:{id:'turn-'+p.threadId,status:'inProgress'}};
+            return originalRpc(method,p);
+        };
+        async function start(id) {
+            await openThread({id},false);
+            el('prompt').value = 'ask ' + id; controls();
+            await sendTurn();
+        }
+        function finish(id) {
+            receive({method:'turn/completed', params:{threadId:id,turn:{id:'turn-'+id,status:'completed'}}});
+        }
+    `);
+    return harness;
+}
+
+test('running conversations isolate background output, approvals, drafts and interrupts', async () => {
+    const {run,type,element} = multitaskPanel();
+    await run("start('a')");
+    type('draft A');
+    assert.equal(element('newChat').disabled,false);
+    await run("start('b')");
+    type('draft B');
+    run(`
+        receive({method:'item/agentMessage/delta',params:{threadId:'a',turnId:'turn-a',itemId:'answer-a',delta:'first'}});
+        receive({method:'item/agentMessage/delta',params:{threadId:'a',turnId:'turn-a',itemId:'answer-a',delta:' reply'}});
+        receive({id:75,method:'item/fileChange/requestApproval',params:{threadId:'a',turnId:'turn-a'}});
+    `);
+    assert.equal(run('tasks.size'),2);
+    assert.equal(run("queuedItems.has('answer-a')"),false);
+    assert.equal(run("taskLabel(tasks.get('a'))"),'待确认');
+    assert.equal(element('approvals').children.length,0);
+    assert.equal(element('prompt').value,'draft B');
+    assert.equal(run("calls.filter(([m])=>m==='thread/unsubscribe').length"),0);
+    await run(`
+        let painted;
+        message = (id,kind,text) => { painted = text; };
+        openThread({id:'a'},false)
+    `);
+    assert.equal(run('painted'),'first reply');
+    assert.equal(element('prompt').value,'draft A');
+    assert.equal(element('approvals').children.length,1);
+    await run("el('stop').onclick()");
+    assert.equal(run("calls.find(([m])=>m==='turn/interrupt')[1].turnId"),'turn-a');
+    run("finish('b')");
+    assert.equal(run('activeTurn'),'turn-a');
+    assert.equal(run('resumed'),true);
+    assert.equal(run("taskLabel(tasks.get('b'))"),'已完成');
+    assert.equal(element('approvals').children.length,1);
+    run("finish('a')");
+    await run("openThread({id:'b'},false)");
+    assert.equal(element('prompt').value,'draft B');
+    assert.equal(run('tasks.size'),0);
+    assert.equal(run("calls.filter(([m])=>m==='turn/start').length"),2);
+});
+
+test('reconnect invalidates approvals and restores only the same remote turn without replaying a write', async () => {
+    for (const latest of ['turn-a','unrelated']) {
+        const {ctx,run,type,element}=multitaskPanel();
+        ctx.latest=latest;
+        await run("start('a')");
+        type('not sent');
+        await run(`
+            receive({id:78,method:'item/fileChange/requestApproval',params:{threadId:'a',turnId:'turn-a'}});
+            const stale = el('approvals').children[0].children[3].onclick;
+            Object.assign(el('transcript'),{scrollHeight:800,clientHeight:300,scrollTop:143});
+            rows.set('old',{}); turnCursor='kept';
+            beginReconnect(1,4);
+            const saved = rpc;
+            rpc = async (method,p) => {
+                if (method === 'thread/read') return {thread:{id:'a',status:{type:'active'}}};
+                if (method === 'thread/turns/list') return {data:[{id:latest,status:'inProgress',items:[]}]};
+                if (method === 'model/list') return {data:[]};
+                return saved(method,p);
+            };
+            connected=true;
+            restoreConnection(connectionEpoch)
+        `);
+        await run("stopFollowing(); stale()");
+        assert.equal(element('approvals').children.length,0);
+        assert.equal(element('prompt').value,'not sent');
+        assert.equal(element('transcript').scrollTop,143);
+        assert.equal(run('turnCursor'),'kept');
+        assert.equal(run("taskLabel(tasks.get('a'))"),'进行中');
+        assert.equal(element('stop').hidden,latest !== 'turn-a');
+        assert.equal(run("calls.filter(([m])=>m==='turn/start').length"),1);
+        assert.equal(run("calls.filter(([m])=>m==='thread/resume').length"),1);
+        assert.equal(run("calls.filter(([m])=>m==='turn/interrupt').length"),0);
+    }
+});
+
+test('unconfirmed send is not cleared by an automatic reconnect or an HTTP AbortError', async () => {
+    const {run,type,element,turns,ctx} = submissionPanel();
+    await run("openThread({id:'a'},false)");
+    type('keep this message');
+    ctx.onSubmit = () => { throw Object.assign(Error('timeout'),{name:'AbortError',code:20}); };
+    await run('sendTurn()');
+    await run("beginReconnect(1,4); connected=true; openThread(current,false,true)");
+    assert.equal(element('retryRead').hidden,false);
+    assert.equal(element('send').disabled,true);
+    assert.equal(element('prompt').value,'keep this message');
+    assert.equal(turns.length,1);
+});
+
+test('image-only drafts stay in their own conversation and are cleared only on accepted send', async () => {
+    const {run,element} = multitaskPanel();
+    await run("openThread({id:'a'},false)");
+    run(`attachments.restore([{url:'data:image/png;base64,AA==',width:1,height:1}]); controls();`);
+    assert.equal(element('send').disabled,false);
+    await run("openThread({id:'b'},false)");
+    assert.equal(run('attachments.count'),0);
+    await run("openThread({id:'a'},false)");
+    assert.equal(run('attachments.count'),1);
+    await run("models.set('text',{inputModalities:['text']}); el('model').value='text'; sendTurn()");
+    assert.equal(run("calls.some(([m])=>m==='turn/start')"),false);
+    assert.match(element('status').textContent,/不支持图片/);
+    await run("el('model').value=''; sendTurn()");
+    assert.equal(run("calls.find(([m])=>m==='turn/start')[1].input[0].type"),'image');
+    assert.equal(run('attachments.count'),0);
+});
