@@ -71,6 +71,10 @@ internal readonly record struct RelayRateSample(
         PeakRoundTripMs >= 150 || Rejected >= 3;
 }
 
+internal readonly record struct ReliableVideoWindowDiagnostics(
+    double LastRoundTripMilliseconds, long PendingBytes, int PendingFrames, long DroppedFrames,
+    long NewReceipts, long? LastReceiptAgeMilliseconds, long OldestPendingMilliseconds);
+
 // Receiver-confirmed credit, not writes into the first relay hop. Keep capture
 // running and discard unsent independent frames when credit is exhausted. No
 // sleep, codec restart, quality reduction or delayed frame queue is introduced.
@@ -94,6 +98,22 @@ internal sealed class ReliableVideoSendWindow
     private CancellationTokenSource? _creditSignal;
     private int _rateReceipts, _rateRejected;
     private double _peakRtt, _peakQueue;
+    private long _diagnosticReceipts;
+
+    // Diagnostics and rate control sample at different times. Read one coherent
+    // snapshot without consuming the pacing or delivery evidence.
+    internal ReliableVideoWindowDiagnostics TakeDiagnostics(long now)
+    {
+        lock (_gate)
+        {
+            var snapshot = new ReliableVideoWindowDiagnostics(
+                _lastRtt, _sentBytes - _ackedBytes, _pending.Count, _dropped, _diagnosticReceipts,
+                _ackedBytes == 0 ? null : Math.Max(0, now - _lastAckAt),
+                _pending.TryPeek(out var first) ? Math.Max(0, now - first.At) : 0);
+            _diagnosticReceipts = 0;
+            return snapshot;
+        }
+    }
 
     // Separate from the conservative one-frame delivery floor used for resolution.
     // Never infer a good route from a fast write to the local relay socket.
@@ -212,6 +232,7 @@ internal sealed class ReliableVideoSendWindow
             _lastRtt = Math.Max(0, now - exact.At - receipt.AckDelayMilliseconds);
             _minimumRtt = Math.Min(_minimumRtt, _lastRtt);
             _rateReceipts++;
+            _diagnosticReceipts++;
             _peakRtt = Math.Max(_peakRtt, _lastRtt);
             _peakQueue = Math.Max(_peakQueue, _lastRtt - _minimumRtt);
             long confirmedBytes = receipt.WireBytes - _ackedBytes;

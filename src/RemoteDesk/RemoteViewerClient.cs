@@ -183,8 +183,6 @@ internal sealed partial class RemoteViewerClient : IDisposable
     private Task _connectedChangedQueueTail = Task.CompletedTask;
     private CancellationTokenSource? _connectedEventOwner;
     private long _lastMessageTicks;
-    private long _lastPingSentTicks;
-    private int _pingAwaitingPong;
     private int _fileTransferConfirmationWaiters;
     private sealed record OutgoingFileTransferHeartbeatState(
         CancellationTokenSource OwnerConnection,
@@ -754,7 +752,6 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     {
                         _returnedClipboardProtocolDesynchronized = false;
                     }
-                    ResetHeartbeatMetrics();
                     MarkMessageReceived();
                     inputConnectionGeneration = BeginInputConnectionGeneration();
                 }
@@ -799,6 +796,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     // state and then deadlocks with the receiver. Queue owned loops
                     // instead; do not cancel their scheduling, since teardown must run.
                     var receiveProgress = new ProtocolReceiveProgress();
+                    var heartbeat = new HeartbeatRoundTrip();
                     receiveLoopTask = Task.Run(() => ReceiveLoopAsync(
                         tcpClient,
                         stream,
@@ -806,7 +804,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                         cancellationTokenSource,
                         inputConnectionGeneration,
                         remoteCapabilitiesReady,
-                        receiveProgress, expectedDeviceId), CancellationToken.None);
+                        receiveProgress, expectedDeviceId, heartbeat), CancellationToken.None);
                     if (!ReferenceEquals(_cancellationTokenSource, cancellationTokenSource))
                     {
                         throw new IOException("连接在后台接收循环启动时已中断。");
@@ -825,7 +823,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                         stream,
                         session,
                         cancellationTokenSource,
-                        receiveProgress), CancellationToken.None);
+                        receiveProgress, heartbeat), CancellationToken.None);
                 }
 
                 videoCapabilityLog =
@@ -1067,7 +1065,6 @@ internal sealed partial class RemoteViewerClient : IDisposable
             Task? lowLatencyVideoDisposeTask =
                 lowLatencyVideoTransport?.DisposeAsync().AsTask();
             TryCancel(cancellationTokenSource);
-            ResetHeartbeatMetrics();
             ReleaseInputLoop();
             tcpClient?.Close();
 
@@ -1158,7 +1155,6 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 ReturnedClipboardFileBatchOutcome.Disconnected,
                 "连接已断开，远端文件回传未完成。"));
         CancelReturnedClipboardFileBatchIfNoPendingCommit();
-        ResetHeartbeatMetrics();
         ClearInputQueueAndFailFlushWaiters("连接已断开，输入命令未能全部发送。");
 
         _incomingFileReceiver.AbortActiveTransfer();
@@ -2744,8 +2740,9 @@ internal sealed partial class RemoteViewerClient : IDisposable
         CancellationTokenSource ownerCancellationTokenSource,
         long inputConnectionGeneration,
         TaskCompletionSource<bool> remoteCapabilitiesReady,
-        ProtocolReceiveProgress receiveProgress, string? expectedDeviceId)
+        ProtocolReceiveProgress receiveProgress, string? expectedDeviceId, HeartbeatRoundTrip heartbeat)
     {
+        using var sessionPriority = InteractiveProcessPriority.Current.Acquire();
         try
         {
             while (!ownerCancellationTokenSource.IsCancellationRequested)
@@ -2842,7 +2839,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
                         break;
                     case MessageType.Pong:
-                        MarkPongReceived(ownerCancellationTokenSource);
+                        MarkPongReceived(ownerCancellationTokenSource, heartbeat);
                         break;
                 }
             }
@@ -3021,12 +3018,12 @@ internal sealed partial class RemoteViewerClient : IDisposable
         NetworkStream stream,
         SecureSession ownerSession,
         CancellationTokenSource ownerCancellationTokenSource,
-        ProtocolReceiveProgress receiveProgress)
+        ProtocolReceiveProgress receiveProgress, HeartbeatRoundTrip heartbeat)
     {
         Task pingTask = SendPingLoopAsync(
             stream,
             ownerSession,
-            ownerCancellationTokenSource);
+            ownerCancellationTokenSource, heartbeat);
         Task watchdogTask = HeartbeatWatchdogLoopAsync(
             ownerTcpClient,
             ownerCancellationTokenSource,
@@ -3068,7 +3065,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
     private async Task SendPingLoopAsync(
         NetworkStream stream,
         SecureSession ownerSession,
-        CancellationTokenSource ownerCancellationTokenSource)
+        CancellationTokenSource ownerCancellationTokenSource, HeartbeatRoundTrip heartbeat)
     {
         while (!ownerCancellationTokenSource.IsCancellationRequested)
         {
@@ -3076,7 +3073,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     HeartbeatInterval,
                     ownerCancellationTokenSource.Token)
                 .ConfigureAwait(false);
-            MarkPingSent();
+            heartbeat.Sent(Stopwatch.GetTimestamp());
             await Protocol.WriteMessageAsync(
                     stream,
                     MessageType.Ping,
@@ -5111,33 +5108,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
             Stopwatch.GetTimestamp());
     }
 
-    private void ResetHeartbeatMetrics()
-    {
-        Interlocked.Exchange(ref _lastPingSentTicks, 0);
-        Interlocked.Exchange(ref _pingAwaitingPong, 0);
-    }
-
-    private void MarkPingSent()
-    {
-        Interlocked.Exchange(ref _lastPingSentTicks, Stopwatch.GetTimestamp());
-        Interlocked.Exchange(ref _pingAwaitingPong, 1);
-    }
-
-    private void MarkPongReceived(CancellationTokenSource owner)
+    private void MarkPongReceived(CancellationTokenSource owner, HeartbeatRoundTrip heartbeat)
     {
         if (!IsCurrentConnection(owner)) return;
-        if (Interlocked.Exchange(ref _pingAwaitingPong, 0) != 1)
-        {
-            return;
-        }
-
-        long sentTicks = Interlocked.Read(ref _lastPingSentTicks);
-        if (sentTicks <= 0)
-        {
-            return;
-        }
-
-        TimeSpan elapsed = Stopwatch.GetElapsedTime(sentTicks);
+        if (heartbeat.Received(Stopwatch.GetTimestamp()) is not TimeSpan elapsed) return;
         var refresh = Volatile.Read(ref _idleH264Refresh);
         if (refresh is not null && ReferenceEquals(refresh.Owner, owner))
             refresh.ObserveRoundTrip(elapsed, Environment.TickCount64);

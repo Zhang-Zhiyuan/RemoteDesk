@@ -7,6 +7,55 @@ namespace RemoteDesk.Tests;
 public sealed class ReliableVideoFeedbackTests
 {
     [Fact]
+    public void DiagnosticsDistinguishMissingFreshAndHistoricalReceiptsAndTrackOldestPendingFrame()
+    {
+        var window = new ReliableVideoSendWindow();
+        Assert.True(window.TryReserve(2048, 0, out _));
+        Assert.True(window.TryReserve(1024, 20, out _));
+        Assert.False(window.TryReserve(1024, 30, out _));
+        var missing = window.TakeDiagnostics(90);
+        Assert.Equal(new ReliableVideoWindowDiagnostics(0, 3072, 2, 1, 0, null, 90), missing);
+        Assert.Contains("尚未收到回执", RemoteHostServer.FormatReliableVideoWindow(missing));
+
+        Assert.True(window.Observe(new(1, 2048, 20), 100));
+        var fresh = window.TakeDiagnostics(112);
+        Assert.Equal(new ReliableVideoWindowDiagnostics(80, 1024, 1, 1, 1, 12, 92), fresh);
+        string line = RemoteHostServer.FormatReliableVideoWindow(fresh);
+        Assert.StartsWith("，收帧回执 80ms，未确认 1KiB/1 帧，发送前跳过 1 帧", line);
+        Assert.Contains("新增回执 1 次，最近距今 12ms", line);
+        Assert.Contains("最早未确认帧已等 92ms", line);
+
+        Assert.False(window.Observe(new(1, 2048), 850));
+        var old = window.TakeDiagnostics(900);
+        Assert.Equal(new ReliableVideoWindowDiagnostics(80, 1024, 1, 1, 0, 800, 880), old);
+        Assert.Contains("无新回执，上次距今 800ms", RemoteHostServer.FormatReliableVideoWindow(old));
+        Assert.True(window.Observe(new(2, 3072), 910));
+        Assert.Equal(new ReliableVideoWindowDiagnostics(890, 0, 0, 1, 1, 0, 0), window.TakeDiagnostics(910));
+    }
+
+    [Fact]
+    public void DiagnosticsDoNotConsumeAdaptiveSamplesOrMistakeZeroRttForNoReceipt()
+    {
+        var window = new ReliableVideoSendWindow();
+        Assert.True(window.TryReserve(1024, 0, out _));
+        Assert.True(window.Observe(new(1, 1024), 0));
+        Assert.Equal(new ReliableVideoWindowDiagnostics(0, 0, 0, 0, 1, 0, 0), window.TakeDiagnostics(0));
+        Assert.Equal(1, window.TakeRelayRateSample(0).Receipts);
+
+        window = new ReliableVideoSendWindow();
+        for (int i = 1; i <= 3; i++)
+        {
+            Assert.True(window.TryReserve(50_000, i * 100, out long sequence));
+            Assert.True(window.Observe(new(sequence, i * 50_000), i * 100 + 25));
+            if (i == 1) Assert.Equal(1, window.TakeDiagnostics(125).NewReceipts);
+        }
+        Assert.Equal((16_000_000d, false), window.TakeDeliverySample(325));
+        Assert.Equal(3, window.TakeRelayRateSample(325).Receipts);
+        Assert.Equal(2, window.TakeDiagnostics(325).NewReceipts);
+        Assert.Equal(0, window.TakeDiagnostics(325).NewReceipts);
+    }
+
+    [Fact]
     public void LateAcknowledgementWakesTheReaderButDoesNotRefillABacklog()
     {
         var window = new ReliableVideoSendWindow();

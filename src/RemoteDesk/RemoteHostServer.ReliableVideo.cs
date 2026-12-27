@@ -6,8 +6,18 @@ internal sealed partial class RemoteHostServer
 {
     private static string DescribeReliableVideoWindow(ViewerSessionState viewer) =>
         viewer.Capabilities.HasFlag(RemoteDeviceCapabilities.ReliableVideoFeedback)
-            ? $"，收帧回执 {viewer.ReliableVideo.LastRoundTripMilliseconds:F0}ms，未确认 {viewer.ReliableVideo.PendingBytes / 1024}KiB/{viewer.ReliableVideo.PendingFrames} 帧，发送前跳过 {viewer.ReliableVideo.DroppedFrames} 帧"
+            ? FormatReliableVideoWindow(viewer.ReliableVideo.TakeDiagnostics(VideoFeedbackClock.NowMilliseconds))
             : string.Empty;
+
+    internal static string FormatReliableVideoWindow(ReliableVideoWindowDiagnostics window)
+    {
+        string receipt = window.LastReceiptAgeMilliseconds is not long age
+            ? "尚未收到回执"
+            : window.NewReceipts == 0
+                ? $"无新回执，上次距今 {age}ms"
+                : $"新增回执 {window.NewReceipts} 次，最近距今 {age}ms";
+        return $"，收帧回执 {window.LastRoundTripMilliseconds:F0}ms，未确认 {window.PendingBytes / 1024}KiB/{window.PendingFrames} 帧，发送前跳过 {window.DroppedFrames} 帧，{receipt}，最早未确认帧已等 {window.OldestPendingMilliseconds}ms";
+    }
 
     private static async Task<ProtocolFrameWriteTimings?> WriteReliableH264Async(NetworkStream stream,
         ViewerSessionState viewer, int width, int height, RemoteFrameFlags flags,

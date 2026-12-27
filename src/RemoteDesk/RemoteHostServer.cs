@@ -1011,6 +1011,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                         replacedOwners = activeClientGate.Activate(candidateOwner);
                     }
                     activeClientOwner = candidateOwner;
+                    using var sessionPriority = InteractiveProcessPriority.Current.Acquire();
                     remoteControlLease = _remoteControlActivity.Begin(candidateOwner.DisconnectByHostAsync);
                     if (authentication.IsScreenAttachment)
                         await Protocol.WriteMessageAsync(stream, MessageType.Control,
