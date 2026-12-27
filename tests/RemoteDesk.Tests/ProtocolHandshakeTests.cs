@@ -178,9 +178,10 @@ public sealed class ProtocolHandshakeTests
     {
         using var fixture = await LoopbackConnection.CreateAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var stream = new ProbeStream(fixture.ServerStream.Socket);
 
         Task<ServerAuthenticationResult> serverAuthTask = Protocol.AuthenticateServerDetailedAsync(
-            fixture.ServerStream,
+            stream,
             "server password",
             timeout.Token);
 
@@ -190,6 +191,18 @@ public sealed class ProtocolHandshakeTests
         ServerAuthenticationResult result = await serverAuthTask;
         Assert.False(result.IsAuthenticated);
         Assert.True(result.IsIncomplete);
+        Assert.Equal([36], stream.WriteSizes);
+    }
+
+    private sealed class ProbeStream(Socket socket) : NetworkStream(socket, ownsSocket: false)
+    {
+        public List<int> WriteSizes { get; } = [];
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            WriteSizes.Add(buffer.Length);
+            return base.WriteAsync(buffer, cancellationToken);
+        }
     }
 
     private sealed class LoopbackConnection : IDisposable

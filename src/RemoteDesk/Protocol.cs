@@ -128,8 +128,9 @@ internal static class Protocol
     internal static async Task<ServerAuthenticationResult> AuthenticateServerDetailedAsync(NetworkStream stream, string password, CancellationToken cancellationToken)
     {
         byte[] nonce = RandomNumberGenerator.GetBytes(NonceLength);
-        await stream.WriteAsync(Magic, cancellationToken);
-        await stream.WriteAsync(nonce, cancellationToken);
+        // Discovery clients can close as soon as they read RDK1. Submit the
+        // entire greeting together so no second write races that disconnect.
+        await stream.WriteAsync(Join(Magic, nonce), cancellationToken);
 
         byte[] marker;
         try
