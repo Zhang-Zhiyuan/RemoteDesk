@@ -280,6 +280,161 @@ test('sparse limit events coalesce, then a full read refreshes the badge and kee
     assert.deepEqual(p.writes(),[]);
 });
 
+test('closing details, cancelling a selection or completing an older read cannot swallow new usage', async t => {
+    for (const phase of ['closing','selecting','reading']) {
+        const p = quotaPanel(t);
+        await p.show();
+        if (phase === 'selecting') p.card().onclick();
+        if (phase === 'reading') { p.element('quotaRefresh').onclick(); await p.tick(); }
+        await p.message({method:'account/rateLimits/updated'});
+        if (phase === 'reading') await p.read(limitsReply());
+        if (phase === 'selecting') { await p.advance(15001); p.back(); }
+        p.back();
+        const previous = p.reads().length;
+        await p.advance(15000);
+        assert.equal(p.reads().length,previous+1,phase);
+        await p.read(limitsReply({rateLimits:{primary:{usedPercent:46}}}));
+        assert.equal(p.element('quotaBadge').textContent,'54%');
+        assert.equal(p.writes().length,0);
+    }
+});
+
+test('a late reset is rechecked with bounded backoff even with details closed', async t => {
+    const p = quotaPanel(t);
+    const late = limitsReply({rateLimits:{primary:{usedPercent:100,resetsAt:quotaNow+1}}});
+    await p.show(late);
+    p.back();
+    for (const delay of [2500,5000,20000,60000]) {
+        const count = p.reads().length;
+        await p.advance(delay);
+        assert.equal(p.reads().length,count+1);
+        await p.read(late);
+    }
+    await p.advance(1800000);
+    assert.equal(p.reads().length,5);
+});
+
+test('a card expiring during review cannot be confirmed or charged',async t => {
+    const p = quotaPanel(t);
+    await p.show();
+    p.card().onclick();
+    await p.advance(600000);
+    assert.equal(p.element('quotaConfirm').hidden,true);
+    assert.match(p.element('quotaResult').textContent,/到期.*未提交/);
+    await p.read(limitsReply({rateLimitResetCredits:{availableCount:0}}));
+    await p.submit();
+    assert.equal(p.card(),undefined);
+    assert.equal(p.writes().length,0);
+});
+
+test('a natural recovery during confirmation aborts the write and shows fresh quota', async t => {
+    const p = quotaPanel(t);
+    await p.show();
+    p.card().onclick();
+    const done = p.submit();
+    await p.tick();
+    const restored = limitsReply({rateLimits:{primary:{usedPercent:0}}});
+    await p.read(restored);
+    await p.read(restored);
+    await done;
+    assert.equal(p.writes().length,0);
+    assert.match(p.element('quotaResult').textContent,/已恢复/);
+    assert.equal(p.element('quotaBadge').textContent,'100%');
+});
+
+test('a stale list or count after success cannot offer the consumed credit again', async t => {
+    for (const data of [limitsReply(),limitsReply({rateLimitResetCredits:{availableCount:1,credits:null}})]) {
+        const p = quotaPanel(t);
+        await p.show(data);
+        p.card().onclick();
+        p.element('quotaBody').scrollTop = 900;
+        const done = p.submit();
+        await p.tick();
+        await p.read(data);
+        await p.reply(p.writes()[0],{outcome:'reset'});
+        await p.read(data);
+        await done;
+        assert.equal(p.element('quotaBody').scrollTop,0);
+        assert.equal(p.card(),undefined);
+        assert.match(p.element('quotaCount').textContent,/同步/);
+        await p.advance(5000);
+        assert.equal(p.reads().length,4);
+        await p.read(limitsReply({rateLimitResetCredits:{availableCount:0,credits:[]}}));
+        assert.match(p.element('quotaCount').textContent,/^0/);
+        assert.equal(p.writes().length,1);
+    }
+});
+
+test('a changed count after a lost automatic redemption reply is not a reason to generate a new key', async t => {
+    const p = quotaPanel(t);
+    const count = availableCount => limitsReply({rateLimitResetCredits:{availableCount,credits:null}});
+    await p.show(count(2));
+    p.card().onclick();
+    const done = p.submit();
+    await p.tick();
+    await p.read(count(2));
+    await p.advance(60000);
+    await p.read(count(1));
+    await done;
+    assert.match(p.card().textContent,/重试/);
+    p.card().onclick();
+    const retry = p.submit();
+    await p.tick();
+    await p.read(count(1));
+    assert.deepEqual(p.writes()[1].params,p.writes()[0].params);
+    await p.reply(p.writes()[1],{outcome:'alreadyRedeemed'});
+    await p.read(count(1));
+    await retry;
+    assert.match(p.card().textContent,/使用重置卡/);
+});
+
+test('an old account cannot leave a success notice or an uncertain retry on the next one',async t => {
+    for (const received of [true,false]) {
+        const p = quotaPanel(t);
+        await p.show();
+        p.card().onclick();
+        const done = p.submit();
+        await p.tick();
+        await p.read(limitsReply());
+        if (received) await p.reply(p.writes()[0],{outcome:'reset'});
+        else await p.message({method:'account/updated'});
+        await p.read(limitsReply({accountId:'fixture-B'}));
+        if (!received) await p.reply(p.writes()[0],{outcome:'reset'});
+        await done;
+        assert.equal(p.element('quotaResult').hidden,true);
+        assert.match(p.card().textContent,/使用重置卡/);
+        assert.equal(vm.runInContext('leaveWarning()',p.ctx),'');
+    }
+});
+
+test('hard disconnect still warns about an unresolved write after details were closed', async t => {
+    const p = quotaPanel(t);
+    await p.show();
+    p.card().onclick();
+    const done = p.submit();
+    await p.tick();
+    await p.read(limitsReply());
+    p.back();
+    p.ctx.window.codexClosed('SSH dropped');
+    await done;
+    assert.match(p.element('status').textContent,/SSH dropped.*未确认/);
+    assert.equal(p.writes().length,1);
+});
+
+test('an oversized quota reply only fails the quota request, leaving the conversation usable',async t => {
+    const p = quotaPanel(t);
+    p.ctx.CodexWire = vm.runInNewContext(code.replace('8 * 1024 * 1024','512') + '\nCodexWire',{TextDecoder,atob,btoa});
+    await p.connect();
+    p.open();
+    await p.read({unexpected:'x'.repeat(800)});
+    assert.match(p.element('quotaState').textContent,/过大/);
+    assert.equal(vm.runInContext('connected && !closed',p.ctx),true);
+    p.element('quotaRefresh').onclick();
+    await p.tick();
+    await p.read(limitsReply());
+    assert.equal(p.element('quotaBadge').textContent,'20%');
+});
+
 test('account change invalidates old read responses and card actions even if SSH stays open', async t => {
     const p = quotaPanel(t);
     await p.show();

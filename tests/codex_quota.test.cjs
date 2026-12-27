@@ -38,6 +38,14 @@ test('individual budgets use remaining percent directly, not used percent', () =
     assert.deepEqual(data.windows,[{name:'个人额度',remaining:62,resetsAt:now+600}]);
 });
 
+test('an unrelated meter never becomes the Codex badge, and compact percentages preserve the limits', () => {
+    const extra = {review:{limitName:'Review',primary:{usedPercent:17}}};
+    assert.equal(snapshot({rateLimitsByLimitId:extra}).primary,null);
+    const personal = snapshot({rateLimits:{individualLimit:{remainingPercent:12.3456789}},rateLimitsByLimitId:extra});
+    assert.equal(quota.percent(personal.primary.remaining),'12.3%');
+    assert.deepEqual([0,0.001,2.5,99.999,100].map(quota.percent),['0%','<0.1%','2.5%','>99.9%','100%']);
+});
+
 test('single and multi-bucket replies show Codex once and keep other meters distinct', () => {
     const codex = {limitId:'codex', primary:{usedPercent:0, windowDurationMins:30},
         secondary:{usedPercent:25, windowDurationMins:1440}, credits:{unlimited:true}};

@@ -49,6 +49,8 @@ const CodexQuota = (() => {
                 windows.push({name:prefix + '个人额度', remaining, resetsAt:timestamp(individual.resetsAt)});
         }
         add(main, '', mirror);
+        // A separate meter (for example code review) is not the main allowance.
+        const primary = windows[0] ?? null;
         if (meters && typeof meters === 'object' && !Array.isArray(meters)) {
             let scanned = 0;
             for (const key in meters) {
@@ -85,12 +87,18 @@ const CodexQuota = (() => {
         }
         const credits = main?.credits ?? mirror?.credits;
         return {
-            windows, availableCount, cards, countOnly,
+            primary, windows, availableCount, cards, countOnly,
             accountId:validId(result?.accountId) ? result.accountId : null,
             plan:text(main?.planType ?? mirror?.planType, 48),
             ordinaryUsageAllowed:typeof result?.ordinaryUsageAllowed === 'boolean' ? result.ordinaryUsageAllowed : null,
             balance:credits?.unlimited === true ? '不限量' : text(credits?.balance, 48)
         };
+    }
+
+    function percent(value) {
+        if (value > 0 && value < 0.1) return '<0.1%';
+        if (value < 100 && value > 99.9) return '>99.9%';
+        return Number(value.toFixed(1)) + '%';
     }
 
     function uuid() {
@@ -123,5 +131,5 @@ const CodexQuota = (() => {
         }
     }
 
-    return Object.freeze({snapshot, redemption, outcome});
+    return Object.freeze({snapshot, percent, redemption, outcome});
 })();

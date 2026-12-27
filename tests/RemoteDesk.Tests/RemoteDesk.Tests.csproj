@@ -21,6 +21,8 @@
     <ProjectReference Include="..\..\src\RemoteDesk\RemoteDesk.csproj" />
     <Compile Include="..\..\src\RemoteDesk.SshProxy\CodexTurnLifetime.cs" Link="CodexTurnLifetime.cs" />
     <Compile Include="..\..\src\RemoteDesk.SshProxy\CodexUpload.cs" Link="CodexUpload.cs" />
+    <Compile Include="..\..\src\RemoteDesk.SshProxy\CodexRequest.cs" Link="CodexRequest.cs" />
+    <None Include="..\..\src\RemoteDesk.Codex\protocol.json" Link="codex-protocol.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\data\relay-path-stability.tsv" Link="relay-path-stability.tsv" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\data\account-login-v1.asxaccount" Link="account-login-v1.asxaccount" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
