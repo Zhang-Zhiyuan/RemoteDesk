@@ -60,6 +60,25 @@ class FleetRetryTests(unittest.TestCase):
         self.assertEqual(self.clock.return_value + 5, self.ui.fleet_retry_at)
         self.assertEqual(8, self.apply.call_count)
 
+    def test_capacity_retries_on_a_future_idle_offer_without_network_backoff(self):
+        self.apply.side_effect = app.relay.UpdateDownloadBusy()
+        self.offer()
+        self.assertGreaterEqual(self.ui.fleet_retry_at, 115)
+        self.assertLessEqual(self.ui.fleet_retry_at, 130)
+        self.assertEqual("capacity", self.host.report_update.call_args.args[1])
+        self.offer(expected=False)
+        self.clock.return_value = self.ui.fleet_retry_at
+        self.host.ssh_tasks.add("session")
+        self.offer(expected=False)
+        self.host.ssh_tasks.clear()
+        self.ui.fleet_enabled = False
+        self.offer(expected=False)
+        self.assertEqual(1, self.apply.call_count)
+        self.ui.fleet_enabled = True
+        self.apply.side_effect = app.fleet_update.DownloadInterrupted()
+        self.offer()
+        self.assertEqual(self.clock.return_value + 5, self.ui.fleet_retry_at)
+
     def test_busy_lock_and_validation_failures_keep_separate_cooldowns(self):
         self.lock.side_effect = BlockingIOError()
         self.offer()

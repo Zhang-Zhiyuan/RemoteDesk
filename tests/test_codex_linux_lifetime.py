@@ -24,15 +24,24 @@ def cli():
     mode = os.environ["FIXTURE"]
     args = sys.argv[1:]
     if args[:2] == ["app-server", "daemon"]:
+        if mode == "no-proxy":
+            (home / "probed-daemon").touch()
+            sys.exit(0)
         if mode == "false-start":
             assert sys.stdin.read() == ""
             sys.exit(0 if args[-1] == "start" else 1)
         sys.exit(0 if mode == "managed" else 1)
     if "--help" in args:
+        assert sys.stdin.read() == ""
+        if mode == "no-proxy":
+            print("unsupported proxy")
+            sys.exit(2)
         if mode == "unix":
             print("--sock")
         return
     if args[:2] == ["app-server", "proxy"]:
+        if mode == "no-proxy":
+            sys.exit(2)
         print("proxy", flush=True)
         sys.stdin.read()
         return
@@ -181,6 +190,15 @@ class LinuxCodexLifetimeTests(unittest.TestCase):
 
     def test_daemon_probes_do_not_consume_handshake_or_trust_unready_service(self):
         viewer = self.launch_turn("false-start")
+        viewer.communicate(timeout=4)
+        (self.root / "release").touch()
+        self.wait_for("completed")
+        self.wait_for("idle")
+
+    def test_missing_proxy_uses_protected_stdio_even_if_daemon_commands_succeed(self):
+        viewer = self.launch_turn("no-proxy")
+        self.assertEqual("inProgress", json.loads(self.line(viewer))["result"]["turn"]["status"])
+        self.assertFalse((self.root / "probed-daemon").exists())
         viewer.communicate(timeout=4)
         (self.root / "release").touch()
         self.wait_for("completed")

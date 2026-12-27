@@ -67,6 +67,29 @@ class RelayOptionsTests(unittest.TestCase):
             with self.assertRaises(ValueError): client.load_settings(path)
 
 
+class LinuxRelayRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_a_received_heartbeat_resets_the_registration_backoff(self):
+        options = client.RelayOptions("relay.test", 56567, TOKEN, "ab" * 32, ID)
+        connector = client.RelayHostConnector(options, 56565)
+        writer = mock.Mock()
+        writer.get_extra_info.return_value = None
+        delays = []
+
+        async def sleep(delay):
+            delays.append(delay)
+            if len(delays) == 8:
+                connector.stop_event.set()
+
+        replies = [ConnectionError() for _ in range(6)] + [dict(type="heartbeat"), ConnectionError(), ConnectionError()]
+        with mock.patch.object(client, "connect_tls", return_value=(None, writer)), \
+                mock.patch.object(client, "hello", return_value={"ok": True}), \
+                mock.patch.object(client, "local_direct_addresses", return_value=[]), \
+                mock.patch.object(client, "read_json", side_effect=replies), \
+                mock.patch.object(client, "close_writer"), mock.patch.object(client.asyncio, "sleep", new=sleep):
+            await connector._run()
+        self.assertEqual([1, 2, 5, 10, 20, 20, 1, 2], delays)
+
+
 class LinuxRelayTransportPolicyTests(unittest.TestCase):
     def test_limits_unsent_data_without_shrinking_tcp_windows(self):
         writer = mock.Mock()

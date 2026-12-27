@@ -10,7 +10,6 @@ temporary_server() {
     [ "${#sock}" -lt 108 ] || return 1
     mkdir -m 700 -- "$dir" 2>/dev/null || :
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ -w "$dir" ] && [ "$(stat -c %u:%a -- "$dir")" = "$(id -u):700" ] || return 1
-    "$1" app-server proxy --help </dev/null 2>/dev/null | grep -q -- '--sock' || return 1
 
     # Each proxy holds a shared viewer lock. Only one server may own this
     # account's socket, including while a controller is reconnecting.
@@ -290,14 +289,18 @@ PY
     exit $?
 }
 run_codex() {
-    # The SSH channel owns only the proxy. The account's daemon owns its turns.
-    if "$1" app-server daemon version </dev/null >/dev/null 2>&1 ||
-        { "$1" app-server daemon start </dev/null >/dev/null 2>&1 &&
-          "$1" app-server daemon version </dev/null >/dev/null 2>&1; }; then
-        exec "$1" app-server proxy
+    # A CLI may understand daemon commands without providing a proxy.
+    # Probe before starting anything and keep the viewer's greeting untouched.
+    if proxy_help=$("$1" app-server proxy --help </dev/null 2>/dev/null); then
+        if "$1" app-server daemon version </dev/null >/dev/null 2>&1 ||
+            { "$1" app-server daemon start </dev/null >/dev/null 2>&1 &&
+              "$1" app-server daemon version </dev/null >/dev/null 2>&1; }; then
+            exec "$1" app-server proxy
+        fi
+        case "$proxy_help" in
+            *--sock*) temporary_server "$1"; exec 8<&- 9>&- ;;
+        esac
     fi
-    temporary_server "$1"
-    exec 8<&- 9>&-
     if [ "$(uname -s)" = Linux ] && command -v python3 >/dev/null; then
         draining_stdio "$1"
     fi

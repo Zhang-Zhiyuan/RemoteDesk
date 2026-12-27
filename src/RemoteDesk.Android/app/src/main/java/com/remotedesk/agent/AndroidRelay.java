@@ -352,6 +352,11 @@ final class AndroidRelay {
         catch (Exception ex) { throw new IOException("中转握手消息无效。"); }
     }
 
+    static final class UpdateDownloadBusy extends IOException {
+        final int retrySeconds = java.util.concurrent.ThreadLocalRandom.current().nextInt(15, 31);
+        UpdateDownloadBusy() { super("中继下载繁忙。"); }
+    }
+
     static JSONObject exchange(Socket socket, JSONObject request) throws Exception {
         write(socket.getOutputStream(), request);
         JSONObject result = read(socket.getInputStream());
@@ -360,7 +365,12 @@ final class AndroidRelay {
             if ("viewer".equals(request.optString("role")) &&
                 "目标设备建立中继通道超时。".equals(result.optString("error"))) throw new PairTimeout();
             if ("update-check".equals(request.optString("role"))) throw new IOException("中继未能检查版本，请检查服务器连接和中继版本。");
-            if ("update-package".equals(request.optString("role"))) throw new IOException("中继上的安装包已变更或不可用，请重新检查更新。");
+            if ("update-package".equals(request.optString("role"))) {
+                if (Boolean.FALSE.equals(result.opt("ok")) && ("update-busy".equals(result.opt("code")) ||
+                        (!result.has("code") && "更新下载繁忙，请稍后重试。".equals(result.opt("error")))))
+                    throw new UpdateDownloadBusy();
+                throw new IOException("中继上的安装包已变更或不可用，请重新检查更新。");
+            }
             throw new IOException("中转拒绝连接：目标可能已离线，请刷新设备列表。");
         }
         return result;
@@ -528,6 +538,22 @@ final class AndroidRelay {
     private static String bounded(String text, int length) { return text.substring(0, Math.min(text.length(), length)); }
     static void close(Socket socket) { if (socket != null) try { socket.close(); } catch (IOException ignored) { } }
 
+    static final class RegistrationBackoff {
+        private static final long[] DELAYS_MS = {1000, 2000, 5000, 10000, 20000};
+        private int next;
+
+        void received(String type) {
+            // Registration can succeed just before a broken link drops again.
+            if ("heartbeat".equals(type)) next = 0;
+        }
+
+        long nextDelayMs() {
+            long delay = DELAYS_MS[next];
+            if (next < DELAYS_MS.length - 1) ++next;
+            return delay;
+        }
+    }
+
     /** Bounded, cancellable product registration and loopback host-data integration. */
     static final class HostConnector implements AutoCloseable {
         private final android.content.Context context;
@@ -601,15 +627,14 @@ final class AndroidRelay {
         }
 
         private void run() {
-            int failures = 0;
-            long[] delays = {1000, 2000, 5000, 10000, 20000};
+            RegistrationBackoff retries = new RegistrationBackoff();
             try {
                 while (!stopped.get()) {
-                    try { control(); failures = 0; }
+                    try { control(retries); }
                     catch (SecurityException ex) { report(ex.getMessage()); return; }
                     catch (Exception ex) {
                         if (stopped.get()) break;
-                        long delay = delays[Math.min(failures++, delays.length - 1)];
+                        long delay = retries.nextDelayMs();
                         report("中转离线，" + delay / 1000 + " 秒后重试。");
                         try { Thread.sleep(delay); } catch (InterruptedException interrupted) { break; }
                     }
@@ -617,7 +642,7 @@ final class AndroidRelay {
             } finally { timers.shutdownNow(); }
         }
 
-        private void control() throws Exception {
+        private void control(RegistrationBackoff retries) throws Exception {
             SSLSocket socket = openConnectedSocket();
             ScheduledFuture<?> heartbeat = null;
             Set<Socket> connectionData = ConcurrentHashMap.newKeySet();
@@ -644,6 +669,7 @@ final class AndroidRelay {
                 heartbeat = timers.scheduleWithFixedDelay(beat, 10, 10, TimeUnit.SECONDS);
                 while (!stopped.get()) {
                     JSONObject message = read(socket.getInputStream());
+                    retries.received(message.optString("type"));
                     AndroidFleetUpdate.offer(context, options, message.optJSONObject("update"), idle, this::report);
                     if (!"open".equals(message.optString("type"))) continue;
                     String id;

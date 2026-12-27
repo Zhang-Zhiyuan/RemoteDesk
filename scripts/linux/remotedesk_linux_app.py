@@ -19,6 +19,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import signal
 import shutil
@@ -6257,7 +6258,12 @@ class RemoteDeskLinuxApp:
                 self._restart_updated_app()
             else:
                 self.fleet_busy = False
-                if isinstance(error, fleet_update.DownloadInterrupted):
+                if isinstance(error, relay.UpdateDownloadBusy):
+                    report("capacity")
+                    self.fleet_interrupted = (None, 0)
+                    delay = random.randint(15, 30)
+                    message = f"中继下载繁忙，约 {delay} 秒后在空闲时自动重试。"
+                elif isinstance(error, fleet_update.DownloadInterrupted):
                     report("network")
                     delays = fleet_update.DOWNLOAD_RETRY_DELAYS
                     digest, step = getattr(self, "fleet_interrupted", (None, 0))

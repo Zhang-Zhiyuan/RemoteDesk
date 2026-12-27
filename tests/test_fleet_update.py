@@ -247,6 +247,32 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             await relay.shutdown()
             await listener.wait_closed()
 
+    def test_linux_busy_package_is_distinct_from_interrupted_download(self):
+        tickets, _, _ = self.release("1.0.55")
+        options = client.RelayOptions("127.0.0.1", 1, "a" * 64, "B" * 64, "12345678-1234-4123-8123-123456789012")
+        (self.root / "fleet-publisher.cer").write_bytes(self.cert)
+        legacy = "更新下载繁忙，请稍后重试。"
+
+        async def dial(_options):
+            reader = asyncio.StreamReader()
+            header = json.dumps(response).encode()
+            reader.feed_data(len(header).to_bytes(4, "big") + header)
+            reader.feed_eof()
+            return reader, mock.Mock(spec=asyncio.StreamWriter)
+
+        with mock.patch.object(update, "APP", self.root), mock.patch.object(tempfile, "tempdir", str(self.root)), \
+                mock.patch.object(update, "installed", return_value=("linux-python", "1.0.54")), \
+                mock.patch.object(client, "connect_tls", side_effect=dial), \
+                mock.patch.object(update, "install_portable") as install:
+            for response, expected in (
+                    (dict(ok=False, code="update-busy"), client.UpdateDownloadBusy),
+                    (dict(ok=False, error=legacy), client.UpdateDownloadBusy),
+                    (dict(ok=False, code="other", error=legacy), update.DownloadInterrupted)):
+                with self.subTest(response=response), self.assertRaises(expected):
+                    update.apply(options, tickets["linux-python"], lambda: True)
+                self.assertEqual([], list(self.root.glob("remotedesk-update-*")))
+            install.assert_not_called()
+
     def test_interrupted_download_discards_partial_package_and_rechecks_ticket(self):
         tickets, files, _ = self.release("1.0.55")
         ticket, body = tickets["linux-python"], files["linux-python"]

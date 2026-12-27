@@ -321,6 +321,16 @@ public final class AndroidFleetUpdate extends BroadcastReceiver {
                     }
                 }
                 install(context, job, ticket, installer, allowed);
+            } catch (AndroidRelay.UpdateDownloadBusy busy) {
+                job.stage = "capacity";
+                job.message = job.manual ? "中继下载繁忙，请稍后点按重试。" :
+                    "中继下载繁忙，约 " + busy.retrySeconds + " 秒后在空闲时自动重试。";
+                // This only gates future offers. No timer may bypass the local
+                // auto-update switch, session guard or Android installation prompt.
+                synchronized (AndroidFleetUpdate.class) {
+                    if (current == job)
+                        retryAfter = android.os.SystemClock.elapsedRealtime() + busy.retrySeconds * 1000L;
+                }
             } catch (Exception ex) {
                 job.stage = ex instanceof SecurityException || ex instanceof java.security.GeneralSecurityException ?
                     "invalid" : ex instanceof java.io.IOException ? "network" : "failed";

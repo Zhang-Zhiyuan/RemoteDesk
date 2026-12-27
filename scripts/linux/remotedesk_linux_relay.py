@@ -122,6 +122,10 @@ class RelayIdentityError(PermissionError):
     pass
 
 
+class UpdateDownloadBusy(Exception):
+    """A healthy relay has no free package transfer slot."""
+
+
 def _checked_endpoint(server_address, port):
     host = server_address.strip()
     if not host or len(host) > 253 or any(c.isspace() for c in host) or any(c in host for c in '/@\\'):
@@ -787,6 +791,10 @@ def setup_error_message(error):
 async def hello(reader, writer, options, role, **fields):
     await write_json(writer, dict(version=1, role=role, token=options.access_token, **fields))
     response = await asyncio.wait_for(read_json(reader), TIMEOUT)
+    if (role == "update-package" and response.get("ok") is False and
+            (response.get("code") == "update-busy" or
+             ("code" not in response and response.get("error") == "更新下载繁忙，请稍后重试。"))):
+        raise UpdateDownloadBusy("中继下载繁忙。")
     ensure_success(response)
     return response
 
@@ -1050,6 +1058,7 @@ class RelayHostConnector:
         self.stop_event, self.online = threading.Event(), threading.Event()
         self.thread = None
         self.loop = self.task = None
+        self._retry_index = 0
         self.address_refresh = asyncio.Event()
         self.service_lock = threading.Lock()
         self.desktop_enabled = bool(desktop_enabled)
@@ -1140,18 +1149,17 @@ class RelayHostConnector:
 
     async def _run(self):
         self.loop, self.task = asyncio.get_running_loop(), asyncio.current_task()
-        failures = 0
+        delays = (1, 2, 5, 10, 20)
         try:
             while not self.stop_event.is_set():
                 try:
                     await self._control()
-                    failures = 0
                 except RelayIdentityError as error:
                     self._status(str(error))
                     return
                 except (OSError, ValueError, asyncio.IncompleteReadError, TimeoutError, asyncio.TimeoutError):
-                    delay = (1, 2, 5, 10, 20)[min(failures, 4)]
-                    failures += 1
+                    delay = delays[self._retry_index]
+                    self._retry_index = min(self._retry_index + 1, len(delays) - 1)
                     self._status(f"中转离线，{delay} 秒后重试。")
                     await asyncio.sleep(delay)
         except asyncio.CancelledError:
@@ -1204,6 +1212,10 @@ class RelayHostConnector:
                     reading.cancel()
                     await asyncio.gather(reading, return_exceptions=True)
                 kind = message.get("type")
+                # A registration immediately followed by EOF is still a failure.
+                # Reset only after the control connection survives a heartbeat.
+                if kind == "heartbeat":
+                    self._retry_index = 0
                 if self.update_offer and isinstance(message.get("update"), dict):
                     self.update_offer(message["update"])
                 ssh = kind == "open-ssh"

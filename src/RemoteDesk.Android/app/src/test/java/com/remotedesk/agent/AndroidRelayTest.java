@@ -9,6 +9,47 @@ import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 public final class AndroidRelayTest {
+    @Test public void registrationBackoffResetsOnlyAfterAHeartbeat() {
+        AndroidRelay.RegistrationBackoff retries = new AndroidRelay.RegistrationBackoff();
+        for (long delay : new long[] {1000, 2000, 5000, 10000, 20000, 20000}) {
+            retries.received("registered");
+            retries.received("open");
+            assertEquals(delay, retries.nextDelayMs());
+        }
+        retries.received("heartbeat");
+        assertEquals(1000, retries.nextDelayMs());
+        assertEquals(2000, retries.nextDelayMs());
+    }
+
+    @Test public void downloadCapacityOnlyAppliesToARejectedPackageRequest() throws Exception {
+        class TestSocket extends java.net.Socket {
+            final org.json.JSONObject reply = new org.json.JSONObject();
+            @Override public java.io.OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
+            @Override public java.io.InputStream getInputStream() throws IOException {
+                ByteArrayOutputStream wire = new ByteArrayOutputStream();
+                AndroidRelay.writeJsonPayload(wire, reply.toString().getBytes(StandardCharsets.UTF_8));
+                return new java.io.ByteArrayInputStream(wire.toByteArray());
+            }
+        }
+        try (TestSocket socket = new TestSocket()) {
+            org.json.JSONObject request = new org.json.JSONObject().put("role", "update-package");
+            socket.reply.put("ok", false).put("error", "更新下载繁忙，请稍后重试。");
+            AndroidRelay.UpdateDownloadBusy busy = assertThrows(AndroidRelay.UpdateDownloadBusy.class,
+                    () -> AndroidRelay.exchange(socket, request));
+            assertTrue(busy.retrySeconds >= 15 && busy.retrySeconds <= 30);
+            socket.reply.put("code", "another-code");
+            assertEquals(IOException.class, assertThrows(IOException.class,
+                    () -> AndroidRelay.exchange(socket, request)).getClass());
+            socket.reply.put("code", "update-busy").put("error", "busy");
+            assertThrows(AndroidRelay.UpdateDownloadBusy.class, () -> AndroidRelay.exchange(socket, request));
+            request.put("role", "update-check");
+            assertEquals(IOException.class, assertThrows(IOException.class,
+                    () -> AndroidRelay.exchange(socket, request)).getClass());
+            socket.reply.put("ok", true);
+            assertTrue(AndroidRelay.exchange(socket, request).getBoolean("ok"));
+        }
+    }
+
     @Test public void viewerPairingOnlyExtendsThePairResponseRead() throws Exception {
         AndroidRelay.Options options = new AndroidRelay.Options("relay.test", 56567, TOKEN, PIN, ID, false);
         class TestSocket extends java.net.Socket {

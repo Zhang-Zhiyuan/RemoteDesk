@@ -873,6 +873,85 @@ test('unconfirmed send is not cleared by an automatic reconnect or an HTTP Abort
     assert.equal(turns.length,1);
 });
 
+test('only a freshly replayed approval can answer once after explicitly rejoining a recovered turn', async () => {
+    for (const beforeReply of [true,false]) {
+        const {run,ctx,element} = multitaskPanel();
+        ctx.beforeReply = beforeReply;
+        await run("start('a')");
+        await run(`
+            const answers = [];
+            transport = async msg => { answers.push(msg); };
+            const approval = command => ({id:48,method:'item/commandExecution/requestApproval',
+                params:{threadId:'a',turnId:'turn-a',command}});
+            receive(approval('old'));
+            const stale = el('approvals').children[0].children[3].onclick;
+            beginReconnect(1,4);
+            const normal = rpc;
+            rpc = async (method,p) => {
+                if (method === 'thread/read')
+                    return {thread:{id:'a',status:{type:'active',activeFlags:['waitingOnApproval']}}};
+                if (method === 'thread/turns/list') return {data:[{id:'turn-a',status:'inProgress',items:[]}]};
+                if (method === 'model/list') return {data:[]};
+                if (method === 'thread/resume') {
+                    if (beforeReply) receive(approval('new'));
+                    return {thread:current};
+                }
+                return normal(method,p);
+            };
+            connected = true;
+            restoreConnection(connectionEpoch)
+        `);
+        run('stopFollowing()');
+        assert.equal(element('approvals').children.length,0);
+        assert.equal(element('reviewRequest').hidden,false);
+        await run("el('reviewRequest').onclick()");
+        if (!beforeReply) run("receive(approval('new'))");
+        assert.equal(element('approvals').children.length,1);
+        await run('stale()');
+        assert.equal(run('answers.length'),0);
+        const choose = element('approvals').children[0].children[beforeReply ? 3 : 2].onclick;
+        await choose();
+        await choose();
+        assert.equal(run('answers.length'),1);
+        assert.equal(run('answers[0].id'),48);
+        assert.equal(run('answers[0].result.decision'),beforeReply ? 'accept' : 'decline');
+    }
+});
+
+test('late notifications from finished history cannot acknowledge a pending image message', async () => {
+    for (const disconnect of [false,true]) for (const terminal of ['completed','failed','interrupted']) {
+        const {run,ctx,element,type} = multitaskPanel();
+        ctx.disconnect = disconnect;
+        ctx.terminal = terminal;
+        await run(`
+            const normal = rpc;
+            let submissions = 0;
+            rpc = async (method,p) => {
+                if (method === 'thread/turns/list') return {data:[{id:'previous',status:terminal,items:[]}]};
+                if (method === 'turn/start') {
+                    ++submissions;
+                    receive({method:'turn/started',params:{threadId:'a',turn:{id:'previous',status:'inProgress'}}});
+                    receive({method:'turn/completed',params:{threadId:'a',turn:{id:'previous',status:terminal}}});
+                    if (disconnect) beginReconnect(1,4);
+                    throw Error('missing response');
+                }
+                return normal(method,p);
+            };
+            openThread({id:'a'},false)
+        `);
+        run("attachments.restore([{url:'data:image/png;base64,AA==',width:1,height:1}])");
+        type('a new message');
+        await run('sendTurn()');
+        if (disconnect) await run("connected=true;openThread(current,false,true)");
+        assert.equal(element('prompt').value,'a new message');
+        assert.equal(run('attachments.count'),1);
+        assert.equal(run("unconfirmed.has('a')"),true);
+        assert.equal(element('send').disabled,true);
+        assert.equal(element('retryRead').hidden,false);
+        assert.equal(run('submissions'),1);
+    }
+});
+
 test('image-only drafts stay in their own conversation and are cleared only on accepted send', async () => {
     const {run,element} = multitaskPanel();
     await run("openThread({id:'a'},false)");
@@ -909,6 +988,78 @@ test('a delayed interrupt only disables the stop button for the requested turn',
     assert.equal(element('stop').disabled,true);
     await run('acknowledge({}); stopping');
     assert.equal(element('stop').disabled,false);
+});
+
+test('network approval shows destination and only offers allowed one-time choices', async () => {
+    const {run,element}=multitaskPanel();
+    await run("start('a')");
+    run(`
+        const decisions = [];
+        transport = async msg => decisions.push(msg.result.decision);
+        const params = {threadId:'a',turnId:'turn-a',networkApprovalContext:{host:'example.test',protocol:'https'},
+            availableDecisions:['decline','acceptForSession']};
+        receive({id:4,method:'item/commandExecution/requestApproval',params});
+    `);
+    const card = element('approvals').children[0];
+    assert.match(card.children[0].textContent,/网络/);
+    assert.match(card.children[1].textContent,/example\.test/);
+    assert.match(card.children[1].textContent,/https/);
+    assert.equal(card.children.length,3);
+    await card.children[2].onclick();
+    assert.deepEqual(Array.from(run('decisions')),['decline']);
+});
+
+test('reconnecting after more than one page of new turns bridges the gap in order without losing the older cursor', async () => {
+    const {run,type,element}=multitaskPanel();
+    await run(`
+        const normal = rpc, pages = [];
+        let refreshed = false;
+        const turn = i => ({id:'t'+i,status:'completed',items:[{type:'agentMessage',id:'m'+i,text:'answer '+i}]});
+        rpc = async (method,p) => {
+            if (method !== 'thread/turns/list') return normal(method,p);
+            pages.push(p.cursor);
+            if (!refreshed) return {data:[turn(1)],nextCursor:'before-one'};
+            if (!p.cursor) return {data:Array.from({length:12},(_,i)=>turn(14-i)),nextCursor:'gap'};
+            if (p.cursor === 'gap') return {data:[turn(2),turn(1),turn(0)],nextCursor:null};
+            throw Error('Unexpected page');
+        };
+        message = (id,kind,text) => {const row={mdSource:text};rows.set(id,row);return row;};
+        openThread({id:'a'},false)
+    `);
+    type('still writing');
+    await run("refreshed=true; beginReconnect(1,4);connected=true;restoreConnection(connectionEpoch)");
+    assert.deepEqual(Array.from(run("pages")),[null,null,'gap']);
+    assert.deepEqual(Array.from(run("[...rows.keys()]")),Array.from({length:14},(_,i)=>'m'+(i+1)));
+    assert.equal(run('turnCursor'),'before-one');
+    assert.equal(element('prompt').value,'still writing');
+});
+
+test('a silent SSH connection times out only before handshake and stale timers cannot close a new wire', () => {
+    const {ctx,element}=loadPanel();
+    ctx.CodexWire=Wire;
+    ctx.hello=hello.toString('base64');
+    const run=script=>vm.runInContext(script,ctx);
+    run(`
+        const timers = new Map();
+        let closes=0, timerId=0;
+        setTimeout=(fn,ms)=>{timers.set(++timerId,{fn,ms});return timerId;};
+        clearTimeout=id=>timers.delete(id);
+        closeTransport=()=>{closes++;};
+        initialize=()=>{connected=true;initializedOnce=true;};
+        connectWire('test','test-key',()=>{});
+    `);
+    assert.equal(run('timers.size'),1);
+    run("const first=timers.get(timerId);wire.push(hello)");
+    assert.equal(run('timers.size'),0);
+    run("first.fn();beginReconnect(1,4);connectWire('test','test-key',()=>{})");
+    assert.equal(run('closes'),0);
+    run("const old=timers.get(timerId);beginReconnect(2,4);connectWire('test','test-key',()=>{});old.fn()");
+    assert.equal(run('closes'),0);
+    assert.equal(run('timers.size'),1);
+    assert.equal(run('timers.get(timerId).ms < first.ms'),true);
+    run("timers.get(timerId).fn()");
+    assert.equal(run('closes'),1);
+    assert.match(element('status').textContent,/超时/);
 });
 
 test('completion before the start response cannot unsubscribe an unrelated pending turn', async () => {

@@ -4,6 +4,7 @@ const mobile = matchMedia('(max-width:680px), (max-width:960px) and (max-height:
 const pending = new Map(), rows = new Map(), models = new Map();
 const drafts = new Map(), completed = new Set(), unconfirmed = new Map();
 let sequence = 0, view = 0, directory = 0, current = null, threadCursor = null, turnCursor = null;
+let historyHead = null, historyRevision = 0;
 let connected = false, loading = false, sending = false, activeTurn = null, resumed = false;
 let startedTurn = null;
 let readFailed = false, observedTurn = null;
@@ -204,6 +205,7 @@ function rpc(method, params) {
 }
 function stopClient(note) {
     if (closed) return;
+    clearTimeout(handshakeTimer);
     clearTimeout(detachedTimer);
     stopFollowing();
     flushItems();
@@ -279,11 +281,20 @@ function canSwitch() {
     }
     return true;
 }
-function newView(thread, isArchived) {
-    stopFollowing();
+function resetTranscript() {
+    ++historyRevision;
+    historyHead = turnCursor = null;
     resetImages();
     codeObserver?.disconnect();
     codeQueue.clear();
+    completed.clear(); cancelAnimationFrame(paint); clearTimeout(paintDelay);
+    paint = paintDelay = lastPaint = 0; queuedItems.clear(); queuedChars = 0;
+    el('messages').replaceChildren(); rows.clear();
+    el('jump').hidden = el('older').hidden = true;
+}
+function newView(thread, isArchived) {
+    stopFollowing();
+    resetTranscript();
     joining = null;
     el('approvals').replaceChildren();
     if (resumed && current && !activeTurn && !unconfirmed.has(current.id) && !tasks.get(current.id)?.live) releaseThread(current.id);
@@ -296,13 +307,10 @@ function newView(thread, isArchived) {
         drafts.set(old,{text:el('prompt').value,files:attachments.snapshot(),cwd:el('cwd').value,model:el('model').value,effort:el('effort').value,changed:preferencesChanged});
     }
     ++view; current = thread; archived = isArchived; activeTurn = startedTurn = null; resumed = false;
-    completed.clear(); cancelAnimationFrame(paint); clearTimeout(paintDelay);
-    paint = paintDelay = lastPaint = 0; queuedItems.clear(); queuedChars = 0;
-    threadBusy = thread?.status?.type === 'active'; turnCursor = null; preferencesChanged = false;
+    threadBusy = thread?.status?.type === 'active'; preferencesChanged = false;
     el('threadInfo').open = false; setHeading(thread);
-    el('jump').hidden = true;
-    el('cwdRow').hidden = Boolean(thread); el('older').hidden = true;
-    el('messages').replaceChildren(); rows.clear(); el('prompt').value = ''; el('cwd').value = '';
+    el('cwdRow').hidden = Boolean(thread);
+    el('prompt').value = ''; el('cwd').value = '';
     for (const button of el('threads').children) {
         button.setAttribute('aria-current', String(button.dataset.id === thread?.id));
         button.updateNote();
@@ -578,16 +586,46 @@ async function turnPage(threadId, cursor) {
     }
     return rpc('thread/turns/list', {...params, itemsView:'full'});
 }
+function rememberFinished(id) {
+    if (!id || completed.has(id)) return;
+    completed.add(id);
+    if (completed.size > 64) completed.delete(completed.values().next().value);
+}
 async function loadTurns(thread, earlier, generation, follow = false) {
     const box = el('transcript');
-    const epoch = followEpoch;
+    const epoch = followEpoch, revision = historyRevision;
+    const stale = () => closed || generation !== view || thread.id !== current?.id ||
+        revision !== historyRevision || (follow && epoch !== followEpoch);
     if (!follow) el('older').disabled = true;
     try {
-        let turns, cursor = null;
+        let turns, cursor = null, replaceHistory = false;
         try {
             if (!fullHistoryOnly) {
                 const page = await turnPage(thread.id, earlier ? turnCursor : null);
+                if (stale()) return;
                 turns = (page.data || []).slice().reverse(); cursor = page.nextCursor;
+                // Other Codex clients can finish many turns while this panel is
+                // offline. Join at the newest known turn, not at a page boundary.
+                if (follow && historyHead && cursor && turns.length && !turns.some(t => t.id === historyHead)) {
+                    const seen = new Set();
+                    let before = cursor;
+                    while (before && seen.size < 3 && !seen.has(before)) {
+                        seen.add(before);
+                        const older = await turnPage(thread.id,before);
+                        if (stale()) return;
+                        const data = older.data || [];
+                        const overlap = data.findIndex(t => t.id === historyHead);
+                        turns = data.slice(0,overlap < 0 ? data.length : overlap + 1).reverse().concat(turns);
+                        if (overlap >= 0) break;
+                        before = older.nextCursor;
+                    }
+                    // Bound the catch-up cost. If the anchor has disappeared or
+                    // is much older, restore a contiguous window with pagination.
+                    if (turns[0]?.id !== historyHead) {
+                        replaceHistory = true;
+                        cursor = before;
+                    }
+                }
             }
         } catch (e) {
             if (/not materialized/i.test(errorText(e))) turns = [];
@@ -595,13 +633,21 @@ async function loadTurns(thread, earlier, generation, follow = false) {
             else throw e;
         }
         if (!turns) turns = (await rpc('thread/read', {threadId:thread.id, includeTurns:true})).thread.turns || [];
-        if (closed || generation !== view || thread.id !== current?.id || (follow && epoch !== followEpoch)) return;
+        if (stale()) return;
+        if (replaceHistory) resetTranscript();
+        if (!earlier && turns.length) historyHead = turns[turns.length - 1].id;
         const initialHeight = box.scrollHeight, initialTop = box.scrollTop, pinned = atLatest(box);
         const fragment = document.createDocumentFragment();
-        for (const turn of turns) for (const item of turn.items || []) renderItem(item, fragment, turn.id);
+        for (const turn of turns) {
+            // Notifications can trail a history read. They must not confirm
+            // an unrelated pending send, even if its own response is lost.
+            if (!earlier && ['completed','failed','interrupted'].includes(turn.status))
+                rememberFinished(turn.id);
+            for (const item of turn.items || []) renderItem(item, fragment, turn.id);
+        }
         if (earlier) el('messages').prepend(fragment); else el('messages').append(fragment);
         // Polling the newest page must not reset older history pagination.
-        if (!follow) { turnCursor = cursor; el('older').hidden = !cursor; }
+        if (!follow || replaceHistory) { turnCursor = cursor; el('older').hidden = !cursor; }
         if (earlier) box.scrollTop = initialTop + box.scrollHeight - initialHeight;
         else if (!follow || pinned) box.scrollTop = box.scrollHeight;
         updateJump();
@@ -858,29 +904,49 @@ async function sendTurn(fork = false) {
 function serverRequest(msg) {
     const p = msg.params || {}, method = msg.method;
     const task = tasks.get(p.threadId);
-    if (task?.live && (!p.turnId || task.turnId === p.turnId)) {
-        task.approvals.set(msg.id,msg); renderTasks();
-    } else if (task && (task.done || p.turnId && task.turnId !== p.turnId)) return;
-    if (!current || p.threadId !== current.id || (!resumed && joining !== current.id)) return;
+    const attached = current && p.threadId === current.id && (resumed || joining === current.id);
+    if (attached && ((p.turnId && completed.has(p.turnId)) ||
+        Array.from(el('approvals').children).some(card => card.dataset.request === String(msg.id)))) return;
+    if (task) {
+        if (task.done || (p.turnId && task.turnId !== p.turnId)) return;
+        // A history poll is read-only. Only a fresh request on the current
+        // connection after explicit rejoining can be answered for a detached turn.
+        if (!task.live && !(attached && task.observed && p.turnId === task.turnId)) return;
+        if (task.approvals.get(msg.id) !== msg) {
+            task.approvals.set(msg.id,msg); renderTasks();
+        }
+    }
+    if (!attached) return;
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-        if (Array.from(el('approvals').children).some(card => card.dataset.request === String(msg.id))) return;
-        const detail = [p.command, p.cwd, p.grantRoot, p.reason].filter(v => typeof v === 'string').join('\n');
+        const network = p.networkApprovalContext;
+        const detail = [network && ('目标主机  ' + (network.host || '未提供') + '\n协议  ' + (network.protocol || '未提供')),
+            p.command, p.cwd, p.grantRoot, p.reason, p.additionalPermissions &&
+            '附加权限\n' + JSON.stringify(p.additionalPermissions,null,2)].filter(v => typeof v === 'string').join('\n');
         const card = document.createElement('section'), question = document.createElement('strong'), context = document.createElement('pre');
-        question.textContent = method.includes('commandExecution') ? '允许远端执行本次命令？' : '允许远端执行本次文件修改？';
+        question.textContent = network ? '允许远端访问以下网络地址？' :
+            method.includes('commandExecution') ? '允许远端执行本次命令？' : '允许远端执行本次文件修改？';
         context.textContent = detail || '远端未提供更多说明。';
         card.append(question, context); card.dataset.request = String(msg.id);
-        for (const [label,decision] of [['拒绝','decline'],['允许这一次','accept']]) {
+        const choices = Array.isArray(p.availableDecisions) ? p.availableDecisions : ['decline','accept'];
+        const epoch = connectionEpoch;
+        let answered = false;
+        for (const [label,decision] of [['拒绝','decline'],['允许这一次','accept'],['取消本轮','cancel']]) {
+            if (!choices.includes(decision)) continue;
             const choice = document.createElement('button'); choice.type = 'button'; choice.textContent = label;
             choice.onclick = async () => {
-                if (closed || !connected || !card.isConnected || current?.id !== p.threadId || (!resumed && joining !== p.threadId)) return;
+                if (answered || epoch !== connectionEpoch || closed || !connected || !card.isConnected ||
+                    current?.id !== p.threadId || (!resumed && joining !== p.threadId)) return;
                 if (task && task.approvals.get(msg.id) !== msg) return;
+                answered = true;
                 task?.approvals.delete(msg.id);
                 card.remove();
                 try { await transport({id:msg.id, result:{decision}}); }
-                catch (e) { if (!closed && connected) status('审批结果未确认，请在远端核对。' + errorText(e)); }
+                catch (e) { if (!closed && connected && epoch === connectionEpoch && current?.id === p.threadId)
+                    status('审批结果未确认，请在远端核对。' + errorText(e)); }
             };
             card.append(choice);
         }
+        if (card.children.length === 2) context.textContent += '\n请在原 Codex 窗口处理此请求。';
         el('approvals').append(card);
     } else {
         status('这项交互需要在远端 Codex 客户端处理。');
@@ -936,8 +1002,8 @@ function receive(msg) {
     else if (msg.method === 'turn/completed') {
         if (completed.has(p.turn.id) || (activeTurn && activeTurn !== p.turn.id)) return;
         if (awaitingTurn && observedTurn?.id === p.turn.id) observedTurn = p.turn;
-        completed.add(p.turn.id);
-        if (completed.size > 64) completed.delete(completed.values().next().value);
+        rememberFinished(p.turn.id);
+        if (!awaitingTurn || observedTurn?.id === p.turn.id) historyHead = p.turn.id;
         activeTurn = startedTurn = null; threadBusy = false;
         stopFollowing();
         flushItems();
@@ -972,6 +1038,7 @@ function receive(msg) {
 }
 function beginReconnect(attempt, maxAttempts) {
     if (closed) return;
+    clearTimeout(handshakeTimer);
     // Invalidate every callback from the old socket, including delayed
     // writer retries. Keep the mounted history, viewport and unsent files.
     ++connectionEpoch; ++directory; ++view;
@@ -1084,7 +1151,13 @@ el('reviewRequest').onclick = async () => {
         await attachThread('thread/resume',{threadId:id,excludeTurns:true});
         if (generation === view) resumed = true;
         else if (epoch === connectionEpoch && current?.id !== id && !closed) await rpc('thread/unsubscribe',{threadId:id});
-    } catch (e) { if (!closed && generation === view) status('请在原 Codex 窗口处理本次确认 · '+errorText(e)); }
+    } catch (e) {
+        if (!closed && generation === view) {
+            el('approvals').replaceChildren();
+            tasks.get(id)?.approvals.clear();
+            status('请在原 Codex 窗口处理本次确认 · '+errorText(e));
+        }
+    }
     finally { if (generation === view) { joining = null; controls(); } }
 };
 el('stop').onclick = async () => {
@@ -1110,10 +1183,13 @@ el('disconnect').onclick = async () => {
 };
 attachments.init();
 window.codexClosed = stopClient;
-let wire;
+let wire, handshakeTimer;
 function connectWire(label, accept, pong) {
     const epoch = connectionEpoch;
-    wire = new CodexWire(accept, (stdio, drain) => {
+    clearTimeout(handshakeTimer);
+    const channel = new CodexWire(accept, (stdio, drain) => {
+        if (closed || wire !== channel || epoch !== connectionEpoch) return;
+        clearTimeout(handshakeTimer);
         remoteDrain = Boolean(drain);
         privateStdio = stdio && !remoteDrain;
         void initialize(label);
@@ -1130,6 +1206,14 @@ function connectWire(label, accept, pong) {
         receive({id,error:{code:-32090,message:'远端返回的图片或对话过大，请在原应用中查看。'}});
         return true;
     });
+    wire = channel;
+    // HTTP long polls can keep succeeding while SSH is waiting for a login
+    // or a broken CLI never writes its first byte. Never time out a live turn.
+    handshakeTimer = setTimeout(() => {
+        if (closed || wire !== channel || epoch !== connectionEpoch || channel.open) return;
+        stopClient('Codex 启动超时。请检查 SSH 登录提示和远端 Codex 版本，然后重新连接。');
+        void closeTransport?.();
+    }, initializedOnce ? 45000 : 120000);
 }
 if (window.RemoteCodex) {
     let session = '', lastChunk = -1;
