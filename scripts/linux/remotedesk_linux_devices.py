@@ -151,12 +151,15 @@ def local_ip_addresses(*, active_only=False):
     head = ctypes.POINTER(_Ifaddrs)()
     if libc.getifaddrs(ctypes.byref(head)) != 0:
         raise OSError(ctypes.get_errno(), "无法读取本机接口地址，请稍后重试。")
-    addresses = {normalized_ip("127.0.0.1"), normalized_ip("::1")}
+    addresses = set() if active_only else {normalized_ip("127.0.0.1"), normalized_ip("::1")}
     try:
         current = head
         while current:
             address = current.contents.address
-            if address and (not active_only or current.contents.flags & 1):
+            # WSL can bind a private DNS address to lo. Filter by IFF_LOOPBACK,
+            # not just the IP range, but retain all aliases for self detection.
+            flags = current.contents.flags
+            if address and (not active_only or (flags & 1 and not flags & 8)):
                 family = address.contents.family
                 if family in (socket.AF_INET, socket.AF_INET6):
                     # Linux sockaddr_in: address at byte 4; sockaddr_in6: byte 8.

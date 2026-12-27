@@ -21,6 +21,28 @@ OTHER_ID = "10112233-4455-6677-8899-aabbccddeeff"
 
 
 class SelfConnectionTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux getifaddrs ABI")
+    def test_private_address_on_loopback_is_local_but_not_a_connection_target(self):
+        def interface(ip, flags):
+            addr = devices._Sockaddr(family=socket.AF_INET)
+            addr.data[2:6] = socket.inet_aton(ip)
+            return devices._Ifaddrs(flags=flags, address=ctypes.pointer(addr))
+
+        loop = interface("10.255.255.254", 1 | 8)
+        lan = interface("192.0.2.10", 1)
+        down = interface("192.0.2.20", 0)
+        loop.next = ctypes.pointer(lan)
+        lan.next = ctypes.pointer(down)
+
+        def get_interfaces(out):
+            ctypes.cast(out, ctypes.POINTER(ctypes.POINTER(devices._Ifaddrs)))[0] = ctypes.pointer(loop)
+            return 0
+
+        with mock.patch.object(devices.ctypes, "CDLL") as library:
+            library.return_value.getifaddrs.side_effect = get_interfaces
+            self.assertEqual({devices.normalized_ip("192.0.2.10")}, devices.local_ip_addresses(active_only=True))
+            self.assertTrue(devices.is_local_ip("10.255.255.254", devices.local_ip_addresses()))
+
     def test_normalization_covers_mapped_scoped_and_invalid_addresses(self):
         for value, expected in (("::ffff:192.0.2.7", "192.0.2.7"),
                                 ("fe80::7%2", "fe80::7%2"), ("::1", "::1")):
