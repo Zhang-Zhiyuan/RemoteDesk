@@ -149,15 +149,8 @@ internal sealed class RelayProvisioner
             RelayInstallResponse install = ParseResult(
                 installCommand.Output);
             ssh.Disconnect();
-            return new RelayProvisionResult(
-                request.ServerAddress.Trim(),
-                install.Port,
-                install.AccessToken,
-                RelayTls.NormalizeFingerprint(
-                    install.TlsCertificateSha256),
-                capturedFingerprint ?? throw new InvalidOperationException(
-                    "服务器未返回 SSH 主机指纹。"),
-                install.Installed);
+            return install.ToProvisionResult(request.ServerAddress.Trim(),
+                capturedFingerprint ?? throw new InvalidOperationException("服务器未返回 SSH 主机指纹。"));
         }
         catch (SshAuthenticationException ex)
         {
@@ -233,7 +226,9 @@ internal sealed class RelayProvisioner
         // sudo receives only its password. The elevated shell reads the installer
         // input separately, also when sudo is configured with NOPASSWD.
         string wait = waitOnServer ? " --wait-idle" : string.Empty;
-        string shell = $"sh -c 'exec sh {remoteDirectory}/install.sh {remoteDirectory}/server.py{wait} < {remoteDirectory}/request'";
+        // The uploaded installer decides whether the running service supports
+        // live replacement. Its normal idle checks still guard any restart.
+        string shell = $"sh -c 'exec sh {remoteDirectory}/install.sh {remoteDirectory}/server.py{wait} --live < {remoteDirectory}/request'";
         return isRoot ? shell : $"sudo -k -S -p '' -- {shell}";
     }
 
@@ -343,6 +338,7 @@ internal sealed class RelayProvisioner
                     PropertyNameCaseInsensitive = true
                 });
             if (result is null ||
+                (result.Installed && result.LiveReloaded) ||
                 result.Port is <= 0 or > 65535 ||
                 string.IsNullOrEmpty(result.AccessToken) || result.AccessToken.Length < 32 ||
                 !result.HealthVerified ||
@@ -467,6 +463,8 @@ internal sealed class RelayProvisioner
     {
         public bool Installed { get; set; }
 
+        public bool LiveReloaded { get; set; }
+
         public int Port { get; set; }
 
         public string AccessToken { get; set; } = string.Empty;
@@ -478,6 +476,10 @@ internal sealed class RelayProvisioner
         public string ServerVersion { get; set; } = string.Empty;
 
         public string ServerSourceSha256 { get; set; } = string.Empty;
+
+        internal RelayProvisionResult ToProvisionResult(string server, string sshFingerprint) =>
+            new(server, Port, AccessToken, RelayTls.NormalizeFingerprint(TlsCertificateSha256),
+                sshFingerprint, Installed, LiveReloaded);
     }
 
     internal sealed record SshInputCommandResult(

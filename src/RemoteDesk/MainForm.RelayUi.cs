@@ -101,6 +101,7 @@ public sealed partial class MainForm
         }
         _relayConfigurationGeneration++;
         _relayOperationInProgress = true;
+        _relayDeploymentNotice.Visible = false;
         ClearRelayDeviceDirectory(); _relayKeySelection = null; _relayViewerPasswordBox.Clear();
         UpdateDiscoveredHosts(_lastDiscoveredHosts, silent: true);
         UpdateRelayServerSummary();

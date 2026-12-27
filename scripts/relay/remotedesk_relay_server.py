@@ -23,6 +23,7 @@ import ssl
 import sys
 import time
 import tempfile
+import types
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
@@ -30,7 +31,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.106"
+RELAY_RELEASE_VERSION = "1.0.107"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -371,6 +372,7 @@ class RelayServer:
         self.active_operations = 0
         self.active_downloads = 0
         self.stopping = False
+        self.live_reload = False
 
     @contextlib.contextmanager
     def reserve_operation(self):
@@ -500,6 +502,7 @@ class RelayServer:
                 await write_json(writer, {"ok": True, "serverVersion": RELAY_RELEASE_VERSION,
                                           "serverSourceSha256": RELAY_SOURCE_SHA256, "busy": busy, "activity": activity,
                                           "deploymentGuard": int(self.deployment_dir is not None),
+                                          "liveReload": int(self.live_reload),
                                           "sshTunneling": True})
             else:
                 await write_error(writer, "未知的中继连接类型。")
@@ -1050,14 +1053,86 @@ def load_config(path: str) -> dict:
     return config
 
 
+class RelayRuntime:
+    """Stable listener and control connections, replaceable request handlers."""
+
+    def __init__(self, relay, config_path, config):
+        self.current = relay
+        self.config_path = config_path
+        self.config = config
+        self.source = Path(__file__).absolute()
+        self.ticket = self.source.with_name(".live-sha256")
+        self.owner = self.source.stat().st_uid
+        self.changed = asyncio.Event()
+
+    async def dispatch(self, reader, writer):
+        # Resolve at accept, not at start_server. In-flight coroutines retain
+        # their original module globals even across multiple deployments.
+        await self.current.handle_connection(reader, writer)
+
+    def _read(self, path, limit):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or
+                    info.st_mode & 0o022 or not 0 < info.st_size <= limit):
+                raise ValueError("Unexpected live installation file")
+            return stream.read(limit + 1)
+
+    def _load(self):
+        # No public reload command. Only the installer writes the short-lived
+        # approval in the protected program directory after its ABI checks.
+        directory = self.source.parent.stat()
+        if (self.owner not in (0, os.geteuid()) or directory.st_uid != self.owner or
+                directory.st_mode & 0o022):
+            raise ValueError("Unexpected relay installation directory")
+        digest = self._read(self.ticket, 64).decode("ascii")
+        data = self._read(self.source, 2 * 1024 * 1024)
+        if hashlib.sha256(data).hexdigest() != digest or load_config(self.config_path) != self.config:
+            raise ValueError("Relay deployment changed")
+        # Compile only those exact bytes. Never reuse a .pyc or mutate the
+        # running module's globals. Dataclasses need a module during creation.
+        name = "_remotedesk_relay_" + digest
+        module = types.ModuleType(name)
+        module.__file__ = str(self.source)
+        sys.modules[name] = module
+        try:
+            exec(compile(data, module.__file__, "exec", dont_inherit=True), module.__dict__)
+            if module.RELAY_SOURCE_SHA256 != digest:
+                raise ValueError("Relay changed during activation")
+            return digest, object.__new__(module.RelayServer)
+        finally:
+            sys.modules.pop(name, None)
+
+    async def watch(self):
+        while True:
+            await self.changed.wait()
+            self.changed.clear()
+            try:
+                digest, candidate = await asyncio.get_running_loop().run_in_executor(None, self._load)
+                # Recheck after the executor yields. A rollback may already
+                # have superseded this request, even before its signal arrives.
+                if (self.changed.is_set() or self.current.stopping or
+                        self._read(self.ticket, 64) != digest.encode("ascii")):
+                    continue
+                # Sharing the actual dictionary preserves integer counters,
+                # reassigned device names, pending futures and all quotas.
+                candidate.__dict__ = self.current.__dict__
+                self.current = candidate
+            except FileNotFoundError:
+                continue  # No deployment in progress (e.g. manual SIGHUP).
+            except Exception as error:
+                print("live activation refused: " + type(error).__name__, file=sys.stderr, flush=True)
+
+
 async def run(config_path: str) -> None:
     config = load_config(config_path)
     relay = RelayServer(config, deployment_dir=Path(config_path).absolute().parent if sys.platform == "linux" else None)
+    runtime = RelayRuntime(relay, config_path, config)
     tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
     tls_context.load_cert_chain(relay.cert_file, relay.key_file)
     server = await asyncio.start_server(
-        relay.handle_connection,
+        runtime.dispatch,
         # asyncio owns separate sockets, preserving IPv4 if IPv6 is unavailable.
         None if relay.bind == "0.0.0.0" and config.get("enable_ipv6", True) else relay.bind,
         relay.port,
@@ -1071,12 +1146,21 @@ async def run(config_path: str) -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
+    watcher = None
+    if sys.platform == "linux":
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(signal.SIGHUP, runtime.changed.set)
+            watcher = asyncio.create_task(runtime.watch())
+            relay.live_reload = True
     sockets = ", ".join(str(sock.getsockname()) for sock in server.sockets)
     print(f"RemoteDesk relay listening on {sockets}", flush=True)
     try:
         await stop.wait()
     finally:
         server.close()
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
         await relay.shutdown()
         await server.wait_closed()
 

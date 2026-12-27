@@ -17,6 +17,20 @@ public sealed class RelaySetupDialogTests
         Assert.IsType<TableLayoutPanel>(Assert.Single(Assert.IsType<Panel>(dialog.Controls[0]).Controls.Cast<Control>()));
 
     [Fact]
+    public void DeploymentExplainsLiveCompatibilitySeparatelyFromTheRestartWaitLimit()
+    {
+        using var dialog = new RelaySetupDialog(SavedServer());
+        var content = Content(dialog);
+        var wait = Assert.IsType<CheckBox>(content.Controls["waitForIdle"]);
+        Assert.Contains("需重启时", wait.Text);
+        Assert.Contains("2 小时", wait.Text);
+        Assert.Contains("30 秒", wait.Text);
+        Assert.Contains(content.Controls.OfType<Label>(), label => label.Text.Contains("兼容版本优先在线更新"));
+        using var login = new RelaySetupDialog(SavedServer(), loginOnly: true);
+        Assert.DoesNotContain(Content(login).Controls.OfType<Label>(), label => label.Text.Contains("在线更新"));
+    }
+
+    [Fact]
     public void ReturningToTheSavedServerPreservesTheWaitChoice()
     {
         using var dialog = new RelaySetupDialog(SavedServer());

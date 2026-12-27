@@ -135,6 +135,11 @@ if action == "is-enabled":
     raise SystemExit(0 if enabled else 1)
 if action == "stop":
     stop()
+elif action == "reload":
+    pid = alive()
+    if not pid:
+        raise SystemExit(3)
+    os.kill(pid, signal.SIGHUP)
 elif action == "restart":
     stop()
     with (root / "server.log").open("ab") as log:
@@ -166,10 +171,12 @@ elif action == "disable":
         subprocess.run([str(self.bin / "systemctl"), "stop", "remotedesk-relay.service"],
                        env=self.environment, capture_output=True, timeout=10)
 
-    def install(self, token="ab" * 32, port=None, source=None, wait_idle=False):
+    def install(self, token="ab" * 32, port=None, source=None, wait_idle=False, live=False):
         args = ["sh", str(self.installer), str(source or SCRIPTS / "remotedesk_relay_server.py")]
         if wait_idle:
             args.append("--wait-idle")
+        if live:
+            args.append("--live")
         return subprocess.run(
             args,
             input=f"{token}\n{self.port if port is None else port}\n", text=True, capture_output=True,
@@ -560,6 +567,86 @@ def status(config, expected):
     return result
 
 ''' + marker))
+
+    def test_live_request_waits_if_core_or_environment_changes(self):
+        self.result(self.install(live=True))
+        host, device = self._register()
+        pair = self._pair(host, device, "ssh")
+        before = self.installed_files()
+        self.log.write_text("")
+        for change in ("port", "startup", "heartbeat", "limits", "method signature"):
+            with self.subTest(change=change):
+                candidate = self.candidate(broken=change == "startup")
+                if change in ("heartbeat", "limits", "method signature"):
+                    old, new = {
+                        "heartbeat": ('"主机控制消息无效"', '"fixture changed"'),
+                        "limits": ("MAX_PENDING_SESSIONS = 256", "MAX_PENDING_SESSIONS = 100"),
+                        "method signature": ("async def notify_updates(self):",
+                                             "async def notify_updates(self, flag=False):"),
+                    }[change]
+                    source = candidate.read_text()
+                    self.assertIn(old, source)
+                    candidate.write_text(source.replace(old, new))
+                result = self.install(source=candidate, live=True,
+                                      port=self._free_port() if change == "port" else self.port)
+                self.assertEqual(75, result.returncode, result.stderr)
+                self.assertEqual(before, self.installed_files())
+                self._assert_traffic(pair)
+        self.assertNotIn("reload ", self.log.read_text())
+        self.assertNotIn("restart ", self.log.read_text())
+
+    def test_bad_live_health_restores_old_version_and_keeps_both_generations_connected(self):
+        self.result(self.install())
+        before = self.installed_files()
+        host, device = self._register()
+        original = self._pair(host, device, "desktop")
+        self.log.write_text("")
+        candidate = self.candidate()
+        candidate.write_text(candidate.read_text().replace(
+            '"serverVersion": RELAY_RELEASE_VERSION,', '"serverVersion": "0.0.0",'))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(self.install, source=candidate, live=True)
+            deadline = time.monotonic() + 8
+            while True:
+                with self._request("health") as probe:
+                    if self.receive(probe)["serverVersion"] == "0.0.0":
+                        break
+                if time.monotonic() >= deadline or job.done():
+                    self.fail("Candidate did not reach live health check")
+                time.sleep(.03)
+            second = self._pair(host, device, "ssh")
+            for pair in (original, second):
+                self._assert_traffic(pair)
+            result = job.result(timeout=10)
+        self.assertEqual(1, result.returncode)
+        self.assertIn("previous files/service restored", result.stderr)
+        self.assertEqual(before, self.installed_files())
+        self.assertFalse((self.root / "state/deployment-pending.json").exists())
+        self.assertFalse((self.root / "lib/.live-sha256").exists())
+        self.assertEqual(2, self.log.read_text().count("reload remotedesk-relay.service"))
+        self.assertNotIn("stop ", self.log.read_text())
+        self.assertNotIn("restart ", self.log.read_text())
+        with self._request("health") as probe:
+            self.assertEqual(CURRENT_VERSION, self.receive(probe)["serverVersion"])
+        for pair in (original, second, self._pair(host, device, "ssh")):
+            self._assert_traffic(pair)
+
+    def test_failed_live_recovery_blocks_retry_without_stopping_sessions(self):
+        self.result(self.install())
+        host, device = self._register()
+        pair = self._pair(host, device, "ssh")
+        self.log.write_text("")
+        for marker in ("fail-once", "fail-recovery-once"):
+            (self.root / marker).write_text("reload")
+        result = self.install(source=self.candidate(), live=True)
+        self.assertEqual(1, result.returncode)
+        self.assertIn("needs manual recovery", result.stderr)
+        self.assertTrue((self.root / "state/deployment-pending.json").exists())
+        self.assertFalse((self.root / "lib/.live-sha256").exists())
+        self.assertIn("interrupted deployment", self.install(source=self.candidate(), live=True).stderr)
+        self.assertNotIn("stop ", self.log.read_text())
+        self.assertNotIn("restart ", self.log.read_text())
+        self._assert_traffic(pair)
 
     @contextmanager
     def _pause_upgrade(self, step, wait_idle=False):

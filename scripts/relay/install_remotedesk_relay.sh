@@ -8,11 +8,16 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SERVER_SOURCE="${1:-}"
-case "${2:-}" in
-    "") IDLE_WAIT=0 ;;
-    --wait-idle) IDLE_WAIT=30 ;;
-    *) echo "Unknown relay deployment option." >&2; exit 2 ;;
-esac
+IDLE_WAIT=0
+ALLOW_LIVE=0
+if [ "$#" -gt 0 ]; then shift; fi
+for option in "$@"; do
+    case "$option" in
+        --wait-idle) IDLE_WAIT=30 ;;
+        --live) ALLOW_LIVE=1 ;;
+        *) echo "Unknown relay deployment option." >&2; exit 2 ;;
+    esac
+done
 if [ -z "$SERVER_SOURCE" ] || [ ! -f "$SERVER_SOURCE" ]; then
     echo "Relay server source is missing." >&2
     exit 2
@@ -110,7 +115,7 @@ flock -w 120 -E 73 9 || {
 }
 # The helper is embedded so existing two-file SSH/manual installers keep working.
 # Neither a relay token nor an administrator password is passed in argv.
-exec python3 - "$SERVER_SOURCE" "$RELAY_PORT" "$IDLE_WAIT" 3<<TOKEN_INPUT <<'REMOTEDESK_DEPLOY_PY'
+exec python3 - "$SERVER_SOURCE" "$RELAY_PORT" "$IDLE_WAIT" "$ALLOW_LIVE" 3<<TOKEN_INPUT <<'REMOTEDESK_DEPLOY_PY'
 $PROPOSED_TOKEN
 TOKEN_INPUT
 from __future__ import annotations
@@ -144,6 +149,7 @@ CONFIG = CONFIG_DIR / "config.json"
 CERT = CONFIG_DIR / "relay.crt"
 KEY = CONFIG_DIR / "relay.key"
 SERVER = INSTALL_DIR / "remotedesk_relay_server.py"
+LIVE_TICKET = INSTALL_DIR / ".live-sha256"
 UNIT = Path("/etc/systemd/system/remotedesk-relay.service")
 METADATA = STATE_DIR / "deployment.json"
 PENDING = STATE_DIR / "deployment-pending.json"
@@ -178,13 +184,14 @@ def version_tuple(value):
     return tuple(map(int, value.split(".")))
 
 
-def identity(path, required=False):
+def identity(path, required=False, data=None):
     regular_file(path)
     if not path.exists():
         if required:
             raise DeploymentError("Relay source is missing.")
         return ("0.0.0", "")
-    data = path.read_bytes()
+    if data is None:
+        data = path.read_bytes()
     if len(data) > 2 * 1024 * 1024:
         raise DeploymentError("Relay source is too large.")
     tree = ast.parse(data, filename=str(path))
@@ -371,6 +378,7 @@ Group=remotedesk-relay
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ExecStart=/usr/bin/python3 """ + str(SERVER) + " " + str(CONFIG) + """
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
 TimeoutStopSec=10
@@ -423,12 +431,61 @@ def restore(snapshot, was_active, was_enabled, old_config, old_identity, restart
         raise DeploymentError("Relay rollback could not verify the previous service state.")
 
 
-def deploy(source, port, proposed_token, idle_wait=0):
+def persistent_code(data):
+    # Compare all code except the release number and specific per-connection
+    # function bodies. In particular, changes to imports, constants, classes,
+    # startup, the heartbeat loop or any method signature require a restart.
+    tree = ast.parse(data)
+    def omit_body(node, names):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            node.body = []
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1 and
+                isinstance(node.targets[0], ast.Name) and node.targets[0].id == "RELAY_RELEASE_VERSION"):
+            node.value = ast.Constant(value="")
+        omit_body(node, {"bridge_streams", "configure_ssh_keepalive", "configure_transport"})
+        if isinstance(node, ast.ClassDef) and node.name == "RelayServer":
+            for method in node.body:
+                omit_body(method, {"_handle_connection", "handle_directory", "handle_rename_device",
+                                   "handle_viewer", "handle_host_data", "notify_updates"})
+    return ast.dump(tree)
+
+
+def can_reload(config, installed, incoming, data):
+    if version_tuple(incoming[0]) <= version_tuple(installed[0]):
+        return False
+    for path in (INSTALL_DIR, SERVER):
+        info = path.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            return False
+    original = SERVER.read_bytes()
+    if hashlib.sha256(original).hexdigest() != installed[1]:
+        raise DeploymentError("Installed source changed during preflight.")
+    if persistent_code(original) != persistent_code(data):
+        return False
+    health = status(config, installed)
+    return all(type(health.get(flag)) is int and health[flag] == 1
+               for flag in ("liveReload", "deploymentGuard"))
+
+
+def activate_handlers(config, expected, data):
+    # The installer alone can authorize a specific file in the root-owned
+    # installation directory. systemctl reload only delivers the signal.
+    atomic_write(SERVER, data, 0o755, "root:" + SERVICE_USER)
+    atomic_write(LIVE_TICKET, expected[1].encode("ascii"), 0o640, "root:" + SERVICE_USER)
+    try:
+        command("systemctl", "reload", SERVICE)
+        wait_healthy(config, expected)
+    finally:
+        LIVE_TICKET.unlink(missing_ok=True)
+
+
+def deploy(source, port, proposed_token, idle_wait=0, allow_live=False):
     # .install.lock serializes installers. This second, stable inode protects
     # sessions, including those started after our initial health check.
     gate = os.open(CONFIG_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        return deploy_locked(source, port, proposed_token, gate, idle_wait)
+        return deploy_locked(source, port, proposed_token, gate, idle_wait, allow_live)
     finally:
         os.close(gate)
 
@@ -457,14 +514,17 @@ def reserve_idle(gate, previous, installed, idle_wait):
     raise DeploymentBusy("Relay has an active/pending session or update download; retry after it finishes.")
 
 
-def deploy_locked(source, port, proposed_token, gate, idle_wait):
-    incoming = identity(source, required=True)
+def deploy_locked(source, port, proposed_token, gate, idle_wait, allow_live):
+    regular_file(source)
+    with source.open("rb") as stream:
+        data = stream.read(2 * 1024 * 1024 + 1)
+    incoming = identity(source, required=True, data=data)
     for directory in (CONFIG_DIR, STATE_DIR, INSTALL_DIR):
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
             raise DeploymentError("Refusing non-directory installation path.")
-    for path in (*FILES, PENDING):
+    for path in (*FILES, PENDING, LIVE_TICKET):
         regular_file(path)
-    if PENDING.exists():
+    if PENDING.exists() or LIVE_TICKET.exists():
         raise DeploymentError("An interrupted deployment needs recovery; see " + str(PENDING))
     installed = identity(SERVER)
     previous_metadata = json.loads(METADATA.read_text()) if METADATA.exists() else {}
@@ -486,12 +546,16 @@ def deploy_locked(source, port, proposed_token, gate, idle_wait):
                   device_names_file="/var/lib/remotedesk-relay-names/device-names.json")
     config_data = CONFIG.read_bytes() if previous == config else json_bytes(config)
     desired_unit = unit_bytes()
-    changed = (incoming != installed or previous != config or not UNIT.exists() or UNIT.read_bytes() != desired_unit)
+    same_environment = previous == config and UNIT.exists() and UNIT.read_bytes() == desired_unit
+    changed = incoming != installed or not same_environment
     if not changed and active:
         # No restart, backup growth, token rotation or needless rewrite on reconfiguration.
         status(previous, installed)
-        return config, incoming, False
-    reserve_idle(gate, previous if active else None, installed, idle_wait)
+        return config, incoming, False, False
+    live = (allow_live and active and enabled and same_environment and
+            can_reload(config, installed, incoming, data))
+    if not live:
+        reserve_idle(gate, previous if active else None, installed, idle_wait)
     if command("id", SERVICE_USER, check=False).returncode:
         command("useradd", "--system", "--home-dir", str(STATE_DIR), "--create-home", "--shell", "/usr/sbin/nologin", SERVICE_USER)
     for directory in (STATE_DIR, CONFIG_DIR, INSTALL_DIR):
@@ -505,21 +569,27 @@ def deploy_locked(source, port, proposed_token, gate, idle_wait):
     for path in FILES:
         if path.exists():
             attrs = path.stat()
-            data, mode, owner = path.read_bytes(), stat.S_IMODE(attrs.st_mode), str(attrs.st_uid) + ":" + str(attrs.st_gid)
-            snapshot[path] = (data, mode, owner)
-            atomic_write(backup / path.name, data, 0o600)
+            saved, mode, owner = path.read_bytes(), stat.S_IMODE(attrs.st_mode), str(attrs.st_uid) + ":" + str(attrs.st_gid)
+            snapshot[path] = (saved, mode, owner)
+            atomic_write(backup / path.name, saved, 0o600)
             inventory[str(path)] = {"file": path.name, "mode": mode, "owner": owner}
         else:
             snapshot[path] = None
             inventory[str(path)] = None
     atomic_write(backup / "restore.json", json_bytes({"files": inventory, "wasActive": active, "wasEnabled": enabled}), 0o600)
-    if active and status(previous, installed)["busy"]:
+    if not live and active and status(previous, installed)["busy"]:
         # Snapshot preparation can take time. Recheck before changing live files;
         # an aborted preflight must never restart an otherwise healthy service.
         raise DeploymentBusy("A relay session started; update was not activated.")
     restart_attempted = False
-    atomic_write(PENDING, json_bytes({"backup": str(backup), "version": incoming[0]}), 0o600)
+    atomic_write(PENDING, json_bytes({"backup": str(backup), "version": incoming[0], "live": live}), 0o600)
     try:
+        if live:
+            activate_handlers(config, incoming, data)
+            atomic_write(METADATA, json_bytes({"version": incoming[0], "sha256": incoming[1],
+                                               "previousBackup": str(backup)}), 0o600)
+            PENDING.unlink()
+            return config, incoming, False, True
         if not previous:
             if CERT.exists() != KEY.exists():
                 raise DeploymentError("Incomplete existing TLS identity; restore its missing file first.")
@@ -532,7 +602,7 @@ def deploy_locked(source, port, proposed_token, gate, idle_wait):
                 (backup / "new.key").unlink()
                 (backup / "new.crt").unlink()
         atomic_write(CONFIG, config_data, 0o640, "root:" + SERVICE_USER)
-        atomic_write(SERVER, source.read_bytes(), 0o755, "root:" + SERVICE_USER)
+        atomic_write(SERVER, data, 0o755, "root:" + SERVICE_USER)
         atomic_write(UNIT, desired_unit, 0o644, "root:root")
         for directory in (CONFIG_DIR, INSTALL_DIR):
             command("chown", "root:" + SERVICE_USER, str(directory))
@@ -561,14 +631,23 @@ def deploy_locked(source, port, proposed_token, gate, idle_wait):
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, signal.SIG_IGN)
         try:
-            restore(snapshot, active, enabled, previous, installed, restart_attempted)
+            if live:
+                # Revert through the same dispatcher. Never stop the service,
+                # even when verification of the new handler has failed.
+                activate_handlers(previous, installed, snapshot[SERVER][0])
+                if snapshot[METADATA] is None:
+                    METADATA.unlink(missing_ok=True)
+                else:
+                    atomic_write(METADATA, *snapshot[METADATA])
+            else:
+                restore(snapshot, active, enabled, previous, installed, restart_attempted)
             PENDING.unlink()
             print("Relay update failed; previous files/service restored. Backup: " + str(backup), file=sys.stderr)
         except BaseException:
             print("Relay rollback needs manual recovery; backup: " + str(backup), file=sys.stderr)
             raise DeploymentError("Unable to finish relay recovery; check " + str(PENDING))
         raise
-    return config, incoming, previous is None
+    return config, incoming, previous is None, False
 
 
 def main():
@@ -579,12 +658,14 @@ def main():
     try:
         with os.fdopen(3, encoding="ascii") as stream:
             token = stream.read(4096).strip()
-        config, current, installed = deploy(Path(sys.argv[1]), int(sys.argv[2]), token, int(sys.argv[3]))
+        config, current, installed, live = deploy(Path(sys.argv[1]), int(sys.argv[2]), token,
+                                                  int(sys.argv[3]), sys.argv[4] == "1")
         certificate = ssl.PEM_cert_to_DER_cert(CERT.read_text(encoding="ascii"))
         print("REMOTEDESK_RELAY_RESULT=" + json.dumps({
             "installed": installed, "port": config["port"], "accessToken": config["access_token"],
             "tlsCertificateSha256": hashlib.sha256(certificate).hexdigest().upper(),
             "serverVersion": current[0], "serverSourceSha256": current[1], "healthVerified": True,
+            "liveReloaded": live,
         }))
         return 0
     except DeploymentBusy as error:

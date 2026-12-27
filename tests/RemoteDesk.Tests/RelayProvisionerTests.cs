@@ -8,14 +8,18 @@ namespace RemoteDesk.Tests;
 public sealed class RelayProvisionerTests
 {
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void WaitForIdleIsUsedForBothRootAndSudoInstallers(bool isRoot)
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void BothRootAndSudoPreferLiveUpdatesWithoutChangingIdlePolicy(bool isRoot, bool waitOnServer)
     {
         string directory = $"/tmp/remotedesk-relay-{Guid.NewGuid():N}";
-        string command = RelayProvisioner.BuildInstallCommand(directory, isRoot);
-        Assert.Contains($"/server.py --wait-idle < {directory}/request", command);
+        string command = RelayProvisioner.BuildInstallCommand(directory, isRoot, waitOnServer);
+        string flags = waitOnServer ? "--wait-idle --live" : "--live";
+        Assert.Contains($"/server.py {flags} < {directory}/request", command);
         Assert.Equal(!isRoot, command.StartsWith("sudo ", StringComparison.Ordinal));
+        if (waitOnServer) Assert.Equal(command, RelayProvisioner.BuildInstallCommand(directory, isRoot));
     }
 
     [Theory]
@@ -55,8 +59,65 @@ public sealed class RelayProvisionerTests
         });
         var result = RelayProvisioner.ParseResult("REMOTEDESK_RELAY_RESULT=" + json);
         Assert.True(result.HealthVerified);
+        Assert.False(result.LiveReloaded);
         Assert.Equal("1.0.8", result.ServerVersion);
         Assert.Equal(new string('c', 64), result.ServerSourceSha256);
+    }
+
+    [Theory]
+    [InlineData(true, false, "部署")]
+    [InlineData(false, false, "运行检查")]
+    [InlineData(false, true, "服务未重启")]
+    public void DeploymentSummaryReportsOnlyConfirmedLiveActivation(bool installed, bool liveReloaded, string expected)
+    {
+        string json = JsonSerializer.Serialize(new
+        {
+            installed, liveReloaded, port = 56567, accessToken = new string('a', 64),
+            tlsCertificateSha256 = new string('b', 64), healthVerified = true,
+            serverVersion = "1.0.107", serverSourceSha256 = new string('c', 64)
+        });
+        var parsed = RelayProvisioner.ParseResult("REMOTEDESK_RELAY_RESULT=" + json);
+        Assert.Equal(liveReloaded, parsed.LiveReloaded);
+        var result = parsed.ToProvisionResult("relay.test", "SHA256:test");
+        Assert.Equal(liveReloaded, result.LiveReloaded);
+        Assert.Equal(new string('B', 64), result.TlsCertificateSha256);
+        Assert.Contains(expected, result.DeploymentSummary);
+        Assert.Equal(liveReloaded, result.DeploymentSummary.Contains("在线更新"));
+    }
+
+    [Theory]
+    [InlineData(false, "\"true\"")]
+    [InlineData(false, "null")]
+    [InlineData(true, "true")]
+    public void InvalidLiveActivationResultIsNeverReportedAsSuccess(bool installed, string flag)
+    {
+        string json = JsonSerializer.Serialize(new
+        {
+            installed, liveReloaded = JsonSerializer.Deserialize<JsonElement>(flag),
+            port = 56567, accessToken = new string('a', 64), tlsCertificateSha256 = new string('b', 64),
+            healthVerified = true, serverVersion = "1.0.107", serverSourceSha256 = new string('c', 64)
+        });
+        Assert.Throws<InvalidOperationException>(() => RelayProvisioner.ParseResult("REMOTEDESK_RELAY_RESULT=" + json));
+    }
+
+    [Fact]
+    public void ExistingRegistrationSurvivesHostCaseEditsOnlyWhenRouteAndCredentialsMatch()
+    {
+        var result = new RelayProvisionResult("relay.test", 56567, new string('a', 64), new string('B', 64),
+            "SHA256:test", false, true);
+        var saved = new RelaySettings
+        {
+            ServerAddress = "RELAY.test", RelayPort = result.RelayPort,
+            TlsCertificateSha256 = result.TlsCertificateSha256.ToLowerInvariant(),
+            ProtectedAccessToken = AppSettingsService.ProtectSecret(result.AccessToken)
+        };
+        Assert.True(result.KeepsRegistration(saved));
+        Assert.False((result with { ServerAddress = "other.test" }).KeepsRegistration(saved));
+        Assert.False((result with { RelayPort = 56568 }).KeepsRegistration(saved));
+        Assert.False((result with { AccessToken = result.AccessToken.ToUpperInvariant() }).KeepsRegistration(saved));
+        Assert.False((result with { TlsCertificateSha256 = new string('C', 64) }).KeepsRegistration(saved));
+        saved.ProtectedAccessToken = null;
+        Assert.False(result.KeepsRegistration(saved));
     }
 
     [Theory]

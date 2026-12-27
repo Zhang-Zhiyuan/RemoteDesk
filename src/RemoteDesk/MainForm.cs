@@ -1708,7 +1708,7 @@ public sealed partial class MainForm : Form
         SetToolTip(_viewerInputPauseButton, "暂停或恢复此连接的键鼠、粘贴和剪贴板写入。画面与已确认的文件传输继续，重连保留此选择。");
         SetToolTip(
             _relayConfigureButton,
-            "通过 SSH 自动安装或更新你的私有 Linux 中继；管理员密码仅在本次操作的内存中使用。");
+            "通过 SSH 部署中继。兼容版本可保留现有连接，需重启时会先检查中继是否空闲。");
         SetToolTip(
             _relayRefreshButton,
             "读取私有中继上的在线设备目录。");
@@ -4089,8 +4089,8 @@ public sealed partial class MainForm : Form
         if (loginOnly)
             SetRelayStatus($"正在登录 {request.ServerAddress}:{request.SshPort}，自动获取中继配置...", MutedTextColor);
         else
-            ShowDeploymentNotice(queueWhenBusy ? $"正在检查 {request.ServerAddress}，忙时会等待空闲。"
-                : $"正在配置 {request.ServerAddress}。升级前最多等 30 秒让中继空闲，首次安装可能需要几分钟。");
+            ShowDeploymentNotice(queueWhenBusy ? $"正在检查 {request.ServerAddress}，优先在线更新。需重启时会等待中继空闲。"
+                : $"正在配置 {request.ServerAddress}。需重启时最多等 30 秒让中继空闲，首次安装可能需要几分钟。");
         try
         {
             RelayProvisionResult result = loginOnly
@@ -4101,10 +4101,17 @@ public sealed partial class MainForm : Form
             {
                 return;
             }
+            bool sameRegistration = result.KeepsRegistration(_settings.Relay);
+            if (!sameRegistration && _relayHostConnector.HasActiveBridges)
+            {
+                ShowDeploymentNotice("本机正在提供中继连接，未切换服务器。请在连接结束后重新登录。", dismiss: true);
+                return;
+            }
             string protectedAccessToken = AppSettingsService.ProtectSecret(result.AccessToken)
                 ?? throw new InvalidOperationException("无法保存服务器登录凭据，原配置未更改。");
-            _settings.Relay.ServerAddress =
-                result.ServerAddress;
+            // A live upgrade keeps the existing registration, including the
+            // exact host spelling used by the connector's options equality.
+            if (!sameRegistration) _settings.Relay.ServerAddress = result.ServerAddress;
             _settings.Relay.RelayPort = result.RelayPort;
             _settings.Relay.SshPort = request.SshPort;
             _settings.Relay.AdminUsername =
@@ -4114,21 +4121,24 @@ public sealed partial class MainForm : Form
                 result.TlsCertificateSha256;
             _settings.Relay.SshHostKeySha256 =
                 result.SshHostKeySha256;
-            _relayConfigurationGeneration++;
-            ClearRelayDeviceDirectory();
+            if (!sameRegistration)
+            {
+                _relayConfigurationGeneration++;
+                ClearRelayDeviceDirectory();
+            }
             _relayDeploymentNotice.Visible = false;
             bool settingsSaved = TrySaveSettings();
             UpdateDiscoveredHosts(_lastDiscoveredHosts, silent: true);
             UpdateRelayServerSummary();
-            await ApplyRelayHostRegistrationAsync();
-            SetRelayStatus(
-                !settingsSaved
-                    ? "中继服务器已配置，但本机配置未保存；请点击顶部“重试保存”。"
-                    : loginOnly ? "服务器已登录，下次自动连接；root 密码未保存，设备密钥不变。"
-                    : result.Installed
-                    ? "服务器已部署并登录，可连接在线设备。"
-                    : "服务器已更新并登录，已有设备的连接配置继续有效。",
-                settingsSaved ? SuccessTextColor : DangerColor);
+            if (!sameRegistration || !_relayHostConnector.IsRunning)
+                await ApplyRelayHostRegistrationAsync();
+            if (!settingsSaved)
+                SetRelayStatus("中继服务器已配置，但本机配置未保存，请点击顶部“重试保存”。", DangerColor);
+            else if (loginOnly)
+                SetRelayStatus("服务器已登录，下次自动连接。管理员密码未保存，设备密钥不变。", SuccessTextColor);
+            else
+                // A directory refresh replaces the status line immediately.
+                ShowDeploymentNotice(result.DeploymentSummary, dismiss: true);
             await RefreshRelayDevicesAsync(silent: true);
             if (_settingsSaveNotice.HasPendingChanges && !_isClosing && !IsDisposed)
             {

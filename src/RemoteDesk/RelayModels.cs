@@ -177,7 +177,18 @@ internal sealed record RelayProvisionResult(
     string AccessToken,
     string TlsCertificateSha256,
     string SshHostKeySha256,
-    bool Installed)
+    bool Installed,
+    bool LiveReloaded = false)
 {
+    internal bool KeepsRegistration(RelaySettings current) =>
+        StringComparer.OrdinalIgnoreCase.Equals(current.ServerAddress?.Trim(), ServerAddress) &&
+        current.RelayPort == RelayPort &&
+        RelayTls.NormalizeFingerprint(current.TlsCertificateSha256) == TlsCertificateSha256 &&
+        AppSettingsService.UnprotectSecret(current.ProtectedAccessToken) == AccessToken;
+
+    internal string DeploymentSummary => LiveReloaded
+        ? "中继已在线更新，服务未重启。"
+        : Installed ? "中继已部署并登录，可连接在线设备。" : "中继已配置并通过运行检查。";
+
     public override string ToString() => $"RelayProvisionResult({ServerAddress}:{RelayPort}, <redacted>)";
 }

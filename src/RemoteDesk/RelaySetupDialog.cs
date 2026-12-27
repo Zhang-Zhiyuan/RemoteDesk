@@ -86,7 +86,7 @@ internal sealed class RelaySetupDialog : Form
             _waitForIdleBox = new CheckBox
             {
                 Name = "waitForIdle",
-                Text = "忙时等空闲再更新（最多 2 小时，可取消）\n等待期间请保持 RemoteDesk 运行。",
+                Text = "需重启时，等待空闲最多 2 小时\n不勾选只等 30 秒。保持程序运行，可取消等待。",
                 Checked = true,
                 Margin = new Padding(0, 8, 0, 0)
             };
@@ -117,8 +117,9 @@ internal sealed class RelaySetupDialog : Form
             Text = loginOnly
                 ? "填写服务器 root / 管理员密码，不是设备密钥。登录后自动获取配置，不保存管理员密码，也不更新或重启服务器。\n" +
                   "之后自动连接；服务器身份变化时会停止登录。"
-                : "管理员密码仅用于本次部署，不会保存。首次连接会记录服务器身份，身份变化时会停止部署。\n" +
-                  "通过 SSH 安装或更新中继并配置防火墙。请在云安全组放行中继 TCP 端口。",
+                : "兼容版本优先在线更新，保留现有连接。\n" +
+                  "不保存管理员密码。服务器身份变化时停止部署。\n" +
+                  "通过 SSH 部署。请在云安全组放行中继 TCP 端口。",
             Margin = new Padding(0, 8, 0, 10)
         };
         root.Controls.Add(note, 0, row++);
