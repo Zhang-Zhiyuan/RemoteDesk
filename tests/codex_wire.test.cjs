@@ -48,11 +48,82 @@ function loadPanel(narrow = false) {
     const media = {matches:narrow, addEventListener(event, listener){this.change = listener;}};
     const ctx = vm.createContext({document:{getElementById:element,addEventListener(){}},matchMedia:()=>media,
         window:{RemoteCodex:{ready(){},close(){},send(raw){sent.push(JSON.parse(raw));return true;}}},
-        cancelAnimationFrame(){},clearTimeout,setTimeout,Option:class {}});
+        cancelAnimationFrame(){},clearTimeout,setTimeout,atob,queueMicrotask,Option:class {}});
+    vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex/images.js'),'utf8'),ctx);
     const app = fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex/app.js'),'utf8');
     vm.runInContext(app,ctx);
     return {ctx, sent, element, media};
 }
+
+test('v2 marker distinguishes protected stdio even with a split handshake', () => {
+    const calls = [];
+    const wire = new Wire('', (...args) => calls.push(args), msg => calls.push(msg.text));
+    for (const byte of Buffer.from('RD-CODEX-STDIO/2\r\n{"text":"ok"}\n'))
+        wire.push(Buffer.from([byte]).toString('base64'));
+    assert.deepEqual(calls, [[true,true], 'ok']);
+});
+
+test('a matched oversized image read can be skipped without losing the next event', () => {
+    const small = vm.runInNewContext(code.replace('8 * 1024 * 1024','512') + '\nCodexWire',{TextDecoder,atob,btoa});
+    for (const stdio of [true,false]) {
+        const calls = [];
+        const wire = new small('test-key',()=>{},msg=>calls.push(msg.text),null,null,id=>{calls.push(id);return true;});
+        const body = Buffer.from(JSON.stringify({id:4,result:{url:'x'.repeat(940)}}));
+        const next = Buffer.from('{"text":"ok"}');
+        const data = stdio ? Buffer.concat([Buffer.from('RD-CODEX-STDIO/1\r\n'),body,Buffer.from('\n'),next,Buffer.from('\n')]) :
+            Buffer.concat([hello,Buffer.from([129,126,body.length >> 8, body.length & 255]),body,Buffer.from([129,next.length]),next]);
+        for (let i=0; i<data.length; i+=60) wire.push(data.subarray(i,i+60).toString('base64'));
+        assert.deepEqual(calls,[4,'ok']);
+    }
+});
+
+test('image references stay scoped to the actual thread, turn, item and full content index', () => {
+    const {ctx} = loadPanel();
+    const result = vm.runInContext('itemContent',ctx);
+    const imageRef = {turnId:'t',itemId:'u',index:1,sourceKey:'key'};
+    const message = {type:'userMessage',id:'u',content:[{type:'text',text:'look'},{type:'image',imageRef}]};
+    const {text,images} = result(message,'thread','t');
+    assert.equal(text,'look');
+    assert.deepEqual({...images[0].params},{...imageRef,threadId:'thread'});
+    for (const wrong of [{turnId:'other'},{itemId:'other'},{index:0}]) {
+        message.content[1].imageRef = {...imageRef,...wrong};
+        assert.equal(result(message,'thread','t').images[0].params, undefined);
+    }
+});
+
+test('generation, tool and markdown images use raster data only, never a file or web URL', () => {
+    const {ctx} = loadPanel();
+    const decode = vm.runInContext('rasterUrl',ctx);
+    const result = vm.runInContext('itemContent',ctx);
+    const raw = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+    const url = 'data:image/png;base64,' + raw;
+    for (const item of [
+        {type:'imageGeneration',result:raw},
+        {type:'mcpToolCall',result:{content:[{type:'image',data:raw}]}},
+        {type:'dynamicToolCall',contentItems:[{type:'inputImage',imageUrl:url}]},
+        {type:'functionCallOutput',output:[{type:'input_image',image_url:url}]},
+        {type:'agentMessage',text:'![preview]('+url+')'}
+    ]) {
+        const shown = result(item,'thread','turn');
+        assert.equal(shown.images[0].url,url);
+        assert.equal(shown.text,'');
+    }
+    for (const value of ['UklGR','https://example.com/1.png','data:image/svg+xml;base64,PHN2Zy8+','file:///example.png','javascript:bad()'])
+        assert.equal(decode(value),'');
+    assert.equal(result({type:'imageView',path:'C:\\QA\\shot.png'}).images[0].file,'shot.png');
+});
+
+test('legacy image parameter rejection retries read only and remembers the fallback', async () => {
+    const {ctx} = loadPanel();
+    const calls = await vm.runInContext('(async()=>{const calls=[];rpc=async(m,p)=>{calls.push([m,p.itemsView,p.deferImages]);if(p.deferImages) throw Object.assign(Error("deferImages"),{code:-32602});return {data:[]}}; await turnPage("a",null);await turnPage("a","next");return calls})()',ctx);
+    assert.deepEqual(Array.from(calls,c=>Array.from(c)),[
+        ['thread/turns/list','summary',true],['thread/turns/list','full',undefined],['thread/turns/list','full',undefined]]);
+});
+
+test('a deferred image that arrives after switching conversations is discarded', async () => {
+    const {ctx} = loadPanel();
+    await vm.runInContext("(async()=>{current={id:'a'};let done; rpc=()=>new Promise(r=>done=r); document.createElement=()=>({isConnected:true,replaceChildren(){throw Error('stale image')}}); const card=imageCard({label:'photo',params:{threadId:'a'}},0);await Promise.resolve();current={id:'b'};done({result:'iVBORw0KGgo='});await Promise.resolve(); if(card.textContent!=='正在读取图片…') throw Error('stale update')})()",ctx);
+});
 
 test('Android Back dismisses history then expanded thread details and preserves the draft', () => {
     const {ctx, sent, element, media} = loadPanel(true);

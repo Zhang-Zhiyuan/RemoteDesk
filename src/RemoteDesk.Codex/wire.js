@@ -22,8 +22,9 @@ class CodexBytes {
     }
 }
 class CodexWire {
-    constructor(accept, ready, message, pong, close) {
+    constructor(accept, ready, message, pong, close, oversizedReply) {
         this.accept = accept; this.ready = ready; this.message = message; this.pong = pong; this.close = close;
+        this.oversizedReply = oversizedReply;
         this.input = new CodexBytes(); this.fragment = null; this.open = false; this.closed = false;
         this.utf8 = new TextDecoder('utf-8', {fatal:true});
     }
@@ -40,9 +41,10 @@ class CodexWire {
         const marker = 'RD-CODEX-STDIO/1\r\n';
         if (data[0] === 82) {
             if (data.length < marker.length) return false;
-            if (this.utf8.decode(data.subarray(0,marker.length)) !== marker) throw Error('远端 Codex 启动响应无效。');
+            const value = this.utf8.decode(data.subarray(0,marker.length));
+            if (value !== marker && value !== 'RD-CODEX-STDIO/2\r\n') throw Error('远端 Codex 启动响应无效。');
             this.input.consume(marker.length); this.open = this.stdio = true; this.scanned = 0;
-            this.ready(true); return true;
+            this.ready(true, value !== marker); return true;
         }
         let end = 0;
         while (end + 3 < data.length && end < 8192 &&
@@ -62,10 +64,27 @@ class CodexWire {
             throw Error('远端 Codex 后台连接校验失败。');
         this.input.consume(end + 4); this.open = true; this.ready(false); return true;
     }
+    // Only discard a reply we can positively match to a pending read. Never
+    // swallow unknown/oversized commands, approval requests or turn events.
+    discardReply(bytes) {
+        if (!this.oversizedReply) return false;
+        const header = new TextDecoder().decode(bytes.subarray(0,256));
+        const match = /^\s*\{\s*"id"\s*:\s*(\d+)\s*,\s*"result"\s*:/.exec(header);
+        return match && this.oversizedReply(Number(match[1]));
+    }
     lines() {
         for (;;) {
             const data = this.input.view, end = data.indexOf(10, this.scanned);
-            if ((end < 0 ? data.length : end) > codexMaxMessage) throw Error('远端 Codex 消息过大。');
+            const length = end < 0 ? data.length : end;
+            if (this.skippingLine || length > codexMaxMessage) {
+                if (!this.skippingLine && !this.discardReply(data)) throw Error('远端 Codex 消息过大。');
+                this.skippingLine = end < 0 ? (this.skippingLine || 0) + length : 0;
+                if (this.skippingLine > 64 * 1024 * 1024) throw Error('远端 Codex 消息过大。');
+                this.input.consume(end < 0 ? length : length + 1);
+                this.scanned = 0;
+                if (end < 0) return;
+                continue;
+            }
             if (end < 0) { this.scanned = data.length; return; }
             const msg = JSON.parse(this.utf8.decode(data.subarray(0,end)));
             this.input.consume(end + 1); this.scanned = 0; this.message(msg);
@@ -73,6 +92,12 @@ class CodexWire {
     }
     frame() {
         const b = this.input.view;
+        if (this.skipBytes) {
+            const n = Math.min(b.length,this.skipBytes);
+            this.skipBytes -= n;
+            this.input.consume(n);
+            return this.skipBytes === 0;
+        }
         if (b.length < 2) return false;
         const final = Boolean(b[0] & 128), op = b[0] & 15;
         if ((b[0] & 112) || (b[1] & 128)) throw Error('远端返回了无效的 WebSocket 帧。');
@@ -87,6 +112,14 @@ class CodexWire {
             if (n.getUint32(2) !== 0) throw Error('远端 Codex 消息过大。');
             size = n.getUint32(6); offset = 10;
             if (size <= 65535) throw Error('远端消息长度无效。');
+        }
+        if (size > codexMaxMessage && final && op === 1 && !this.fragment && this.oversizedReply && size <= 64 * 1024 * 1024) {
+            if (b.length < offset + 256) return false;
+            if (this.discardReply(b.subarray(offset))) {
+                this.input.consume(offset);
+                this.skipBytes = size;
+                return true;
+            }
         }
         if (size > codexMaxMessage || (op >= 8 && (!final || size > 125))) throw Error('远端消息长度无效。');
         if (b.length < size + offset) return false;

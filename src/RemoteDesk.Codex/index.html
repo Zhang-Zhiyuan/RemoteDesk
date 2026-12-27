@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
-<title>远端 Codex · RemoteDesk</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><script src="wire.js" defer></script><script src="app.js" defer></script></head>
+<title>远端 Codex · RemoteDesk</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><script src="wire.js" defer></script><script src="images.js" defer></script><script src="app.js" defer></script></head>
 <body>
 <header><button id="historyToggle" aria-expanded="true" aria-controls="history">历史对话</button><strong>远端 Codex</strong>
 <div class="connection" id="host"><span id="hostName"></span><span id="compat" hidden>兼容连接</span></div>
@@ -35,4 +35,9 @@
 <button class="primary" type="submit" id="send" disabled>发送</button><button type="button" id="stop" hidden>停止生成</button>
 </div>
 <div id="speedNote" role="status" hidden></div>
-</form></section></main></body></html>
+</form></section></main>
+<dialog id="preview" aria-labelledby="imageTitle">
+<div class="previewBar"><strong id="imageTitle"></strong><button id="scaleImage" type="button">原始尺寸</button><button id="closeImage" type="button" autofocus>关闭</button></div>
+<div class="imageCanvas"><img id="original" alt=""></div>
+</dialog>
+</body></html>

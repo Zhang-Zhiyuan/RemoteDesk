@@ -10,7 +10,7 @@ temporary_server() {
     [ "${#sock}" -lt 108 ] || return 1
     mkdir -m 700 -- "$dir" 2>/dev/null || :
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ -w "$dir" ] && [ "$(stat -c %u:%a -- "$dir")" = "$(id -u):700" ] || return 1
-    "$1" app-server proxy --help 2>/dev/null | grep -q -- '--sock' || return 1
+    "$1" app-server proxy --help </dev/null 2>/dev/null | grep -q -- '--sock' || return 1
 
     # Each proxy holds a shared viewer lock. Only one server may own this
     # account's socket, including while a controller is reconnecting.
@@ -23,8 +23,12 @@ temporary_server() {
         # This helper owns only its child, never the account's managed daemon.
         # Its lock is independent of the proxy's shared lock on descriptor 8.
         python3 -I - "$1" "$sock" 8<"$dir" >/dev/null 2>&1 <<'PY' &
-import base64, fcntl, json, os, socket, subprocess, sys
+import base64, fcntl, json, os, socket, subprocess, sys, time
 
+if os.getsid(0) != os.getpid():
+    # A shell background job still belongs to the SSH process group.
+    # Only the proxy, not the owner of active turns, should see its hangup.
+    os.setsid()
 exe, path = sys.argv[1:]
 
 def has_work():
@@ -68,9 +72,9 @@ def has_work():
             send({"id":2,"method":"thread/loaded/list","params":{"limit":1}})
             return bool(reply(2)["data"])
 
-with subprocess.Popen([exe, "-c", "thread_unload_delay_secs=1", "app-server",
-                       "--listen", "unix://" + path], stdin=subprocess.DEVNULL) as child:
-    failures = 0
+with subprocess.Popen([exe, "app-server", "--listen", "unix://" + path],
+                      stdin=subprocess.DEVNULL) as child:
+    unknown_since = None
     try:
         while child.poll() is None:
             fcntl.flock(8, fcntl.LOCK_EX)
@@ -89,10 +93,13 @@ with subprocess.Popen([exe, "-c", "thread_unload_delay_secs=1", "app-server",
             try:
                 if not has_work():
                     break
-                failures = 0
+                unknown_since = None
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
-                failures += 1
-                if failures >= 3:
+                # A failed probe is not evidence that a turn stopped. Give
+                # older builds without loaded/list a bounded grace period.
+                if unknown_since is None:
+                    unknown_since = time.monotonic()
+                elif time.monotonic() - unknown_since >= 900:
                     break
             fcntl.flock(8, fcntl.LOCK_UN)
     finally:
@@ -120,13 +127,168 @@ PY
     [ -S "$sock" ] || return 1
     exec "$1" app-server proxy --sock "$sock"
 }
+draining_stdio() {
+    # Older extension binaries only have JSON lines on stdin/stdout. Keep
+    # their pipes separate from SSH so that an accepted turn can finish.
+    python3 -I - "$1" 7<&0 <<'PY'
+import json, os, subprocess, sys, threading
+
+viewer = os.fdopen(7, "rb")
+for _ in range(64):
+    line = viewer.readline(8192)
+    if line == b"\r\n":
+        break
+    if not line or not line.endswith(b"\n"):
+        sys.exit(78)
+else:
+    sys.exit(78)
+
+# The SSH command follows the viewer's lifetime. A separate session owns
+# only our child and never signals an IDE, another viewer or a daemon.
+read_end, write_end = os.pipe()
+pid = os.fork()
+if pid:
+    os.close(write_end)
+    status = os.read(read_end, 1)
+    if status:
+        sys.exit(status[0])
+    sys.exit(78)
+os.close(read_end)
+os.setsid()
+child = subprocess.Popen([sys.argv[1], "-c", "thread_unload_delay_secs=1", "app-server"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+state = threading.Condition()
+pending, active, completed = {}, {}, set()
+detached = ended = False
+
+def disconnect():
+    global detached
+    with state:
+        detached = True
+        state.notify_all()
+
+def track(line, request):
+    # Never replay requests or answer approvals. Observe only round-trip IDs
+    # for turns submitted here, not subscriptions to an IDE's running work.
+    # Skip allocations for unrelated history and inline images.
+    if not request and not pending and b"turn/completed" not in line and b'"id"' not in line[:64]:
+        return
+    try:
+        msg = json.loads(line)
+        key, method = msg.get("id"), msg.get("method")
+        with state:
+            if request:
+                if method == "turn/start" and type(key) in (int, str):
+                    pending[key] = msg["params"]["threadId"]
+            elif method in ("turn/started", "turn/completed"):
+                params = msg["params"]
+                thread, turn = params["threadId"], params["turn"]["id"]
+                if method == "turn/started":
+                    for start, target in pending.items():
+                        if thread == target:
+                            active[start] = (thread, turn)
+                            del pending[start]
+                            break
+                else:
+                    for start, pair in list(active.items()):
+                        if pair == (thread, turn):
+                            del active[start]
+                    if thread in pending.values():
+                        completed.add((thread, turn))
+            elif method is None and (key in pending or key in active):
+                thread = pending.pop(key) if key in pending else active.pop(key)[0]
+                turn = (msg.get("result") or {}).get("turn") or {}
+                pair = (thread, turn.get("id"))
+                if turn.get("status") == "inProgress" and pair[1] and pair not in completed:
+                    active[key] = pair
+            if not pending:
+                completed.clear()
+            state.notify_all()
+    except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        pass
+
+def upstream():
+    try:
+        for line in viewer:
+            if detached or not line.endswith(b"\n"):
+                break
+            track(line, True)
+            data = memoryview(line)
+            while data:
+                data = data[os.write(child.stdin.fileno(), data):]
+    except OSError:
+        pass
+    finally:
+        disconnect()
+
+def downstream():
+    global ended
+    try:
+        for line in child.stdout:
+            track(line, False)
+            if not detached:
+                try:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                except OSError:
+                    disconnect()
+    finally:
+        with state:
+            ended = True
+            state.notify_all()
+
+def release_viewer(code):
+    # Drop *all* SSH descriptors, even when the peer merely closed stdin.
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2, 7):
+        os.dup2(null, fd)
+    os.close(null)
+    try:
+        os.write(write_end, bytes([code if 0 <= code < 256 else 78]))
+    except BrokenPipeError:
+        pass
+    os.close(write_end)
+
+try:
+    os.write(1, b"RD-CODEX-STDIO/2\r\n")
+    threading.Thread(target=upstream, daemon=True).start()
+    threading.Thread(target=downstream, daemon=True).start()
+    with state:
+        state.wait_for(lambda: detached or ended)
+        if detached:
+            release_viewer(0)
+            # EOF can race the acceptance reply. Only confirmed work earns
+            # the longer drain window, with a cap for stuck approval prompts.
+            state.wait_for(lambda: ended or not pending, timeout=15)
+            state.wait_for(lambda: ended or not active, timeout=6 * 3600)
+finally:
+    try:
+        child.stdin.close()
+    except OSError:
+        pass
+    try:
+        status = child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        child.terminate()
+        status = child.wait()
+    if not detached:
+        release_viewer(status)
+    os._exit(0)
+PY
+    exit $?
+}
 run_codex() {
     # The SSH channel owns only the proxy. The account's daemon owns its turns.
-    if "$1" app-server daemon version >/dev/null 2>&1 || "$1" app-server daemon start >/dev/null 2>&1; then
+    if "$1" app-server daemon version </dev/null >/dev/null 2>&1 ||
+        { "$1" app-server daemon start </dev/null >/dev/null 2>&1 &&
+          "$1" app-server daemon version </dev/null >/dev/null 2>&1; }; then
         exec "$1" app-server proxy
     fi
     temporary_server "$1"
     exec 8<&- 9>&-
+    if [ "$(uname -s)" = Linux ] && command -v python3 >/dev/null; then
+        draining_stdio "$1"
+    fi
     cr=$(printf '\r')
     while IFS= read -r line; do
         if [ "$line" = "$cr" ]; then
@@ -141,7 +303,7 @@ run_codex() {
 user_cli=$HOME/.local/bin/codex
 if command -v codex >/dev/null 2>&1; then
     if [ -x "$user_cli" ] && [ ! "$user_cli" -ef "$(command -v codex)" ]; then
-        version() { "$1" --version 2>/dev/null | sed -n 's/^codex-cli \([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p'; }
+        version() { "$1" --version </dev/null 2>/dev/null | sed -n 's/^codex-cli \([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p'; }
         installed=$(version codex)
         local_version=$(version "$user_cli")
         if [ -n "$installed" ] && [ -n "$local_version" ] && [ "$installed" != "$local_version" ] &&

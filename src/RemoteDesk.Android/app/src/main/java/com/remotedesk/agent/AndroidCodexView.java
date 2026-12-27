@@ -57,7 +57,12 @@ final class AndroidCodexView {
 
     static String command(Context context, String banner) throws IOException {
         if (banner != null && banner.toLowerCase(java.util.Locale.ROOT).contains("windows")) {
-            String encoded = Base64.getEncoder().encodeToString(asset(context, "launch-windows.ps1").getBytes(StandardCharsets.UTF_16LE));
+            StringBuilder script = new StringBuilder();
+            for (String line : asset(context, "launch-windows.ps1").split("\n")) {
+                line = line.trim();
+                if (!line.isEmpty() && !line.startsWith("#")) script.append(line).append('\n');
+            }
+            String encoded = Base64.getEncoder().encodeToString(script.toString().getBytes(StandardCharsets.UTF_16LE));
             return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
         }
         return "sh -c '" + asset(context, "launch-linux.sh").replace("'", "'\\''") + "'";
@@ -85,7 +90,7 @@ final class AndroidCodexView {
                 if (url.startsWith(ORIGIN)) {
                     String file = url.substring(ORIGIN.length());
                     String mime = switch (file) { case "index.html" -> "text/html"; case "style.css" -> "text/css";
-                        case "app.js", "wire.js" -> "application/javascript"; default -> null; };
+                        case "app.js", "wire.js", "images.js" -> "application/javascript"; default -> null; };
                     if (mime != null) try { return new WebResourceResponse(mime, "utf-8", activity.getAssets().open("codex/" + file)); }
                     catch (IOException ignored) { }
                 }

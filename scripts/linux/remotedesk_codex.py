@@ -20,15 +20,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ASSETS = Path(__file__).resolve().with_name("codex")
 if not ASSETS.is_dir():
     ASSETS = Path(__file__).resolve().parents[2] / "src/RemoteDesk.Codex"
-FILES = {"index.html": "text/html", "app.js": "application/javascript", "wire.js": "application/javascript", "style.css": "text/css"}
+FILES = {"index.html": "text/html", "app.js": "application/javascript", "wire.js": "application/javascript",
+         "images.js": "application/javascript", "style.css": "text/css"}
 METHODS = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
 MAX_FRAME = 8 * 1024 * 1024
+MAX_CONTROL_LINE = 256 * 1024
 UNKNOWN_SYSTEM_COMMAND = "codex -c thread_unload_delay_secs=1 app-server"
+STDIO_V1 = b"RD-CODEX-STDIO/1\r\n"
+STDIO_V2 = b"RD-CODEX-STDIO/2\r\n"
 
 
 def remote_command(system):
     if system == "windows":
-        script = (ASSETS / "launch-windows.ps1").read_text(encoding="utf-8")
+        source = (ASSETS / "launch-windows.ps1").read_text(encoding="utf-8-sig")
+        # Keep the encoded command below the Windows SSH shell's 8191-character limit.
+        script = "\n".join(line.strip() for line in source.splitlines() if line.strip() and not line.strip().startswith("#"))
         return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode("ascii")
     if system == "linux":
         return "sh -c " + shlex.quote((ASSETS / "launch-linux.sh").read_text(encoding="utf-8"))
@@ -44,6 +50,70 @@ def client_frame(opcode, data):
     return bytes([0x80 | opcode]) + length + mask + masked
 
 
+class StdioTurns:
+    """Track only turns submitted by this panel to a private v1 server."""
+    def __init__(self):
+        self.pending = {}  # request id -> thread id
+        self.active = {}   # request id -> (thread id, turn id)
+        self.completed = set()
+        self.line = bytearray()
+        self.skip = False
+
+    def feed(self, data):
+        if not self.pending and not self.active:
+            self.line.clear()
+            self.skip = False
+            return
+        # SSH chunks can split or combine JSON lines. Never accumulate a
+        # giant image while draining output for a browser that has gone away.
+        for part in data.splitlines(keepends=True):
+            if len(self.line) + len(part) > MAX_CONTROL_LINE:
+                self.skip = True
+            if not self.skip:
+                self.line.extend(part)
+            if part.endswith(b"\n"):
+                if not self.skip:
+                    self.observe()
+                self.line.clear()
+                self.skip = False
+
+    def observe(self):
+        try:
+            msg = json.loads(self.line)
+            method = msg.get("method")
+            if method in ("turn/started", "turn/completed"):
+                params = msg["params"]
+                thread, turn = params["threadId"], params["turn"]["id"]
+                if not isinstance(turn, str) or not turn:
+                    return
+                if method == "turn/started":
+                    key = next((key for key, target in self.pending.items() if target == thread), None)
+                    if key is not None:
+                        self.active[key] = (thread, turn)
+                        del self.pending[key]
+                else:
+                    for key, pair in list(self.active.items()):
+                        if pair == (thread, turn):
+                            del self.active[key]
+                    if thread in self.pending.values():
+                        self.completed.add((thread, turn))
+            elif "method" not in msg and "id" in msg:
+                key = msg["id"]
+                if key in self.pending:
+                    thread = self.pending.pop(key)
+                elif key in self.active:
+                    thread, _ = self.active.pop(key)
+                else:
+                    return
+                turn = (msg.get("result") or {}).get("turn") or {}
+                if turn.get("status") == "inProgress" and turn.get("id") and (thread, turn["id"]) not in self.completed:
+                    self.active[key] = (thread, turn["id"])
+            if not self.pending:
+                self.completed.clear()
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            pass  # The browser handles malformed protocol messages.
+
+
 class Panel:
     def __init__(self, command, label, *, system="auto"):
         self.label = label
@@ -56,15 +126,16 @@ class Panel:
         self.messages = collections.deque()
         self.size = 0
         self.closed = False
+        self.detached = False
         self.reason = ""
         self.claimed = False
         self.stdio = command[-1] == UNKNOWN_SYSTEM_COMMAND
+        self.turns = StdioTurns() if self.stdio else None
         self.last_visit = time.monotonic()
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         if self.stdio:
-            marker = b"RD-CODEX-STDIO/1\r\n"
-            self.messages.append(marker)
-            self.size = len(marker)
+            self.messages.append(STDIO_V1)
+            self.size = len(STDIO_V1)
         threading.Thread(target=self.read_output, daemon=True).start()
         if self.stdio:
             return
@@ -83,9 +154,27 @@ class Panel:
         if self.process.poll() is None:
             self.process.terminate()
 
+    def detach(self):
+        with self.condition:
+            self.detached = True
+            self.messages.clear()
+            self.size = 0
+            self.condition.notify_all()
+
+    def drain(self, pending_timeout=15, timeout=6 * 3600):
+        # A daemon or v2 launcher owns its tasks independently. A private
+        # v1 server still needs our SSH pipes until its accepted turns finish.
+        with self.condition:
+            if self.turns is None:
+                return
+            deadline = time.monotonic() + timeout
+            self.condition.wait_for(lambda: self.closed or not self.turns.pending, min(pending_timeout, timeout))
+            self.condition.wait_for(lambda: self.closed or not self.turns.active, deadline - time.monotonic())
+
     def read_output(self):
         reason = "远端 Codex 已退出。请确认目标系统账号已安装 Codex，并在其环境中登录。"
         first = not self.stdio
+        prefix = b""
         try:
             while True:
                 chunk = os.read(self.process.stdout.fileno(), 32768)
@@ -104,14 +193,23 @@ class Panel:
                         pass
                     break
                 if first:
-                    self.stdio = chunk.startswith(b"R")
+                    chunk = prefix + chunk
+                    if chunk.startswith(b"R") and len(chunk) < len(STDIO_V1):
+                        prefix = chunk
+                        continue
+                    self.stdio = chunk.startswith((STDIO_V1, STDIO_V2))
+                    if chunk.startswith(STDIO_V1):
+                        self.turns = StdioTurns()
                     first = False
                 with self.condition:
-                    self.condition.wait_for(lambda: self.closed or self.size < MAX_FRAME)
+                    if self.turns is not None:
+                        self.turns.feed(chunk)
+                    self.condition.wait_for(lambda: self.closed or self.detached or self.size < MAX_FRAME)
                     if self.closed:
                         return
-                    self.messages.append(chunk)
-                    self.size += len(chunk)
+                    if not self.detached:
+                        self.messages.append(chunk)
+                        self.size += len(chunk)
                     self.condition.notify_all()
         except (OSError, ValueError, RecursionError):
             reason = "SSH 输出不符合 Codex 协议。请核对目标系统和 Codex 版本。"
@@ -129,18 +227,33 @@ class Panel:
         elif "id" not in msg or ("result" in msg) == ("error" in msg):
             raise ValueError()
         encoded = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode()
-        self.write(encoded + b"\n" if self.stdio else client_frame(1, encoded))
+        request = None
+        if msg.get("method") == "turn/start" and type(msg.get("id")) in (int, str):
+            thread = msg.get("params", {}).get("threadId")
+            if isinstance(thread, str) and thread:
+                request = (msg["id"], thread)
+        self.write(encoded + b"\n" if self.stdio else client_frame(1, encoded), request)
 
-    def write(self, data):
+    def write(self, data, turn_request=None):
         with self.writer:
-            if self.closed:
-                raise BrokenPipeError()
-            self.process.stdin.write(data)
-            self.process.stdin.flush()
+            with self.condition:
+                if self.closed or self.detached:
+                    raise BrokenPipeError()
+                if self.turns is not None and turn_request is not None:
+                    self.turns.pending[turn_request[0]] = turn_request[1]
+            try:
+                self.process.stdin.write(data)
+                self.process.stdin.flush()
+            except OSError:
+                with self.condition:
+                    if self.turns is not None and turn_request is not None:
+                        self.turns.pending.pop(turn_request[0], None)
+                        self.condition.notify_all()
+                raise
 
     def events(self):
         with self.condition:
-            self.condition.wait_for(lambda: self.closed or self.messages, timeout=15)
+            self.condition.wait_for(lambda: self.closed or self.detached or self.messages, timeout=15)
             batch, total = [], 0
             while self.messages and total < 256 * 1024:
                 frame = self.messages.popleft()
@@ -148,7 +261,7 @@ class Panel:
                 total += len(frame)
             self.size -= total
             self.condition.notify_all()
-            return json.dumps({"wire": batch, "closed": self.closed and not self.messages,
+            return json.dumps({"wire": batch, "closed": self.detached or (self.closed and not self.messages),
                                "error": self.reason}, separators=(",", ":")).encode()
 
 
@@ -204,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/events":
                 return self.respond(200, panel.events())
             if self.path == "/api/close":
-                panel.end("已断开")
+                panel.detach()
             elif self.path == "/api/send":
                 panel.send(msg)
             elif self.path == "/api/pong":
@@ -231,14 +344,19 @@ def serve(command, label, opener=webbrowser.open, *, system="auto"):
             if not opener("http://" + server.authority + "/#" + panel.token):
                 raise OSError("无法打开本机浏览器。")
             server.timeout = 0.5
-            while time.monotonic() - panel.last_visit < 180:
+            while not panel.detached and time.monotonic() - panel.last_visit < 180:
                 server.handle_request()
                 if panel.closed and panel.claimed:
                     # Deliver the final frames/exit reason even if SSH ended before the first poll.
                     if time.monotonic() - panel.last_visit > 3:
                         break
         finally:
-            panel.end("已断开")
+            panel.detach()
+            server.server_close()
+            try:
+                panel.drain()
+            finally:
+                panel.end("已断开")
             try:
                 panel.process.wait(timeout=3)
             except subprocess.TimeoutExpired:

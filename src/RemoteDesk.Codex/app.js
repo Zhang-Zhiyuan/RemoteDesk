@@ -9,6 +9,7 @@ let startedTurn = null;
 let threadBusy = false, archived = false, preferencesChanged = false, requestInFlight = false;
 let speed = '', speedModel = '';
 let transport, closeTransport, closed = false, privateStdio = false;
+let deferredImages = true, remoteDrain = false;
 let fullHistoryOnly = false, omitExcludeTurns = false, awaitingTurn = false;
 let release = Promise.resolve(), writerConflict = false;
 let followTimer = 0, followEpoch = 0, joining = null;
@@ -16,11 +17,15 @@ const queuedItems = new Map();
 let paint = 0, queuedChars = 0, listedArchive = null;
 function status(text) { el('status').textContent = text; }
 function errorText(e) { return e && e.message || String(e); }
-function replyStatus() { return privateStdio ? '正在回复 · 请保持连接，关闭面板可能中断任务' : '正在回复 · 可断开，稍后从历史对话查看进度'; }
+function replyStatus() {
+    if (privateStdio) return window.RemoteCodex ? '正在回复 · 请保持连接，关闭面板可能中断任务' :
+        '正在回复 · 可关闭面板，请保留本机 SSH 窗口和网络连接';
+    return remoteDrain ? '正在回复 · 断开后远端最多继续运行 6 小时' : '正在回复 · 可断开，稍后从历史对话查看进度';
+}
 function leaveWarning() {
     if (closed) return '';
     if (awaitingTurn) return '远端尚未确认收到这条消息。断开后请先检查历史对话，避免重复发送。仍要断开吗？';
-    if (privateStdio && startedTurn) return '兼容连接断开后，这一轮回复可能中断。仍要断开吗？';
+    if (privateStdio && window.RemoteCodex && startedTurn) return '兼容连接断开后，这一轮回复可能中断。仍要断开吗？';
     return '';
 }
 function controls() {
@@ -42,7 +47,7 @@ function rpc(method, params) {
     const id = ++sequence;
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => { pending.delete(id); reject(new Error('远端响应超时，请刷新状态后重试。')); }, 60000);
-        pending.set(id, { resolve, reject, timer });
+        pending.set(id, { method, resolve, reject, timer });
         Promise.resolve().then(() => transport({id, method, params})).catch(e => {
             clearTimeout(timer); pending.delete(id); reject(e);
         });
@@ -59,7 +64,7 @@ function stopClient(note) {
     el('compat').hidden = true;
     el('host').title = '';
     const progress = awaitingTurn ? '发送结果待确认，请先查看历史对话，避免重复发送。'
-        : startedTurn ? (privateStdio ? '本轮回复可能中断。' : '请重新打开历史对话查看远端进度。') : '';
+        : startedTurn ? (privateStdio ? (window.RemoteCodex ? '本轮回复可能中断。' : '请保留 SSH 窗口和网络连接，稍后从历史对话核对进度。') : '请重新打开历史对话查看远端进度。') : '';
     status([note || 'Codex 会话已断开。', progress].filter(Boolean).join(''));
     for (const id of ['refresh','archived','older','moreThreads']) el(id).disabled = true;
     for (const button of el('threads').children) button.disabled = true;
@@ -81,11 +86,15 @@ function closeHistoryOverlay() {
     return true;
 }
 function panelBack() {
+    if (closeImage()) return true;
     if (closeHistoryOverlay()) return true;
     if (!el('threadInfo').open) return false;
     el('threadInfo').open = false;
     return true;
 }
+el('closeImage').onclick = closeImage;
+el('preview').oncancel = e => { e.preventDefault(); closeImage(); };
+el('scaleImage').onclick = () => imageScale(!el('original').classList.contains('actual'));
 el('historyBackdrop').onclick = closeHistoryOverlay;
 document.addEventListener('keydown', event => {
     if (!event.defaultPrevented && event.key === 'Escape' && panelBack()) event.preventDefault();
@@ -101,6 +110,7 @@ function setHeading(thread) {
 }
 function newView(thread, isArchived) {
     stopFollowing();
+    resetImages();
     joining = null;
     el('approvals').replaceChildren();
     if (resumed && current && !activeTurn) releaseThread(current.id);
@@ -275,6 +285,7 @@ function message(id, kind, text, replace = true, parent = el('messages')) {
     }
     if (replace || !body.firstChild) body.textContent = text;
     else body.firstChild.appendData(text);
+    return body;
 }
 function atLatest(box) { return box.scrollHeight - box.scrollTop - box.clientHeight < 70; }
 function updateJump() { el('jump').hidden = !current || atLatest(el('transcript')); }
@@ -304,12 +315,24 @@ function queueItem(id, kind, text, replace) {
     if (queuedChars >= 65536 || queuedItems.size >= 64) flushItems();
     else if (!paint) paint = requestAnimationFrame(flushItems);
 }
-function userText(item) {
-    return (item.content || []).map(p => p.type === 'text' ? p.text : '〔附件〕').join('');
+function renderItem(item, parent, turnId) {
+    if (!item?.id) return;
+    const {text, images} = itemContent(item, current?.id, turnId);
+    if (!images.length && !['userMessage','agentMessage'].includes(item.type)) return;
+    const body = message(item.id, item.type === 'userMessage' ? 'userMessage' : 'agentMessage', text, true, parent);
+    renderImages(body, images);
 }
-function renderItem(item, parent) {
-    if (item?.type === 'userMessage') message(item.id, item.type, userText(item), true, parent);
-    if (item?.type === 'agentMessage') message(item.id, item.type, item.text || '', true, parent);
+async function turnPage(threadId, cursor) {
+    const params = {threadId, limit:12, sortDirection:'desc', cursor};
+    if (deferredImages) {
+        try {
+            return await rpc('thread/turns/list', {...params, itemsView:'summary', deferImages:true});
+        } catch (e) {
+            if (e.code !== -32602 && !/deferImages|itemsView|unknown variant .summary/i.test(errorText(e))) throw e;
+            deferredImages = false;
+        }
+    }
+    return rpc('thread/turns/list', {...params, itemsView:'full'});
 }
 async function loadTurns(thread, earlier, generation, follow = false) {
     const box = el('transcript');
@@ -319,7 +342,7 @@ async function loadTurns(thread, earlier, generation, follow = false) {
         let turns, cursor = null;
         try {
             if (!fullHistoryOnly) {
-                const page = await rpc('thread/turns/list', {threadId:thread.id, limit:12, sortDirection:'desc', itemsView:'full', cursor:earlier ? turnCursor : null});
+                const page = await turnPage(thread.id, earlier ? turnCursor : null);
                 turns = (page.data || []).slice().reverse(); cursor = page.nextCursor;
             }
         } catch (e) {
@@ -331,7 +354,7 @@ async function loadTurns(thread, earlier, generation, follow = false) {
         if (closed || generation !== view || thread.id !== current?.id || (follow && epoch !== followEpoch)) return;
         const initialHeight = box.scrollHeight, initialTop = box.scrollTop, pinned = atLatest(box);
         const fragment = document.createDocumentFragment();
-        for (const turn of turns) for (const item of turn.items || []) renderItem(item, fragment);
+        for (const turn of turns) for (const item of turn.items || []) renderItem(item, fragment, turn.id);
         if (earlier) el('messages').prepend(fragment); else el('messages').append(fragment);
         // Polling the newest page must not reset older history pagination.
         if (!follow) { turnCursor = cursor; el('older').hidden = !cursor; }
@@ -552,9 +575,11 @@ function receive(msg) {
         queueItem(p.itemId, 'agentMessage', p.delta || '', false); return;
     }
     if (msg.method === 'item/started' || msg.method === 'item/completed') {
-        const item = p.item;
-        if (item?.type === 'userMessage') queueItem(item.id, item.type, userText(item), true);
-        if (item?.type === 'agentMessage') queueItem(item.id, item.type, item.text || '', true);
+        flushItems();
+        const box = el('transcript'), pinned = atLatest(box);
+        renderItem(p.item, el('messages'), p.turnId);
+        if (pinned) box.scrollTop = box.scrollHeight;
+        updateJump();
         return;
     }
     if (msg.method === 'turn/started') {
@@ -568,6 +593,10 @@ function receive(msg) {
         activeTurn = startedTurn = null; threadBusy = false;
         stopFollowing();
         flushItems();
+        const box = el('transcript'), pinned = atLatest(box);
+        for (const item of p.turn.items || []) renderItem(item, el('messages'), p.turn.id);
+        if (pinned) box.scrollTop = box.scrollHeight;
+        updateJump();
         el('approvals').replaceChildren();
         if (resumed) releaseThread(p.threadId);
         status(p.turn.status === 'interrupted' ? '已停止生成' : lastTurnStatus(p.turn));
@@ -594,14 +623,24 @@ function receive(msg) {
 }
 async function initialize(label) {
     el('hostName').textContent = label || '';
-    el('compat').textContent = privateStdio ? '需保持连接' : '可后台运行';
-    el('host').title = privateStdio ? '兼容连接需要保持面板打开。原应用发起的任务可在退出后继续。' : '消息经远端确认后可断开，重连时从历史对话查看进度。';
+    el('compat').textContent = privateStdio ? (window.RemoteCodex ? '需保持连接' : '需保留 SSH') :
+        remoteDrain ? '可后台运行 6 小时' : '可后台运行';
+    el('host').title = privateStdio ? (window.RemoteCodex ? '当前版本需要保持面板打开。' :
+        '兼容模式下，关闭网页后本机 SSH 最多保留 6 小时。断网或关闭 SSH 会影响任务。') :
+        '消息经远端确认后可断开，重连时从历史对话查看进度。';
     try {
-        await rpc('initialize',{clientInfo:{name:'remotedesk',title:'RemoteDesk',version:'1'},capabilities:{}});
+        const clientInfo = {name:'remotedesk',title:'RemoteDesk',version:'1'};
+        try {
+            await rpc('initialize',{clientInfo,capabilities:{experimentalApi:true}});
+        } catch (e) {
+            if (![-32600,-32602].includes(e.code) || !/experimentalApi|capabilities/i.test(errorText(e))) throw e;
+            deferredImages = false;
+            await rpc('initialize',{clientInfo,capabilities:{}});
+        }
         await transport({method:'initialized',params:{}});
         if (closed) return;
         connected = true; el('compat').hidden = false;
-        status(privateStdio ? '兼容连接 · 在这里发起任务后，请保持面板打开' : '已连接 · 选择历史对话或开始新对话'); controls();
+        status(privateStdio ? el('host').title : '已连接 · 选择历史对话或开始新对话'); controls();
         await Promise.all([listThreads(), getModels().catch(e => { if (!closed) status('模型列表暂不可用，可用远端默认模型。'+errorText(e)); })]);
     } catch (e) { stopClient('无法连接远端 Codex · '+errorText(e)); }
 }
@@ -661,9 +700,18 @@ el('disconnect').onclick = async () => {
 window.codexClosed = stopClient;
 let wire;
 function connectWire(label, accept, pong) {
-    wire = new CodexWire(accept, stdio => { privateStdio = stdio; void initialize(label); }, receive, data => {
+    wire = new CodexWire(accept, (stdio, drain) => {
+        remoteDrain = Boolean(drain);
+        privateStdio = stdio && !remoteDrain;
+        void initialize(label);
+    }, receive, data => {
         Promise.resolve().then(() => pong(data)).catch(e => stopClient(errorText(e)));
-    }, () => stopClient('已离开远端 Codex 后台服务'));
+    }, () => stopClient('已离开远端 Codex 后台服务'), id => {
+        const request = pending.get(id);
+        if (!['thread/images/read','thread/turns/list','thread/read'].includes(request?.method)) return false;
+        receive({id,error:{code:-32090,message:'远端返回的图片或对话过大，请在原应用中查看。'}});
+        return true;
+    });
 }
 if (window.RemoteCodex) {
     window.codexBack = panelBack;

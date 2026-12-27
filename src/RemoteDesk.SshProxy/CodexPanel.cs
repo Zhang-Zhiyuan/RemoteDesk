@@ -31,10 +31,17 @@ internal static class CodexPanel
     private static readonly Dictionary<string, string[]> Methods =
         JsonSerializer.Deserialize<Dictionary<string, string[]>>(Asset("protocol.json"))!;
 
+    // Keep the UTF-16 encoded command below the Windows SSH shell's command-line limit.
+    private static string WindowsCommand()
+    {
+        var script = string.Join('\n', Encoding.UTF8.GetString(Asset("launch-windows.ps1"))
+            .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Where(line => !line.StartsWith('#')));
+        return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+    }
+
     internal static string RemoteCommand(string system) => system switch
     {
-        "windows" => "powershell.exe -NoProfile -NonInteractive -EncodedCommand " +
-            Convert.ToBase64String(Encoding.Unicode.GetBytes(Encoding.UTF8.GetString(Asset("launch-windows.ps1")))),
+        "windows" => WindowsCommand(),
         "linux" => "sh -c '" + Encoding.UTF8.GetString(Asset("launch-linux.sh")).Replace("\r\n", "\n").Replace("'", "'\\''") + "'",
         "auto" => UnknownSystemCommand,
         _ => throw new ArgumentException("请选择远端系统。")
@@ -88,6 +95,8 @@ internal static class CodexPanel
         var frames = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(8) { FullMode = BoundedChannelFullMode.Wait });
         long lastSeen = Environment.TickCount64;
         int opened = 0;
+        var turns = new CodexTurnLifetime();
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool stdio = start.ArgumentList.LastOrDefault() == UnknownSystemCommand;
         bool knownStdio = stdio;
         if (knownStdio) frames.Writer.TryWrite("RD-CODEX-STDIO/1\r\n"u8.ToArray());
@@ -104,7 +113,8 @@ internal static class CodexPanel
             if (HttpMethods.IsGet(req.Method))
             {
                 var asset = path switch { "/" or "/index.html" => ("index.html", "text/html"), "/style.css" => ("style.css", "text/css"),
-                    "/app.js" => ("app.js", "application/javascript"), "/wire.js" => ("wire.js", "application/javascript"), _ => default };
+                    "/app.js" => ("app.js", "application/javascript"), "/wire.js" => ("wire.js", "application/javascript"),
+                    "/images.js" => ("images.js", "application/javascript"), _ => default };
                 if (asset.Item1 == null) { res.StatusCode = 404; return; }
                 res.ContentType = asset.Item2 + "; charset=utf-8";
                 await res.Body.WriteAsync(Asset(asset.Item1), context.RequestAborted);
@@ -114,6 +124,7 @@ internal static class CodexPanel
                 !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(req.Headers.Authorization.ToString()), bearer))
             { res.StatusCode = 403; return; }
             if (!req.HasJsonContentType()) { res.StatusCode = 415; return; }
+            if (detached.Task.IsCompleted) { res.StatusCode = 410; return; }
             if (req.ContentLength is not (> 0 and <= MaxRequest)) { res.StatusCode = 413; return; }
             Interlocked.Exchange(ref lastSeen, Environment.TickCount64);
             res.ContentType = "application/json; charset=utf-8";
@@ -150,8 +161,8 @@ internal static class CodexPanel
                 }
                 if (path == "/api/close")
                 {
-                    await res.WriteAsync("{}", ct);
-                    lifetime.Cancel();
+                    try { await res.WriteAsync("{}", ct); }
+                    finally { detached.TrySetResult(); }
                     return;
                 }
                 var msg = incoming.RootElement;
@@ -166,8 +177,10 @@ internal static class CodexPanel
                 await writer.WaitAsync(ct);
                 try
                 {
-                    await ssh.StandardInput.BaseStream.WriteAsync(outgoing, ct);
-                    await ssh.StandardInput.BaseStream.FlushAsync(ct);
+                    if (detached.Task.IsCompleted) { res.StatusCode = 410; return; }
+                    if (Volatile.Read(ref stdio)) turns.Sending(msg);
+                    await ssh.StandardInput.BaseStream.WriteAsync(outgoing, lifetime.Token);
+                    await ssh.StandardInput.BaseStream.FlushAsync(lifetime.Token);
                 }
                 finally { writer.Release(); }
                 await res.WriteAsync("{}", ct);
@@ -195,7 +208,9 @@ internal static class CodexPanel
                 while ((count = await source.ReadAsync(buffer, lifetime.Token)) != 0)
                 {
                     if (first) { Volatile.Write(ref stdio, buffer[0] == 'R'); first = false; }
-                    await frames.Writer.WriteAsync(buffer[..count], lifetime.Token);
+                    if (stdio) turns.Read(buffer.AsSpan(0, count));
+                    if (!detached.Task.IsCompleted)
+                        await frames.Writer.WriteAsync(buffer[..count], lifetime.Token);
                 }
                 using var exitWait = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 exitWait.CancelAfter(TimeSpan.FromSeconds(1));
@@ -222,11 +237,21 @@ internal static class CodexPanel
             catch (IOException) { /* ReadFrames reports the SSH exit reason to the panel. */ }
             Console.Error.WriteLine("Codex 会话已打开。首次连接时，请在此窗口核对 SSH 主机指纹或登录。");
             open(origin + "/#" + token);
-            while (!lifetime.IsCancellationRequested)
+            while (!lifetime.IsCancellationRequested && !detached.Task.IsCompleted)
             {
                 long idle = Environment.TickCount64 - Interlocked.Read(ref lastSeen);
                 if (idle > 180000 || (reader.IsCompleted && Volatile.Read(ref opened) != 0 && idle > 3000)) break;
-                await Task.Delay(500, lifetime.Token);
+                await Task.WhenAny(detached.Task, Task.Delay(500, lifetime.Token));
+            }
+            detached.TrySetResult();
+            // A vanished tab can strand the reader on a full channel.
+            while (frames.Reader.TryRead(out _)) { }
+            var elapsed = Stopwatch.StartNew();
+            if (!reader.IsCompleted && turns.KeepAlive(elapsed.Elapsed))
+            {
+                Console.Error.WriteLine("面板已关闭，正在等待远端 Codex 结束本轮任务。请保留此窗口。");
+                while (!reader.IsCompleted && turns.KeepAlive(elapsed.Elapsed))
+                    await Task.Delay(250, lifetime.Token);
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
