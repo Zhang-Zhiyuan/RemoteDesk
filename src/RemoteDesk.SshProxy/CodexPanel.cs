@@ -142,6 +142,9 @@ internal static class CodexPanel
                 if (Volatile.Read(ref opened) == 0) { res.StatusCode = 409; return; }
                 if (path == "/api/events")
                 {
+                    // A killed browser cannot run pagehide. This event stream
+                    // has a single reader and cannot recover a lost batch.
+                    using var aborted = context.RequestAborted.Register(() => detached.TrySetResult());
                     using var poll = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     poll.CancelAfter(TimeSpan.FromSeconds(15));
                     try { await frames.Reader.WaitToReadAsync(poll.Token); }
@@ -209,8 +212,16 @@ internal static class CodexPanel
                 {
                     if (first) { Volatile.Write(ref stdio, buffer[0] == 'R'); first = false; }
                     if (stdio) turns.Read(buffer.AsSpan(0, count));
-                    if (!detached.Task.IsCompleted)
-                        await frames.Writer.WriteAsync(buffer[..count], lifetime.Token);
+                    if (detached.Task.IsCompleted) continue;
+                    var chunk = buffer[..count];
+                    if (frames.Writer.TryWrite(chunk)) continue;
+                    // Backpressure protects memory while a browser is slow.
+                    // Bound it if the browser vanished between event polls.
+                    using var wait = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                    wait.CancelAfter(TimeSpan.FromSeconds(15));
+                    try { await frames.Writer.WriteAsync(chunk, wait.Token); }
+                    catch (OperationCanceledException) when (!lifetime.IsCancellationRequested)
+                    { detached.TrySetResult(); }
                 }
                 using var exitWait = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 exitWait.CancelAfter(TimeSpan.FromSeconds(1));

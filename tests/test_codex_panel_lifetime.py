@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/linux"))
@@ -57,6 +58,27 @@ START = {"method": "turn/start", "id": 1, "params": {"threadId": "t", "input": [
 
 
 class CodexPanelLifetimeTests(unittest.TestCase):
+    def test_vanished_browser_does_not_block_turn_on_full_queue(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(codex, "UNREAD_QUEUE_TIMEOUT", .15):
+            root = Path(directory)
+            command = [sys.executable, "-u", "-c", inspect.getsource(stdio_peer) + "\nstdio_peer()",
+                       directory, codex.UNKNOWN_SYSTEM_COMMAND]
+            panel = codex.Panel(command, "fixture")
+            try:
+                panel.send(START)
+                (root / "release").touch()
+                with panel.condition:
+                    self.assertTrue(panel.condition.wait_for(lambda: panel.detached, timeout=5))
+                panel.drain(timeout=5)
+                self.assertTrue((root / "finished").exists())
+                self.assertFalse(panel.turns.active)
+                self.assertEqual(0, panel.size)
+            finally:
+                panel.end("test finished")
+                panel.process.wait(timeout=5)
+                panel.process.stdin.close()
+                panel.process.stdout.close()
+
     def test_close_before_start_reply_drains_only_v1(self):
         for marker in ("1", codex.UNKNOWN_SYSTEM_COMMAND, "2"):
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:

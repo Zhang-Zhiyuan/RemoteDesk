@@ -25,6 +25,7 @@ FILES = {"index.html": "text/html", "app.js": "application/javascript", "wire.js
 METHODS = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
 MAX_FRAME = 8 * 1024 * 1024
 MAX_CONTROL_LINE = 256 * 1024
+UNREAD_QUEUE_TIMEOUT = 15
 UNKNOWN_SYSTEM_COMMAND = "codex -c thread_unload_delay_secs=1 app-server"
 STDIO_V1 = b"RD-CODEX-STDIO/1\r\n"
 STDIO_V2 = b"RD-CODEX-STDIO/2\r\n"
@@ -204,7 +205,11 @@ class Panel:
                 with self.condition:
                     if self.turns is not None:
                         self.turns.feed(chunk)
-                    self.condition.wait_for(lambda: self.closed or self.detached or self.size < MAX_FRAME)
+                    # An abruptly killed browser can miss pagehide. Once the
+                    # event queue fills, don't block Codex until idle expiry.
+                    if not self.condition.wait_for(lambda: self.closed or self.detached or self.size < MAX_FRAME,
+                                                   timeout=UNREAD_QUEUE_TIMEOUT):
+                        self.detach()
                     if self.closed:
                         return
                     if not self.detached:
@@ -286,6 +291,8 @@ class Handler(BaseHTTPRequestHandler):
             # A tab can close during the events poll. Do not report its socket
             # as an SSH failure or attempt another response on that socket.
             self.close_connection = True
+            if self.path == "/api/events" and status == 200:
+                self.server.panel.detach()
 
     def do_GET(self):
         name = "index.html" if self.path == "/" else self.path.removeprefix("/")
