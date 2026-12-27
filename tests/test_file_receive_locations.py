@@ -168,6 +168,11 @@ class FileTransferDialogTkTests(unittest.TestCase):
                         else:
                             control = next(c for c in self.descendants(dialog)
                                            if isinstance(c, app.ttk.Button) and c.cget("text") == label)
+                        # Xvfb may leave focus on the root window after the
+                        # previous dialog closes. Refresh it on this owned display.
+                        if os.environ.get("REMOTEDESK_ISOLATED_XVFB") == "1":
+                            control.event_generate("<Motion>", warp=True, x=4, y=4)
+                            self.root.update()
                         control.focus_force()
                         self.root.update()
                         control.event_generate(key)
