@@ -38,6 +38,9 @@ class OwnedProductSessionTests(unittest.TestCase):
         self.entry.bind("<KeyPress>", lambda event: self.events.append(("down", event.keysym)))
         self.entry.bind("<KeyRelease>", lambda event: self.events.append(("up", event.keysym)))
         self.root.update()
+        # Refresh Tk's pointer focus after other Xvfb tests destroy their roots.
+        self.entry.event_generate("<Motion>", warp=True, x=20, y=20)
+        self.root.update()
         self.entry.focus_force()
         self.root.update()
         self.addCleanup(self.close_owned_session)

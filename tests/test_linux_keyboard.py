@@ -133,6 +133,10 @@ class LinuxKeyboardX11Tests(unittest.TestCase):
         self.label = tk.Label(self.root, text="Owned RemoteDesk keyboard test", takefocus=True)
         self.label.pack(fill="both", expand=True)
         self.root.update()
+        # Tk 8.6 on Xvfb can retain stale focus after a previous root shrinks
+        # away from the pointer. Enter this mapped window before forcing focus.
+        self.label.event_generate("<Motion>", warp=True, x=20, y=20)
+        self.root.update()
         self.label.focus_force()
         self.root.update()
         self.native = host.NativeX11InputController(verify_pointer_motion=False)
