@@ -42,6 +42,12 @@ public final class AndroidRelayTest {
                     () -> AndroidRelay.exchange(socket, request)).getClass());
             socket.reply.put("code", "update-busy").put("error", "busy");
             assertThrows(AndroidRelay.UpdateDownloadBusy.class, () -> AndroidRelay.exchange(socket, request));
+            socket.reply.put("code", "relay-upgrading");
+            assertThrows(AndroidRelay.UpdateDownloadBusy.class, () -> AndroidRelay.exchange(socket, request));
+            request.put("role", "viewer");
+            IOException transition = assertThrows(IOException.class, () -> AndroidRelay.exchange(socket, request));
+            assertTrue(transition.getMessage().contains("中继正在升级"));
+            socket.reply.put("code", "update-busy");
             request.put("role", "update-check");
             assertEquals(IOException.class, assertThrows(IOException.class,
                     () -> AndroidRelay.exchange(socket, request)).getClass());

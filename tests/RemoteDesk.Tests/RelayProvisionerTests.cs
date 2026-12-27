@@ -8,6 +8,28 @@ namespace RemoteDesk.Tests;
 public sealed class RelayProvisionerTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WaitForIdleIsUsedForBothRootAndSudoInstallers(bool isRoot)
+    {
+        string directory = $"/tmp/remotedesk-relay-{Guid.NewGuid():N}";
+        string command = RelayProvisioner.BuildInstallCommand(directory, isRoot);
+        Assert.Contains($"/server.py --wait-idle < {directory}/request", command);
+        Assert.Equal(!isRoot, command.StartsWith("sudo ", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(75, "REMOTEDESK_RELAY_BUSY session", true)]
+    [InlineData(75, "warning\r\nREMOTEDESK_RELAY_BUSY download\r\n", true)]
+    [InlineData(75, "Other failure", false)]
+    [InlineData(1, "REMOTEDESK_RELAY_BUSY session", false)]
+    [InlineData(75, "REMOTEDESK_RELAY_BUSY_UNKNOWN error", false)]
+    public void BusyStatusIsDistinctFromInstallerAndConnectionFailures(int code, string error, bool expected)
+    {
+        Assert.Equal(expected, RelayProvisioner.IsDeploymentBusy(code, error));
+    }
+
+    [Theory]
     [InlineData(false, "1.0.8", true)]
     [InlineData(true, "invalid", true)]
     [InlineData(true, "1.0", true)]

@@ -31,6 +31,7 @@ public sealed class FleetUpdateTests
         const string busy = "更新下载繁忙，请稍后重试。";
         void Check(object reply) => FleetUpdate.EnsureDownloadReady(JsonSerializer.SerializeToElement(reply));
         var limited = Assert.Throws<FleetDownloadBusyException>(() => Check(new { ok = false, code = "update-busy" }));
+        Assert.Throws<FleetDownloadBusyException>(() => Check(new { ok = false, code = "relay-upgrading" }));
         Assert.InRange(limited.RetrySeconds, 15, 30);
         Assert.Throws<FleetDownloadBusyException>(() => Check(new { ok = false, error = busy }));
         Assert.Throws<RelayProtocolException>(() => Check(new { ok = false, error = busy, code = "different" }));

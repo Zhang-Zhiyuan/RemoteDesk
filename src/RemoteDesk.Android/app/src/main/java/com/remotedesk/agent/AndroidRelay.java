@@ -362,6 +362,10 @@ final class AndroidRelay {
         JSONObject result = read(socket.getInputStream());
         if (!Boolean.TRUE.equals(result.opt("ok"))) {
             if (result.optString("error").contains("访问密钥")) throw new IdentityFailure(false, null);
+            if (Boolean.FALSE.equals(result.opt("ok")) && "relay-upgrading".equals(result.opt("code"))) {
+                if ("update-package".equals(request.optString("role"))) throw new UpdateDownloadBusy();
+                throw new IOException("中继正在升级，请稍后重试。");
+            }
             if ("viewer".equals(request.optString("role")) &&
                 "目标设备建立中继通道超时。".equals(result.optString("error"))) throw new PairTimeout();
             if ("update-check".equals(request.optString("role"))) throw new IOException("中继未能检查版本，请检查服务器连接和中继版本。");

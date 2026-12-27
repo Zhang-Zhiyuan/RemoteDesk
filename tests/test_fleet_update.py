@@ -96,6 +96,57 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
         end = 4 + int.from_bytes(wire[:4], "big")
         return json.loads(wire[4:end]), wire[end:]
 
+    async def test_download_remains_busy_until_receiver_finishes_even_after_another_disconnects(self):
+        import fcntl
+        import os
+        tickets, _, data = self.release("1.0.55")
+        server.publish_updates(self.channel, io.BytesIO(data))
+        relay = server.RelayServer(dict(access_token="a" * 64, cert_file=str(self.root / "cert"),
+                                        key_file="unused"), deployment_dir=self.root)
+        gate = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, gate)
+
+        async def busy():
+            reader = asyncio.StreamReader()
+            body = json.dumps(dict(version=1, token="a" * 64, role="health")).encode()
+            reader.feed_data(len(body).to_bytes(4, "big") + body)
+            writer = mock.Mock(spec=asyncio.StreamWriter)
+            writer.get_extra_info.return_value = None
+            await relay.handle_connection(reader, writer)
+            return self.package_reply(writer)[0]["busy"]
+
+        async def download():
+            reader, writer = self.package_peer(tickets["linux-python"])
+            ready = asyncio.Event()
+            original_read = reader.read
+
+            async def finish(count):
+                ready.set()
+                return await original_read(count)
+
+            reader.read = finish
+            task = asyncio.create_task(relay.handle_connection(reader, writer))
+            self.addCleanup(reader.feed_eof)
+            await asyncio.wait_for(ready.wait(), 3)
+            return task, reader
+
+        first, _ = await download()
+        last, reader = await download()
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertTrue(await busy())
+        with self.assertRaises(BlockingIOError):
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reader.feed_eof()
+        await asyncio.wait_for(last, 3)
+        self.assertFalse(await busy())
+        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_upgrading_does_not_report_device_offline_or_echo_untrusted_errors(self):
+        with self.assertRaisesRegex(ConnectionError, "^中继正在升级，请稍后重试。$"):
+            client.ensure_success(dict(ok=False, code="relay-upgrading", error="do not echo"))
+
     async def test_package_reserves_one_small_slot_until_receiver_closes(self):
         limit = 1024 * 1024
         tickets, files, data = self.release("1.0.55", overrides={
@@ -266,6 +317,7 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(update, "install_portable") as install:
             for response, expected in (
                     (dict(ok=False, code="update-busy"), client.UpdateDownloadBusy),
+                    (dict(ok=False, code="relay-upgrading"), client.UpdateDownloadBusy),
                     (dict(ok=False, error=legacy), client.UpdateDownloadBusy),
                     (dict(ok=False, code="other", error=legacy), update.DownloadInterrupted)):
                 with self.subTest(response=response), self.assertRaises(expected):

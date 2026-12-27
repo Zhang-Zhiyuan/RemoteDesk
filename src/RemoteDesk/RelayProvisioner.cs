@@ -136,6 +136,8 @@ internal sealed class RelayProvisioner
                     operationToken);
             if (installCommand.ExitStatus != 0)
             {
+                if (IsDeploymentBusy(installCommand.ExitStatus, installCommand.Error))
+                    throw new RelayDeploymentBusyException();
                 string error = SanitizeRemoteError(
                     installCommand.Error.Replace(request.AdminPassword, "[已隐藏]", StringComparison.Ordinal));
                 throw new InvalidOperationException(
@@ -210,8 +212,18 @@ internal sealed class RelayProvisioner
         }
         // sudo receives only its password. The elevated shell reads the installer
         // input separately, also when sudo is configured with NOPASSWD.
-        string shell = $"sh -c 'exec sh {remoteDirectory}/install.sh {remoteDirectory}/server.py < {remoteDirectory}/request'";
+        string shell = $"sh -c 'exec sh {remoteDirectory}/install.sh {remoteDirectory}/server.py --wait-idle < {remoteDirectory}/request'";
         return isRoot ? shell : $"sudo -k -S -p '' -- {shell}";
+    }
+
+    internal static bool IsDeploymentBusy(int exitStatus, string error) =>
+        exitStatus == 75 && error.Split('\n').Any(line =>
+            line.StartsWith("REMOTEDESK_RELAY_BUSY ", StringComparison.Ordinal));
+
+    internal sealed class RelayDeploymentBusyException : InvalidOperationException
+    {
+        public RelayDeploymentBusyException()
+            : base("中继仍在使用，升级已暂缓。请在远控、SSH 和下载结束后重新点击部署。") { }
     }
 
     private static async Task ConnectAsync(

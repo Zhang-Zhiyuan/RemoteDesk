@@ -8,6 +8,11 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SERVER_SOURCE="${1:-}"
+case "${2:-}" in
+    "") IDLE_WAIT=0 ;;
+    --wait-idle) IDLE_WAIT=30 ;;
+    *) echo "Unknown relay deployment option." >&2; exit 2 ;;
+esac
 if [ -z "$SERVER_SOURCE" ] || [ ! -f "$SERVER_SOURCE" ]; then
     echo "Relay server source is missing." >&2
     exit 2
@@ -97,12 +102,13 @@ exec 9>/etc/remotedesk-relay/.install.lock
 flock -w 120 9
 # The helper is embedded so existing two-file SSH/manual installers keep working.
 # Neither a relay token nor an administrator password is passed in argv.
-exec python3 - "$SERVER_SOURCE" "$RELAY_PORT" 3<<TOKEN_INPUT <<'REMOTEDESK_DEPLOY_PY'
+exec python3 - "$SERVER_SOURCE" "$RELAY_PORT" "$IDLE_WAIT" 3<<TOKEN_INPUT <<'REMOTEDESK_DEPLOY_PY'
 $PROPOSED_TOKEN
 TOKEN_INPUT
 from __future__ import annotations
 
 import ast
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -137,6 +143,10 @@ HEALTH_TIMEOUT = 12
 
 
 class DeploymentError(Exception):
+    pass
+
+
+class DeploymentBusy(DeploymentError):
     pass
 
 
@@ -348,9 +358,10 @@ WantedBy=multi-user.target
 """).encode("utf-8")
 
 
-def restore(snapshot, was_active, was_enabled, old_config, old_identity):
-    # Stop the candidate before restoring any of its inputs.
-    command("systemctl", "stop", SERVICE, check=False)
+def restore(snapshot, was_active, was_enabled, old_config, old_identity, restart_attempted):
+    # Before activation the old process still owns all live connections.
+    if restart_attempted:
+        command("systemctl", "stop", SERVICE, check=False)
     for path, previous in snapshot.items():
         if previous is None:
             regular_file(path)
@@ -359,6 +370,8 @@ def restore(snapshot, was_active, was_enabled, old_config, old_identity):
             data, mode, owner = previous
             atomic_write(path, data, mode, owner)
     command("systemctl", "daemon-reload")
+    if not restart_attempted:
+        return
     if was_enabled:
         command("systemctl", "enable", SERVICE)
     else:
@@ -368,7 +381,32 @@ def restore(snapshot, was_active, was_enabled, old_config, old_identity):
         wait_healthy(old_config, old_identity)
 
 
-def deploy(source, port, proposed_token):
+def deploy(source, port, proposed_token, idle_wait=0):
+    # .install.lock serializes installers. This second, stable inode protects
+    # sessions, including those started after our initial health check.
+    gate = os.open(CONFIG_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return deploy_locked(source, port, proposed_token, gate, idle_wait)
+    finally:
+        os.close(gate)
+
+
+def reserve_idle(gate, previous, installed, idle_wait):
+    deadline = time.monotonic() + idle_wait
+    while True:
+        if not previous or not status(previous, installed)["busy"]:
+            try:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DeploymentBusy("Relay has an active/pending session or update download; retry after it finishes.")
+        time.sleep(min(1, remaining))
+
+
+def deploy_locked(source, port, proposed_token, gate, idle_wait):
     incoming = identity(source, required=True)
     for directory in (CONFIG_DIR, STATE_DIR, INSTALL_DIR):
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
@@ -399,13 +437,11 @@ def deploy(source, port, proposed_token):
     config_data = CONFIG.read_bytes() if previous == config else json_bytes(config)
     desired_unit = unit_bytes()
     changed = (incoming != installed or previous != config or not UNIT.exists() or UNIT.read_bytes() != desired_unit)
-    if previous and active:
-        health = status(previous, installed)
-        if changed and health["busy"]:
-            raise DeploymentError("Relay has an active/pending session; retry after it finishes.")
     if not changed and active:
         # No restart, backup growth, token rotation or needless rewrite on reconfiguration.
+        status(previous, installed)
         return config, incoming, False
+    reserve_idle(gate, previous if active else None, installed, idle_wait)
     if command("id", SERVICE_USER, check=False).returncode:
         command("useradd", "--system", "--home-dir", str(STATE_DIR), "--create-home", "--shell", "/usr/sbin/nologin", SERVICE_USER)
     for directory in (STATE_DIR, CONFIG_DIR, INSTALL_DIR):
@@ -430,7 +466,8 @@ def deploy(source, port, proposed_token):
     if active and status(previous, installed)["busy"]:
         # Snapshot preparation can take time. Recheck before changing live files;
         # an aborted preflight must never restart an otherwise healthy service.
-        raise DeploymentError("A relay session started; update was not activated.")
+        raise DeploymentBusy("A relay session started; update was not activated.")
+    restart_attempted = False
     atomic_write(PENDING, json_bytes({"backup": str(backup), "version": incoming[0]}), 0o600)
     try:
         if not previous:
@@ -454,6 +491,11 @@ def deploy(source, port, proposed_token):
         os.chmod(CERT, 0o640)
         os.chmod(KEY, 0o640)
         command("systemctl", "daemon-reload")
+        # During first migration the old process doesn't hold shared locks.
+        # Check the running instance again after all slow file/unit work.
+        if active and status(previous, installed)["busy"]:
+            raise DeploymentBusy("A relay session started; update was not activated.")
+        restart_attempted = True
         command("systemctl", "restart", SERVICE)
         wait_healthy(config, incoming)
         command("systemctl", "enable", SERVICE)
@@ -469,11 +511,12 @@ def deploy(source, port, proposed_token):
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, signal.SIG_IGN)
         try:
-            restore(snapshot, active, enabled, previous, installed)
+            restore(snapshot, active, enabled, previous, installed, restart_attempted)
             PENDING.unlink()
             print("Relay update failed; previous files/service restored. Backup: " + str(backup), file=sys.stderr)
         except BaseException:
             print("Relay rollback needs manual recovery; backup: " + str(backup), file=sys.stderr)
+            raise DeploymentError("Unable to finish relay recovery; check " + str(PENDING))
         raise
     return config, incoming, previous is None
 
@@ -486,7 +529,7 @@ def main():
     try:
         with os.fdopen(3, encoding="ascii") as stream:
             token = stream.read(4096).strip()
-        config, current, installed = deploy(Path(sys.argv[1]), int(sys.argv[2]), token)
+        config, current, installed = deploy(Path(sys.argv[1]), int(sys.argv[2]), token, int(sys.argv[3]))
         certificate = ssl.PEM_cert_to_DER_cert(CERT.read_text(encoding="ascii"))
         print("REMOTEDESK_RELAY_RESULT=" + json.dumps({
             "installed": installed, "port": config["port"], "accessToken": config["access_token"],
@@ -494,6 +537,9 @@ def main():
             "serverVersion": current[0], "serverSourceSha256": current[1], "healthVerified": True,
         }))
         return 0
+    except DeploymentBusy as error:
+        print("REMOTEDESK_RELAY_BUSY " + str(error), file=sys.stderr)
+        return 75
     except Exception as error:
         print(str(error) if isinstance(error, DeploymentError) else "Relay deployment failed: " + type(error).__name__, file=sys.stderr)
         return 1

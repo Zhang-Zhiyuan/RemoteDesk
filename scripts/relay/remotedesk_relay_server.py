@@ -30,7 +30,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.104"
+RELAY_RELEASE_VERSION = "1.0.105"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -344,7 +344,7 @@ class PendingSession:
 
 
 class RelayServer:
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, *, deployment_dir: Optional[Path] = None):
         self.token = config["access_token"]
         self.bind = config.get("bind", "0.0.0.0")
         self.port = int(config.get("port", 56567))
@@ -367,7 +367,33 @@ class RelayServer:
             print(self.names_error, file=sys.stderr, flush=True)
         self.connection_slots = asyncio.Semaphore(MAX_CONNECTIONS)
         self.connections: dict[asyncio.Task, asyncio.StreamWriter] = {}
+        self.deployment_dir = deployment_dir
+        self.active_operations = 0
         self.stopping = False
+
+    @contextlib.contextmanager
+    def reserve_operation(self):
+        # The installer atomically replaces the files, never this directory.
+        # Each session owns a separate open file description. A heartbeat
+        # must not hold a shared lock for the lifetime of a registered host.
+        fd = None
+        try:
+            if self.deployment_dir is not None:
+                import fcntl
+                fd = os.open(self.deployment_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield False
+                    return
+            self.active_operations += 1
+            try:
+                yield True
+            finally:
+                self.active_operations -= 1
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     async def handle_connection(
         self,
@@ -429,13 +455,20 @@ class RelayServer:
                 await self.handle_host_control(reader, writer, hello)
             elif role == "directory":
                 await self.handle_directory(writer, hello)
-            elif role == "update-package":
-                # Once the size header has been sent, a JSON error would be
-                # interpreted as package bytes. A partial stream must end at EOF.
-                try:
-                    await asyncio.wait_for(self.updates.download(writer, hello, reader), 600)
-                except (asyncio.TimeoutError, OSError) as exc:
-                    print(f"update download interrupted: {type(exc).__name__}", file=sys.stderr, flush=True)
+            elif role in ("viewer", "ssh-viewer", "update-package"):
+                # host-data pairs only with a viewer already holding this lock.
+                with self.reserve_operation() as admitted:
+                    if not admitted:
+                        await write_json(writer, {"ok": False, "code": "relay-upgrading",
+                                                  "error": "中继正在升级，请稍后重试。"})
+                    elif role == "update-package":
+                        # After the size header the client expects only package bytes.
+                        try:
+                            await asyncio.wait_for(self.updates.download(writer, hello, reader), 600)
+                        except (asyncio.TimeoutError, OSError) as exc:
+                            print(f"update download interrupted: {type(exc).__name__}", file=sys.stderr, flush=True)
+                    else:
+                        await self.handle_viewer(reader, writer, hello, service="ssh" if role == "ssh-viewer" else "desktop")
             elif role == "update-check" and ("updatePlatform" in hello or "appVersion" in hello):
                 platform = hello.get("updatePlatform")
                 if not isinstance(platform, str) or platform not in UPDATE_PLATFORMS or not update_version(hello.get("appVersion")):
@@ -449,17 +482,15 @@ class RelayServer:
                 await write_json(writer, await self.notify_updates())
             elif role == "rename-device":
                 await self.handle_rename_device(writer, hello)
-            elif role == "viewer":
-                await self.handle_viewer(reader, writer, hello)
-            elif role == "ssh-viewer":
-                await self.handle_viewer(reader, writer, hello, service="ssh")
             elif role == "host-data":
                 await self.handle_host_data(reader, writer, hello)
             elif role == "health":
                 async with self.state_lock:
-                    busy = bool(self.pending) or any(host.active_sessions or host.active_ssh_sessions for host in self.hosts.values())
+                    busy = bool(self.active_operations or self.pending) or any(
+                        host.active_sessions or host.active_ssh_sessions for host in self.hosts.values())
                 await write_json(writer, {"ok": True, "serverVersion": RELAY_RELEASE_VERSION,
                                           "serverSourceSha256": RELAY_SOURCE_SHA256, "busy": busy,
+                                          "deploymentGuard": int(self.deployment_dir is not None),
                                           "sshTunneling": True})
             else:
                 await write_error(writer, "未知的中继连接类型。")
@@ -1012,7 +1043,7 @@ def load_config(path: str) -> dict:
 
 async def run(config_path: str) -> None:
     config = load_config(config_path)
-    relay = RelayServer(config)
+    relay = RelayServer(config, deployment_dir=Path(config_path).absolute().parent if sys.platform == "linux" else None)
     tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
     tls_context.load_cert_chain(relay.cert_file, relay.key_file)

@@ -103,7 +103,7 @@ internal sealed record FleetUpdate(Version Version, string Build, long Size, str
         // Earlier servers only sent this exact error text when all download slots were full.
         if (response.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False &&
             (response.TryGetProperty("code", out var code)
-                ? code.ValueKind == JsonValueKind.String && code.ValueEquals("update-busy")
+                ? code.ValueKind == JsonValueKind.String && (code.ValueEquals("update-busy") || code.ValueEquals("relay-upgrading"))
                 : response.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String &&
                   error.ValueEquals("更新下载繁忙，请稍后重试。")))
             throw new FleetDownloadBusyException();

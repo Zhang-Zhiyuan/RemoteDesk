@@ -4081,12 +4081,11 @@ public sealed partial class MainForm : Form
             };
         _relayOperationInProgress = true;
         _relayConfigurationGeneration++;
-        ClearRelayDeviceDirectory();
         UseWaitCursor = true;
         UpdateRelayActionState();
         SetRelayStatus(
             loginOnly ? $"正在登录 {request.ServerAddress}:{request.SshPort}，自动获取中继配置..."
-                : $"正在通过 SSH 配置 {request.ServerAddress}:{request.SshPort}，首次安装依赖可能需要几分钟...",
+                : $"正在配置 {request.ServerAddress}。升级前最多等 30 秒让中继空闲，首次安装可能需要几分钟。",
             MutedTextColor);
         try
         {
@@ -4135,6 +4134,10 @@ public sealed partial class MainForm : Form
         catch (OperationCanceledException)
             when (_relayOperationCancellation.IsCancellationRequested)
         {
+        }
+        catch (RelayProvisioner.RelayDeploymentBusyException ex)
+        {
+            if (!_isClosing && !IsDisposed) SetRelayStatus(ex.Message, MutedTextColor);
         }
         catch (Exception ex) when (
             ex is IOException or InvalidOperationException or TimeoutException or

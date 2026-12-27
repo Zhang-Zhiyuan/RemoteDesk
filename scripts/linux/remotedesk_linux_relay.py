@@ -248,6 +248,8 @@ def ensure_success(value):
     detail = str(value.get("error", "中转拒绝连接。"))[:300]
     if "访问密钥" in detail:
         raise RelayIdentityError("服务器登录已失效，请用 root 密码重新登录服务器；设备密钥无需更改。")
+    if value.get("ok") is False and value.get("code") == "relay-upgrading":
+        raise ConnectionError("中继正在升级，请稍后重试。")
     # Do not echo untrusted server error text that could contain an access token.
     raise ConnectionError("中转拒绝连接：目标可能已离线，请刷新设备列表。")
 
@@ -792,7 +794,7 @@ async def hello(reader, writer, options, role, **fields):
     await write_json(writer, dict(version=1, role=role, token=options.access_token, **fields))
     response = await asyncio.wait_for(read_json(reader), TIMEOUT)
     if (role == "update-package" and response.get("ok") is False and
-            (response.get("code") == "update-busy" or
+            (response.get("code") in ("update-busy", "relay-upgrading") or
              ("code" not in response and response.get("error") == "更新下载繁忙，请稍后重试。"))):
         raise UpdateDownloadBusy("中继下载繁忙。")
     ensure_success(response)

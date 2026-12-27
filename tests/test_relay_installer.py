@@ -6,6 +6,8 @@ OpenSSL, Python, file permissions and the installer itself execute normally.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -97,6 +99,15 @@ def stop():
             os.kill(pid, signal.SIGKILL)  # Exact owned fixture, never a system service.
     pid_file.unlink(missing_ok=True)
 action = sys.argv[1]
+pause = root / "pause-once"
+if pause.exists() and pause.read_text().strip() == action:
+    pause.unlink()
+    (root / "paused").touch()
+    deadline = time.monotonic() + 10
+    while not (root / "continue").exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit(98)
+        time.sleep(.01)
 failure = root / "fail-once"
 if failure.exists() and failure.read_text().strip() == action:
     failure.unlink()
@@ -140,9 +151,12 @@ elif action == "disable":
         subprocess.run([str(self.bin / "systemctl"), "stop", "remotedesk-relay.service"],
                        env=self.environment, capture_output=True, timeout=10)
 
-    def install(self, token="ab" * 32, port=None, source=None):
+    def install(self, token="ab" * 32, port=None, source=None, wait_idle=False):
+        args = ["sh", str(self.installer), str(source or SCRIPTS / "remotedesk_relay_server.py")]
+        if wait_idle:
+            args.append("--wait-idle")
         return subprocess.run(
-            ["sh", str(self.installer), str(source or SCRIPTS / "remotedesk_relay_server.py")],
+            args,
             input=f"{token}\n{self.port if port is None else port}\n", text=True, capture_output=True,
             env=self.environment, timeout=30,
         )
@@ -425,6 +439,185 @@ exec '{python}' "$@"
         self.assertNotEqual(0, result.returncode)
         self.assertIn("active/pending", result.stderr)
         self.assertEqual(before, self.installed_files())
+
+    def _request(self, role, **fields):
+        sock = self.tls()
+        self.send(sock, dict(version=1, token="ab" * 32, role=role, **fields))
+        return sock
+
+    def _register(self):
+        device = str(uuid.uuid4())
+        host = self._request("host-control", deviceId=device, services=["desktop", "ssh"])
+        self.assertTrue(self.receive(host)["ok"])
+        return host, device
+
+    def _pair(self, host, device, service):
+        viewer = self._request("ssh-viewer" if service == "ssh" else "viewer", deviceId=device)
+        request = self.receive(host)
+        self.assertEqual("open-ssh" if service == "ssh" else "open", request["type"])
+        data = self._request("host-data", deviceId=device, sessionId=request["sessionId"], service=service)
+        self.assertTrue(self.receive(viewer)["ok"])
+        self.assertTrue(self.receive(data)["ok"])
+        return viewer, data
+
+    def _assert_traffic(self, pair):
+        viewer, data = pair
+        viewer.sendall(b"v")
+        self.assertEqual(b"v", data.recv(1))
+        data.sendall(b"d")
+        self.assertEqual(b"d", viewer.recv(1))
+
+    @contextmanager
+    def _pause_upgrade(self, step, wait_idle=False):
+        if step == "preflight":
+            # Delay consumption of the first health snapshot, not the relay.
+            # A real viewer can pair before the installer acts on that snapshot.
+            source = self.installer.read_text()
+            marker = 'if __name__ == "__main__":'
+            self.assertEqual(1, source.count(marker))
+            self.installer.write_text(source.replace(marker, '''
+_real_status = status
+def status(config, expected):
+    result = _real_status(config, expected)
+    root = Path(os.environ["RELAY_TEST_ROOT"])
+    (root / "paused").touch()
+    deadline = time.monotonic() + 10
+    while not (root / "continue").exists():
+        if time.monotonic() >= deadline:
+            raise DeploymentError("Installer fixture paused too long.")
+        time.sleep(.01)
+    return result
+
+''' + marker))
+        else:
+            (self.root / "pause-once").write_text(step)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(self.install, source=self.candidate(), wait_idle=wait_idle)
+            try:
+                deadline = time.monotonic() + 10
+                while not (self.root / "paused").exists():
+                    if job.done():
+                        self.fail("Installer stopped before " + step + ": " + job.result().stderr)
+                    if time.monotonic() >= deadline:
+                        self.fail("Installer never reached " + step)
+                    time.sleep(.01)
+                yield job
+            finally:
+                (self.root / "continue").touch()
+
+    def test_session_arriving_after_idle_snapshot_blocks_activation_before_backup(self):
+        self.result(self.install())
+        before = self.installed_files()
+        backups = set((self.root / "state").glob("update-*"))
+        self.log.write_text("")
+        with self._pause_upgrade("preflight") as job:
+            host, device = self._register()
+            pairs = [self._pair(host, device, service) for service in ("desktop", "ssh")]
+            for pair in pairs:
+                self._assert_traffic(pair)
+        self.assertEqual(75, job.result().returncode)
+        self.assertIn("REMOTEDESK_RELAY_BUSY", job.result().stderr)
+        for pair in pairs:
+            self._assert_traffic(pair)
+        self.assertNotIn("restart", self.log.read_text())
+        self.assertEqual(before, self.installed_files())
+        self.assertEqual(backups, set((self.root / "state").glob("update-*")))
+
+    def test_legacy_relay_admitting_ssh_during_daemon_reload_keeps_running(self):
+        # An older installation does not participate in the directory lock yet.
+        source = self.root / "unguarded.py"
+        source.write_text(SERVER_SOURCE.replace(
+            "self.deployment_dir = deployment_dir", "self.deployment_dir = None"))
+        self.result(self.install(source=source))
+        before = self.installed_files()
+        self.log.write_text("")
+        with self._pause_upgrade("daemon-reload") as job:
+            host, device = self._register()
+            pair = self._pair(host, device, "ssh")
+            self._assert_traffic(pair)
+        self.assertEqual(75, job.result().returncode, job.result().stderr)
+        self._assert_traffic(pair)
+        self.assertNotIn("stop ", self.log.read_text())
+        self.assertNotIn("restart ", self.log.read_text())
+        self.assertEqual(before, self.installed_files())
+        self.assertFalse((self.root / "state/deployment-pending.json").exists())
+
+    def _check_activation(self, rollback):
+        first = self.result(self.install())
+        if rollback:
+            (self.root / "fail-once").write_text("enable")
+        # Before restart the old process is live. Before enable the new one has
+        # passed health checks but may still be rolled back.
+        with self._pause_upgrade("enable" if rollback else "restart") as job:
+            host, device = self._register()
+            with self._request("health") as sock:
+                status = self.receive(sock)
+            self.assertTrue(status["ok"])
+            self.assertEqual(1, status.get("deploymentGuard"))
+            self.assertEqual(NEXT_VERSION if rollback else CURRENT_VERSION, status["serverVersion"])
+            for role in ("viewer", "ssh-viewer", "update-package"):
+                with self._request(role, deviceId=device) as sock:
+                    response = self.receive(sock)
+                self.assertIs(response.get("ok"), False)
+                self.assertEqual("relay-upgrading", response.get("code"), role)
+            self.send(host, {"type": "heartbeat"})
+            self.assertEqual("heartbeat", self.receive(host)["type"])
+        result = job.result()
+        if rollback:
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("previous files/service restored", result.stderr)
+        expected = first if rollback else self.result(result)
+        with self._request("health") as sock:
+            status = self.receive(sock)
+        self.assertEqual(expected["serverSourceSha256"], status["serverSourceSha256"])
+        self.assertEqual(expected["serverVersion"], status["serverVersion"])
+        host, device = self._register()
+        for service in ("desktop", "ssh"):
+            self._assert_traffic(self._pair(host, device, service))
+
+    def test_activation_blocks_only_new_transfers_until_verified(self):
+        self._check_activation(rollback=False)
+
+    def test_rollback_blocks_only_new_transfers_until_previous_service_recovers(self):
+        self._check_activation(rollback=True)
+
+    def test_wait_idle_leaves_active_desktop_and_ssh_live_until_both_end(self):
+        self.result(self.install())
+        host, device = self._register()
+        desktop = self._pair(host, device, "desktop")
+        ssh = self._pair(host, device, "ssh")
+        with self._pause_upgrade("preflight", wait_idle=True) as job:
+            (self.root / "continue").touch()
+            with self.assertRaises(FutureTimeout):
+                job.result(timeout=.5)
+            self._assert_traffic(desktop)
+            self._assert_traffic(ssh)
+            for sock in desktop:
+                sock.close()
+            with self.assertRaises(FutureTimeout):
+                job.result(timeout=.5)
+            self._assert_traffic(ssh)
+            for sock in ssh:
+                sock.close()
+        self.assertEqual(NEXT_VERSION, self.result(job.result())["serverVersion"])
+
+    def test_wait_idle_timeout_defers_without_snapshot_or_restart(self):
+        self.result(self.install())
+        before = self.installed_files()
+        backups = set((self.root / "state").glob("update-*"))
+        self.log.write_text("")
+        self.installer.write_text(self.installer.read_text().replace("IDLE_WAIT=30", "IDLE_WAIT=1"))
+        host, device = self._register()
+        pair = self._pair(host, device, "ssh")
+        started = time.monotonic()
+        result = self.install(source=self.candidate(), wait_idle=True)
+        self.assertEqual(75, result.returncode)
+        self.assertIn("REMOTEDESK_RELAY_BUSY", result.stderr)
+        self.assertGreaterEqual(time.monotonic() - started, .9)
+        self._assert_traffic(pair)
+        self.assertNotIn("restart", self.log.read_text())
+        self.assertEqual(before, self.installed_files())
+        self.assertEqual(backups, set((self.root / "state").glob("update-*")))
 
     def test_signal_during_candidate_health_check_restores_previous_service(self):
         self.result(self.install())
