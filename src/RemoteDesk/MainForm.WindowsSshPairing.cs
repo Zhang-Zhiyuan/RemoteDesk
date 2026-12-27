@@ -111,7 +111,8 @@ public sealed partial class MainForm
         public override string ToString() => "Windows SSH pairing (credentials omitted)";
     }
 
-    private static PairResult? PairWindowsLogin(Form owner, WindowsSshPairing.Target target, string deviceKey, string? identity)
+    private static PairResult? PairWindowsLogin(Form owner, WindowsSshPairing.Target target, string deviceKey, string? identity,
+        Guid? directPairingId = null)
     {
         using var dialog = CreateSshHelp("用设备密钥配对 Windows", owner.Font, 410, out var panel);
         string name = target.Relay == null ? NetworkUtils.FormatEndpoint(target.Host, target.DeskPort) : target.Host + "（中继）";
@@ -120,7 +121,7 @@ public sealed partial class MainForm
         var key = new TextBox { AccessibleName = "RemoteDesk 设备密钥", UseSystemPasswordChar = true,
             PlaceholderText = "RemoteDesk 设备密钥", Text = deviceKey, Dock = DockStyle.Top };
         panel.Controls.Add(key);
-        bool managed = target.Relay != null && string.IsNullOrWhiteSpace(identity);
+        bool managed = (target.Relay != null || directPairingId.HasValue) && string.IsNullOrWhiteSpace(identity);
         panel.Controls.Add(SshNote(managed
             ? "RemoteDesk 会为这台设备创建或复用专用登录密钥，保存在本机当前账号下。被控电脑允许后，终端、VS Code 和 Codex 都能使用。"
             : "使用本机的 SSH 密钥。若无默认密钥，点击后会在本机创建无口令的 Ed25519 密钥对。配对成功后 SSH 授权会保留。"));
@@ -144,8 +145,9 @@ public sealed partial class MainForm
                 string? selectedIdentity = identity;
                 if (managed)
                 {
-                    var route = target.Relay!;
-                    var folder = WindowsSshClientIdentity.PairingDirectory(route.TlsCertificateSha256, route.DeviceId);
+                    var folder = target.Relay is { } route
+                        ? WindowsSshClientIdentity.PairingDirectory(route.TlsCertificateSha256, route.DeviceId)
+                        : WindowsSshClientIdentity.DirectDirectory(directPairingId!.Value);
                     (localKey, selectedIdentity) = await WindowsSshClientIdentity.PreparePairingAsync(folder, token);
                 }
                 else localKey = await WindowsSshClientIdentity.PrepareAsync(identity, token);

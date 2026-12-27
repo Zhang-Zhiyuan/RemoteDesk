@@ -9,6 +9,9 @@ namespace RemoteDesk;
 // Only addresses, ports and account names are remembered. Authentication is owned by OpenSSH.
 internal sealed record DirectSshTarget(string Host, int? Port, string Username)
 {
+    internal static string PairedAlias(Guid id) => id != Guid.Empty
+        ? $"rd-ip-{id:N}" : throw new ArgumentException("缺少 SSH 直连配置标识。");
+
     internal static DirectSshTarget Create(string host, string port, string username)
     {
         host = host.Trim();
@@ -59,8 +62,13 @@ internal sealed record DirectSshPreference(string Device, bool Wsl, DirectSshTar
 {
     public string? DeviceId { get; init; }
     public bool UseReportedPort { get; init; }
-    internal (string, bool) Key => (RemoteDeviceIdentity.Normalize(DeviceId) is string id
-        ? "id:" + id : "host:" + Device.ToLowerInvariant(), Wsl);
+    // Only a successful, locally approved Windows pairing sets these fields.
+    // Never persist the device key or an arbitrary identity path in history.
+    public Guid? PairingId { get; init; }
+    public int? PairingDeskPort { get; init; }
+    public bool RepairKey { get; init; }
+    internal (string, bool, bool) Key => (RemoteDeviceIdentity.Normalize(DeviceId) is string id
+        ? "id:" + id : "host:" + Device.ToLowerInvariant(), Wsl, PairingId.HasValue);
 
     internal static IEnumerable<DirectSshPreference> ForDevice(IEnumerable<DirectSshPreference> history,
         string host, string? deviceId, bool sharedAddress) =>

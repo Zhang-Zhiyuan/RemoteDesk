@@ -9,6 +9,13 @@ internal static class WindowsSshClientIdentity
 {
     private static readonly string[] Defaults = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
+    internal static string DirectDirectory(Guid pairingId, string? root = null) =>
+        Path.Combine(root ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "RemoteDesk", "ssh-identities", DirectSshTarget.PairedAlias(pairingId));
+
+    internal static string DirectPath(Guid pairingId, bool repaired, string? root = null) =>
+        Path.Combine(DirectDirectory(pairingId, root), repaired ? "repair" : "", Defaults[0]);
+
     // Isolate a relay pairing from the user's normal OpenSSH identities and
     // from other systems registered with the same relay. Persist only its path.
     internal static string PairingDirectory(string pin, string deviceId, string? root = null)

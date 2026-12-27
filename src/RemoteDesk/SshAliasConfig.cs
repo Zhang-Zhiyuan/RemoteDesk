@@ -35,22 +35,83 @@ internal static class SshAliasConfig
             ValidatePaths(sshConfigPath, managedConfigPath, knownHostsPath);
             if (!Path.IsPathFullyQualified(helperPath) || !File.Exists(helperPath))
                 throw new FileNotFoundException("SSH 命令行助手不可用，请先发布或重新安装完整版本。", helperPath);
-            using var userDirectories = SshProxyDeployment.PinDirectories(Path.GetDirectoryName(Path.GetFullPath(sshConfigPath))!);
-            using var managedDirectories = SshProxyDeployment.PinDirectories(Path.GetDirectoryName(Path.GetFullPath(managedConfigPath))!);
-            using var mutationLock = new MutationLease(managedConfigPath);
-            byte[]? userBefore = Read(sshConfigPath), managedBefore = Read(managedConfigPath);
-            (byte[] bom, string body) = UserBody(userBefore, managedConfigPath);
-            CheckConflicts(body, profile.Alias);
-            List<Block> blocks = ReadBlocks(managedBefore);
-            if (blocks.Any(block => block.Id != profile.Id && string.Equals(block.Alias, profile.Alias, StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidOperationException("此 SSH 别名已属于另一条 RemoteDesk 配置，请换一个别名。");
-            blocks.RemoveAll(block => block.Id == profile.Id);
-            blocks.Add(new Block(profile.Id, profile.Alias, Render(profile, helperPath, knownHostsPath)));
-            string include = IncludeBegin + "\nInclude " + ConfigPath(managedConfigPath, allowGlob: false) + "\nHost *\n" + IncludeEnd + "\n";
-            byte[] userAfter = Combine(bom, Utf8.GetBytes(include + body));
-            byte[] managedAfter = Utf8.GetBytes(ManagedHeader + string.Concat(blocks.Select(block => block.Text)));
-            return Apply(sshConfigPath, userBefore, userAfter, managedConfigPath, managedBefore, managedAfter);
+            return InstallBlock(new(profile.Id, profile.Alias, Render(profile, helperPath, knownHostsPath)),
+                sshConfigPath, managedConfigPath);
         }
+    }
+
+    internal static SshAliasConfigResult InstallDirect(Guid id, DirectSshTarget target, string? identityFile,
+        string? trustedHostAlias, string? sshConfigPath, string managedConfigPath, string knownHostsPath)
+    {
+        string alias = DirectSshTarget.PairedAlias(id);
+        target = DirectSshTarget.Create(target.Host, target.Port?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "", target.Username);
+        if (target.Port is null || target.Username.Length == 0)
+            throw new ArgumentException("使用公钥直连时需要明确的 SSH 端口和系统账号。");
+        if (!string.IsNullOrEmpty(trustedHostAlias) &&
+            (trustedHostAlias.Length != 116 || !string.Equals(trustedHostAlias,
+                SshTerminalLauncher.HostKeyAlias(trustedHostAlias.Substring(11, 64), trustedHostAlias.Substring(76, 36)), StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("SSH 主机身份无效，请重新选择设备。", nameof(trustedHostAlias));
+
+        lock (Sync)
+        {
+            List<string> paths = [managedConfigPath, knownHostsPath];
+            if (sshConfigPath is not null) paths.Add(sshConfigPath);
+            if (!string.IsNullOrEmpty(identityFile))
+            {
+                if (!Path.IsPathFullyQualified(identityFile) || !char.IsAsciiLetter(identityFile[0]) || identityFile[1] != ':' ||
+                    identityFile.AsSpan(2).Contains(':') || identityFile.EndsWith(".pub", StringComparison.OrdinalIgnoreCase) ||
+                    new DriveInfo(identityFile[..3]).DriveType is not (DriveType.Fixed or DriveType.Removable) ||
+                    !File.Exists(identityFile))
+                    throw new ArgumentException("请选择本机磁盘上的 SSH 私钥文件。", nameof(identityFile));
+                paths.Add(identityFile);
+            }
+            ValidatePaths(paths.ToArray());
+            string text = ProfileBegin + id.ToString("D") + "\nHost " + alias + "\n" +
+                "  HostName " + target.Host.Replace("%", "%%", StringComparison.Ordinal) + "\n" +
+                "  Port " + target.Port + "\n  User " + target.Username + "\n" +
+                "  ProxyJump none\n  PreferredAuthentications publickey\n  PubkeyAuthentication yes\n" +
+                "  PasswordAuthentication no\n  KbdInteractiveAuthentication no\n" +
+                "  ForwardAgent no\n  ForwardX11 no\n  PermitLocalCommand no\n" +
+                "  ControlMaster no\n  ControlPath none\n  CanonicalizeHostname no\n" +
+                "  ServerAliveInterval 30\n  ServerAliveCountMax 3\n  ConnectTimeout 20\n";
+            // A previous authenticated relay login can pin this exact host. Otherwise
+            // let OpenSSH look up the real address and port in the user's known_hosts.
+            text += string.IsNullOrEmpty(trustedHostAlias) ? "  StrictHostKeyChecking ask\n" :
+                "  HostKeyAlias " + trustedHostAlias + "\n  StrictHostKeyChecking yes\n  CheckHostIP no\n" +
+                "  UserKnownHostsFile " + ConfigPath(knownHostsPath) + "\n  GlobalKnownHostsFile NUL\n" +
+                "  UpdateHostKeys no\n  VerifyHostKeyDNS no\n";
+            if (!string.IsNullOrEmpty(identityFile))
+                text += "  IdentityFile " + ConfigPath(identityFile) + "\n  IdentitiesOnly yes\n";
+            return InstallBlock(new(id, alias, text + ProfileEnd + id.ToString("D") + "\n"), sshConfigPath, managedConfigPath, direct: true);
+        }
+    }
+
+    private static SshAliasConfigResult InstallBlock(Block entry, string? sshConfigPath, string managedConfigPath, bool direct = false)
+    {
+        using var userDirectories = sshConfigPath is null ? null :
+            SshProxyDeployment.PinDirectories(Path.GetDirectoryName(Path.GetFullPath(sshConfigPath))!);
+        using var managedDirectories = SshProxyDeployment.PinDirectories(Path.GetDirectoryName(Path.GetFullPath(managedConfigPath))!);
+        using var mutationLock = new MutationLease(managedConfigPath);
+        byte[]? userBefore = null;
+        byte[] userAfter = [];
+        if (sshConfigPath is not null)
+        {
+            userBefore = Read(sshConfigPath);
+            (byte[] bom, string body) = UserBody(userBefore, managedConfigPath);
+            CheckConflicts(body, entry.Alias, direct);
+            string include = IncludeBegin + "\nInclude " + ConfigPath(managedConfigPath, allowGlob: false) + "\nHost *\n" + IncludeEnd + "\n";
+            userAfter = Combine(bom, Utf8.GetBytes(include + body));
+        }
+        byte[]? managedBefore = Read(managedConfigPath);
+        List<Block> blocks = ReadBlocks(managedBefore);
+        if (blocks.Any(block => block.Id != entry.Id
+            ? string.Equals(block.Alias, entry.Alias, StringComparison.OrdinalIgnoreCase)
+            : direct && (block.Alias != entry.Alias || block.Text.Contains("\n  ProxyCommand ", StringComparison.Ordinal))))
+            throw new InvalidOperationException("此 SSH 别名已属于另一条 RemoteDesk 配置，请换一个别名。");
+        blocks.RemoveAll(block => block.Id == entry.Id);
+        blocks.Add(entry);
+        byte[] managedAfter = Utf8.GetBytes(ManagedHeader + string.Concat(blocks.Select(block => block.Text)));
+        return Apply(sshConfigPath, userBefore, userAfter, managedConfigPath, managedBefore, managedAfter);
     }
 
     internal static SshAliasConfigResult Remove(SshCommandProfile profile, string helperPath,
@@ -72,12 +133,13 @@ internal static class SshAliasConfig
         }
     }
 
-    private static SshAliasConfigResult Apply(string userPath, byte[]? userBefore, byte[] userAfter,
+    private static SshAliasConfigResult Apply(string? userPath, byte[]? userBefore, byte[] userAfter,
         string managedPath, byte[]? managedBefore, byte[] managedAfter)
     {
         if (userAfter.Length > MaximumConfigBytes || managedAfter.Length > MaximumConfigBytes)
             throw new IOException("生成的 SSH 配置超过 1 MiB，原配置和受管配置均未修改。请缩减配置后重试。");
         WriteAtomic(managedPath, managedBefore, managedAfter, backup: false);
+        if (userPath is null) return new(null);
         try { return new(WriteAtomic(userPath, userBefore, userAfter, backup: true)); }
         catch
         {
@@ -182,19 +244,27 @@ internal static class SshAliasConfig
         return (bom, body);
     }
 
-    private static void CheckConflicts(string body, string alias)
+    private static void CheckConflicts(string body, string alias, bool direct)
     {
+        bool global = true;
         foreach (string line in body.Split('\n'))
         {
             List<string> tokens = Tokens(line);
             if (tokens.Count == 0) continue;
             if (tokens[0].Equals("Include", StringComparison.OrdinalIgnoreCase) || tokens[0].Equals("Match", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("现有 SSH 配置含 Include / Match，无法安全自动合并。原配置未修改，请手动添加专用配置。");
+            // OpenSSH can inherit a global ProxyCommand even with ProxyJump none.
+            // Refuse an ambiguous editor route without touching other SSH entries.
+            if (direct && global && (tokens[0].Equals("ProxyCommand", StringComparison.OrdinalIgnoreCase) ||
+                tokens[0].Equals("ProxyJump", StringComparison.OrdinalIgnoreCase)) &&
+                (tokens.Count != 2 || !tokens[1].Equals("none", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException("全局 SSH 代理会改变直连路径。请使用直连终端或 Codex 会话。原配置未修改。");
             if (!tokens[0].Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
             string[] patterns = tokens.Skip(1).ToArray();
             if (patterns.Any(pattern => pattern.Contains('\\')))
                 throw new InvalidOperationException("现有 SSH Host 模式含转义字符，无法安全自动合并；原配置未修改。");
-            if (patterns.Length == 1 && patterns[0] == "*") continue;
+            global = patterns.Length == 1 && patterns[0] == "*";
+            if (global) continue;
             bool matches = patterns.Any(pattern => !pattern.StartsWith('!') && Match(pattern, alias));
             if (matches && !patterns.Any(pattern => pattern.StartsWith('!') && Match(pattern[1..], alias)))
                 throw new InvalidOperationException("现有 SSH Host 配置已匹配别名“" + alias + "”；未覆盖，请换一个别名。");

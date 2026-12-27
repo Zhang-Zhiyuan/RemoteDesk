@@ -82,6 +82,20 @@ internal static class DesktopUserLaunch
     internal static void OpenDirectCodex(DirectSshTarget target, string? platform) =>
         Open(SshProxyDeployment.EnsureInstalled(), $"--codex-direct {target.Host} {target.Port?.ToString() ?? "-"} {(target.Username.Length == 0 ? "-" : target.Username)} {CodexSystem(platform)}");
 
+    internal static void OpenPairedDirectSsh(DirectSshLogin login, bool editor, bool codex, string platform)
+    {
+        if (!File.Exists(SshTerminalLauncher.ExecutablePath))
+            throw new FileNotFoundException("请在 Windows 可选功能中安装 OpenSSH 客户端。");
+        string? userConfig = editor ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", "config") : null;
+        string config = SshCommandProfiles.ManagedConfigPath;
+        SshAliasConfig.InstallDirect(login.Id, login.Target, login.IdentityFile, login.TrustedHostAlias,
+            userConfig, config, SshCommandProfiles.KnownHostsPath);
+        string alias = DirectSshTarget.PairedAlias(login.Id);
+        if (editor) OpenEditor(alias);
+        else if (codex) Open(SshProxyDeployment.EnsureInstalled(), $"--codex-paired {login.Id:N} {CodexSystem(platform)}");
+        else Open(SshTerminalLauncher.ExecutablePath, $"-F \"{config}\" -- {alias}");
+    }
+
     private static string CodexSystem(string? platform) => platform switch
     {
         RemoteDevicePlatforms.Windows => "windows", RemoteDevicePlatforms.Linux => "linux", _ => "auto"

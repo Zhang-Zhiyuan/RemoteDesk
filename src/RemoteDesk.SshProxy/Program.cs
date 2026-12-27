@@ -6,7 +6,7 @@ internal static class Program
     {
         using var stop = new CancellationTokenSource();
         Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; stop.Cancel(); };
-        if (args.FirstOrDefault() is "--codex" or "--codex-direct")
+        if (args.FirstOrDefault() is "--codex" or "--codex-direct" or "--codex-paired")
         {
             try { await CodexPanel.OpenAsync(args, stop.Token); return 0; }
             catch (OperationCanceledException) { return 1; }

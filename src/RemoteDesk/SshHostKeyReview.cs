@@ -87,6 +87,13 @@ internal sealed class SshHostKeyReview
 
     // Fast path for an existing terminal login. OpenSSH still verifies the
     // actual handshake against the records. This never edits a file.
+    internal static async Task<bool> HasTrustedHostAsync(string path, string alias, CancellationToken token)
+    {
+        if (!File.Exists(path)) return false;
+        var (_, rows) = await SnapshotAsync(path, alias, token).ConfigureAwait(false);
+        return rows.Any(row => !row.StartsWith('@'));
+    }
+
     internal static async Task<bool> HasSavedFingerprintAsync(string path, string alias, string reported, CancellationToken token)
     {
         var (_, rows) = await SnapshotAsync(path, alias, token).ConfigureAwait(false);

@@ -290,6 +290,21 @@ public sealed partial class MainForm
 
     private Task OpenSshTerminalAsync() => OpenSshTerminalCoreAsync();
 
+    private static SshTerminalProfile? CommandLogin(RelayConnectionOptions route, string alias)
+    {
+        try
+        {
+            string scope = SshCommandProfiles.ComputeRelayScope(route);
+            var saved = SshCommandProfiles.ReadAll().FirstOrDefault(p => p.DeviceId == route.DeviceId &&
+                p.RelayScope == scope && p.RelayPin.Equals(route.TlsCertificateSha256, StringComparison.OrdinalIgnoreCase));
+            return saved == null ? null : new(alias, saved.Username, saved.IdentityFile);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null; // Native SSH can still work without a managed alias.
+        }
+    }
+
     private async Task ReviewSshHostKeyAsync()
     {
         var selected = GetSelectedRelayDevice();
@@ -444,19 +459,7 @@ public sealed partial class MainForm
         if (_sshTerminals.Count(terminal => terminal.IsActive) >= 8)
         { SetRelayStatus("最多同时打开 8 个 SSH 终端，请先关闭不再使用的会话。", MutedTextColor); return; }
         long generation = _relayConfigurationGeneration;
-        var profile = _settings.Viewer.SshProfiles.FirstOrDefault(item => item.HostKeyAlias == alias);
-        if (profile is null)
-        {
-            try
-            {
-                var commandProfile = SshCommandProfiles.ReadAll().FirstOrDefault(p => p.DeviceId == route.DeviceId &&
-                    p.RelayScope == SshCommandProfiles.ComputeRelayScope(route));
-                if (commandProfile is not null) profile = new(alias, commandProfile.Username, commandProfile.IdentityFile);
-            }
-            catch (IOException) { } // The native terminal can still run without a managed alias.
-            catch (InvalidDataException) { }
-            catch (UnauthorizedAccessException) { }
-        }
+        var profile = _settings.Viewer.SshProfiles.FirstOrDefault(item => item.HostKeyAlias == alias) ?? CommandLogin(route, alias);
         string key = GetSshDeviceKey(selected, route), user = profile?.Username ?? "", identity = profile?.IdentityFile ?? "";
         if (configure || profile?.CanQuickConnect(alias, key) != true)
         {

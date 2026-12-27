@@ -122,6 +122,89 @@ public sealed class SshMainFormTests
         MainForm.ValidateDirectSshSystem(false, new("windows-alias", null, ""), "192.0.2.44", null, hasWsl: true);
     }
     [Fact]
+    public void DirectWindowsLoginIsSharedByCodexAndTerminalButNeverWsl() => OnSta(() =>
+    {
+        using var main = CreatePreview();
+        var settings = Field<RemoteDeskSettings>(main, "_settings");
+        string alias = SshTerminalLauncher.HostKeyAlias(new string('a', 64), Device.DeviceId);
+        settings.Viewer.SshProfiles = [new(alias, "win-login", null)];
+        var live = new DiscoveredHost("Test", "192.0.2.90", 40565, "", true, false, "Windows",
+            RemoteDeviceCapabilities.DeviceIdentity, DeviceId: Device.DeviceId) { WindowsSshPort = 2223 };
+        Call(main, "UpdateDiscoveredHosts", new[] { live }, false);
+        foreach (bool codex in new[] { true, false })
+        {
+            using var dialog = (Form)Call(main, "CreateDirectSshDialog", codex)!;
+            var controls = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls;
+            var mode = Assert.IsType<CheckBox>(controls["directDeviceLogin"]);
+            var fields = controls.OfType<TextBox>().ToDictionary(box => box.AccessibleName!);
+            var user = fields["系统账号"];
+            var port = fields["SSH 端口"];
+            Assert.True(mode.Checked);
+            Assert.Equal("win-login", user.Text);
+            Assert.Equal("2223", port.Text);
+            Assert.True(user.ReadOnly && port.ReadOnly);
+            var systems = controls.OfType<ComboBox>().Single();
+            systems.SelectedIndex = 1;
+            Assert.False(mode.Checked);
+            Assert.False(port.ReadOnly || user.ReadOnly);
+            Assert.Empty(port.Text);
+            Assert.Empty(user.Text);
+            systems.SelectedIndex = 0;
+            Assert.Equal("win-login", user.Text);
+            fields["SSH 主机 / IP"].Text = "192.0.2.92";
+            Assert.Empty(user.Text);
+            Assert.Empty(port.Text);
+            Assert.DoesNotContain("win-login", controls["sshEndpointPreview"]!.Text);
+        }
+    });
+
+    [Fact]
+    public void DirectWindowsOffersPairingWithoutGuessingAnSshPortOrPassword() => OnSta(() =>
+    {
+        using var main = CreatePreview();
+        var live = new DiscoveredHost("Test", "192.0.2.90", 40565, "", true, false, "Windows",
+            RemoteDeviceCapabilities.DeviceIdentity, DeviceId: Device.DeviceId);
+        Call(main, "UpdateDiscoveredHosts", new[] { live }, false);
+        Field<TextBox>(main, "_viewerPasswordBox").Text = "test-device-secret";
+        using var dialog = (Form)Call(main, "CreateDirectSshDialog", true)!;
+        var controls = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls;
+        var mode = Assert.IsType<CheckBox>(controls["directDeviceLogin"]);
+        Assert.True(mode.Checked);
+        Assert.True(((Button)dialog.AcceptButton!).Enabled);
+        Assert.Contains("40565", controls["sshEndpointPreview"]!.Text);
+        Assert.DoesNotContain(controls.Cast<Control>(), c => c.Text.Contains("test-device-secret"));
+        mode.Checked = false;
+        var fields = controls.OfType<TextBox>().ToDictionary(box => box.AccessibleName!);
+        var user = fields["系统账号"];
+        user.Text = "manual";
+        mode.Checked = true;
+        Assert.Empty(user.Text);
+        mode.Checked = false;
+        Assert.Equal("manual", user.Text);
+    });
+
+    [Fact]
+    public void DirectLocalOnlySshDoesNotOpenWindowsOrWslOnPort22() => OnSta(() =>
+    {
+        using var main = CreatePreview();
+        var live = new DiscoveredHost("Test", "192.0.2.91", 40565, "", true, false, "Windows",
+            RemoteDeviceCapabilities.DeviceIdentity, DeviceId: Device.DeviceId) { WindowsSshPort = 0 };
+        Call(main, "UpdateDiscoveredHosts", new[] { live }, false);
+        using var unavailable = (Form)Call(main, "CreateDirectSshDialog", true)!;
+        Assert.False(((Button)unavailable.AcceptButton!).Enabled);
+        Assert.True(main.ApplyRelayDeviceList([Device with { SupportsSsh = true }], 0));
+        using var dialog = (Form)Call(main, "CreateDirectSshDialog", true)!;
+        var action = Assert.IsType<Button>(dialog.AcceptButton);
+        Assert.True(action.Enabled);
+        Assert.Contains("中继", action.Text);
+        var controls = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls;
+        Assert.Contains("仅监听本机", controls["sshEndpointPreview"]!.Text);
+        controls.OfType<ComboBox>().Single().SelectedIndex = 1;
+        Assert.DoesNotContain("中继", action.Text);
+        Assert.False(action.Enabled);
+    });
+
+    [Fact]
     public void DirectSshKeepsSeparateDraftsUntilDialogCloses() => OnSta(() =>
     {
         using var main = CreatePreview();

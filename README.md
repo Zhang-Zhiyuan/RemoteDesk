@@ -53,7 +53,7 @@ Windows / Linux 的“传输任务”可查看进度、保存回执和取消任�
 
 **远端 Codex 会话。** Windows 和 Linux 主窗口顶部点“远端 Codex 会话”，选直连地址或中继设备。安卓先点设备的 SSH，再点“Codex 会话”。Windows 和 WSL 各自使用登录账号的历史。
 
-Windows 连 Windows 时，选「Windows 原生」并[用设备密钥配对](docs/PrivateRelay.md#ssh-终端)。首次在被控电脑核对配对码并允许，以后终端、VS Code 和 Codex 共用这次登录。连接 WSL 时选对应的 Ubuntu，使用 Linux 账号。
+Windows 连 Windows 时，在「IP 直连」选「Windows 原生」，勾选「使用设备密钥连接 Windows」，直接打开终端、VS Code 或 Codex。首次[配对](docs/PrivateRelay.md#ssh-终端)需要在被控电脑核对配对码并允许，不用填 Windows 密码。SSH 仅监听本机时，按钮会标明「中继打开」。WSL 使用对应发行版的 Linux 账号。
 
 续聊会跟随对话最新的模型和推理力度。手动换模型时，面板会显示该模型提供的默认力度。支持加速的模型可选标准速度或 Fast。加速可能增加用量，切换模型或对话后恢复跟随远端。
 

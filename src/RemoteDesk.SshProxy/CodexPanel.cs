@@ -50,6 +50,12 @@ internal static class CodexPanel
             route = ["-F", SshCommandProfiles.ManagedConfigPath, "--", profile.Alias];
             label = profile.Username + "@" + profile.Alias;
         }
+        else if (args is ["--codex-paired", var directId, _] &&
+            Guid.TryParseExact(directId, "N", out var paired) && paired != Guid.Empty)
+        {
+            label = DirectSshTarget.PairedAlias(paired);
+            route = ["-F", SshCommandProfiles.ManagedConfigPath, "--", label];
+        }
         else if (args is ["--codex-direct", var host, var port, var user, _])
         {
             var target = DirectSshTarget.Create(host, port == "-" ? "" : port, user == "-" ? "" : user);
