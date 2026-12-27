@@ -90,7 +90,9 @@ final class AndroidCodexView {
                 if (url.startsWith(ORIGIN)) {
                     String file = url.substring(ORIGIN.length());
                     String mime = switch (file) { case "index.html" -> "text/html"; case "style.css" -> "text/css";
-                        case "app.js", "wire.js", "images.js" -> "application/javascript"; default -> null; };
+                        case "app.js", "wire.js", "images.js", "markdown-it.min.js", "markdown.js",
+                                "prism.min.js", "syntax-worker.js" -> "application/javascript";
+                        default -> null; };
                     if (mime != null) try { return new WebResourceResponse(mime, "utf-8", activity.getAssets().open("codex/" + file)); }
                     catch (IOException ignored) { }
                 }

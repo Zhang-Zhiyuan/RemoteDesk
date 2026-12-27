@@ -40,10 +40,8 @@ function itemContent(item, threadId, turnId) {
     } else if (item.type === 'imageView') {
         add(item,0,item.url,'查看的图片',item.path);
     } else if (item.type === 'agentMessage') {
-        text = (item.text || '').replace(/!\[([^\]\n]{0,256})\]\((data:image\/[^)\s]+)\)/gi, (_, alt, url) => {
-            add({}, images.length, url, alt || '回复图片');
-            return '';
-        });
+        // Markdown image tokens are rendered in place, outside literal code.
+        text = item.text || '';
     } else {
         const parts = item.type === 'mcpToolCall' ? item.result?.content :
             item.type === 'dynamicToolCall' ? item.contentItems :

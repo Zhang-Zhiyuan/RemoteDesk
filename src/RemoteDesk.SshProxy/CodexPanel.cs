@@ -114,7 +114,11 @@ internal static class CodexPanel
             {
                 var asset = path switch { "/" or "/index.html" => ("index.html", "text/html"), "/style.css" => ("style.css", "text/css"),
                     "/app.js" => ("app.js", "application/javascript"), "/wire.js" => ("wire.js", "application/javascript"),
-                    "/images.js" => ("images.js", "application/javascript"), _ => default };
+                    "/images.js" => ("images.js", "application/javascript"),
+                    "/markdown-it.min.js" => ("markdown-it.min.js", "application/javascript"),
+                    "/prism.min.js" => ("prism.min.js", "application/javascript"),
+                    "/syntax-worker.js" => ("syntax-worker.js", "application/javascript"),
+                    "/markdown.js" => ("markdown.js", "application/javascript"), _ => default };
                 if (asset.Item1 == null) { res.StatusCode = 404; return; }
                 res.ContentType = asset.Item2 + "; charset=utf-8";
                 await res.Body.WriteAsync(Asset(asset.Item1), context.RequestAborted);

@@ -1,0 +1,56 @@
+PrismJS 1.30.0 for the RemoteDesk Codex panel
+
+Project: https://prismjs.com/
+npm: https://registry.npmjs.org/prismjs/-/prismjs-1.30.0.tgz
+npm integrity: sha512-DEvV2ZF2r2/63V+tK8hQvrR2ZGn10srHbXviTlcv7Kpzw8jWiNTqbVgjO3IY8RxrrOUF8VPMQQFysYYYv0YZxw==
+Local asset: prism.min.js
+SHA-256: ac9bce7a97ca095475b471bb5681ec18ed2aee20afb6dc88edb5307990dea5de
+
+The following files are copied verbatim from the npm archive, in this order,
+with a line feed between files. Required grammar dependencies were checked
+against components.json. No plugins are included.
+
+  components/prism-core.min.js
+  components/prism-markup.min.js
+  components/prism-css.min.js
+  components/prism-clike.min.js
+  components/prism-javascript.min.js
+  components/prism-typescript.min.js
+  components/prism-json.min.js
+  components/prism-python.min.js
+  components/prism-bash.min.js
+  components/prism-c.min.js
+  components/prism-cpp.min.js
+  components/prism-csharp.min.js
+  components/prism-java.min.js
+  components/prism-go.min.js
+  components/prism-sql.min.js
+  components/prism-diff.min.js
+  components/prism-powershell.min.js
+  components/prism-yaml.min.js
+
+The surrounding RemoteDesk wrapper sets manual and disableWorkerMessageHandler
+before loading Prism. A local window object exposes only these settings to
+the core. The host calls Prism.tokenize directly.
+
+MIT LICENSE
+
+Copyright (c) 2012 Lea Verou
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

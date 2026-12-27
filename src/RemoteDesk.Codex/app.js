@@ -14,7 +14,7 @@ let fullHistoryOnly = false, omitExcludeTurns = false, awaitingTurn = false;
 let release = Promise.resolve(), writerConflict = false;
 let followTimer = 0, followEpoch = 0, joining = null;
 const queuedItems = new Map();
-let paint = 0, queuedChars = 0, listedArchive = null;
+let paint = 0, paintDelay = 0, lastPaint = 0, queuedChars = 0, listedArchive = null;
 function status(text) { el('status').textContent = text; }
 function errorText(e) { return e && e.message || String(e); }
 function replyStatus() {
@@ -111,6 +111,8 @@ function setHeading(thread) {
 function newView(thread, isArchived) {
     stopFollowing();
     resetImages();
+    codeObserver?.disconnect();
+    codeQueue.clear();
     joining = null;
     el('approvals').replaceChildren();
     if (resumed && current && !activeTurn) releaseThread(current.id);
@@ -123,7 +125,8 @@ function newView(thread, isArchived) {
         if (drafts.size > 30) drafts.delete(drafts.keys().next().value);
     }
     ++view; current = thread; archived = isArchived; activeTurn = startedTurn = null; resumed = false;
-    completed.clear(); cancelAnimationFrame(paint); paint = 0; queuedItems.clear(); queuedChars = 0;
+    completed.clear(); cancelAnimationFrame(paint); clearTimeout(paintDelay);
+    paint = paintDelay = lastPaint = 0; queuedItems.clear(); queuedChars = 0;
     threadBusy = thread?.status?.type === 'active'; turnCursor = null; preferencesChanged = false;
     el('threadInfo').open = false; setHeading(thread);
     el('jump').hidden = true;
@@ -281,10 +284,16 @@ function message(id, kind, text, replace = true, parent = el('messages')) {
     if (!body) {
         const row = document.createElement('article'), label = document.createElement('strong');
         row.className = kind === 'userMessage' ? 'user' : 'assistant'; label.textContent = kind === 'userMessage' ? '你' : 'Codex';
-        body = document.createElement('p'); row.append(label, body); parent.append(row); rows.set(id, body);
+        body = document.createElement('div'); body.className = 'markdown';
+        const bar = document.createElement('div'); bar.className = 'messageBar';
+        const copy = copyControl('复制原文', () => body.mdSource);
+        copy.title = '复制 Markdown 原文';
+        bar.append(label, copy); body.copyButton = copy;
+        row.append(bar, body); parent.append(row); rows.set(id, body);
     }
-    if (replace || !body.firstChild) body.textContent = text;
-    else body.firstChild.appendData(text);
+    const source = replace ? text : (body.mdSource || '') + text;
+    body.copyButton.hidden = !source;
+    renderMarkdown(body, source);
     return body;
 }
 function atLatest(box) { return box.scrollHeight - box.scrollTop - box.clientHeight < 70; }
@@ -298,8 +307,9 @@ if (typeof ResizeObserver !== 'undefined') {
     }).observe(el('transcript'));
 }
 function flushItems() {
-    cancelAnimationFrame(paint); paint = 0;
+    cancelAnimationFrame(paint); clearTimeout(paintDelay); paint = paintDelay = 0;
     if (!queuedItems.size) return;
+    lastPaint = Date.now();
     const box = el('transcript'), pinned = atLatest(box);
     for (const [id, item] of queuedItems) message(id, item.kind, item.parts.join(''), item.replace);
     queuedItems.clear(); queuedChars = 0;
@@ -313,7 +323,13 @@ function queueItem(id, kind, text, replace) {
     queuedChars += text.length;
     // Background tabs may suspend animation frames. Bound queued text there too.
     if (queuedChars >= 65536 || queuedItems.size >= 64) flushItems();
-    else if (!paint) paint = requestAnimationFrame(flushItems);
+    else if (!paint && !paintDelay) {
+        // Batch token deltas; item/completed and disconnect always flush synchronously.
+        const interval = (rows.get(id)?.mdSource?.length || 0) > 16384 ? 200 : 75;
+        const delay = lastPaint + interval - Date.now();
+        if (delay > 0) paintDelay = setTimeout(() => { paintDelay = 0; paint = requestAnimationFrame(flushItems); }, delay);
+        else paint = requestAnimationFrame(flushItems);
+    }
 }
 function renderItem(item, parent, turnId) {
     if (!item?.id) return;

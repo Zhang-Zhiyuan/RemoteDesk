@@ -1,5 +1,21 @@
 # Third-party notices
 
+The Codex panel on Windows, Linux and Android includes the offline browser
+build of [markdown-it 15.2.2](https://www.npmjs.com/package/markdown-it/v/15.2.2)
+(MIT), Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin. It includes mdurl,
+uc.micro, linkify-it and punycode.js (MIT) and entities (BSD-2-Clause).
+The source archive, checksums and complete license notices are documented
+in `src/RemoteDesk.Codex/markdown-it.LICENSE.txt`. This file ships as the
+Windows SSH helper resource `RemoteDesk.Codex.markdown-it.LICENSE.txt`,
+Linux `app/codex/markdown-it.LICENSE.txt` and Android
+`assets/codex/markdown-it.LICENSE.txt`.
+
+Code blocks in the same panel use [PrismJS 1.30.0](https://prismjs.com/)
+(MIT), Copyright (c) 2012 Lea Verou. The offline bundle contains Prism
+core and 17 language grammars. The component list, npm archive URL,
+checksums and license are in `src/RemoteDesk.Codex/prism.LICENSE.txt`,
+distributed alongside the Markdown license on all three platforms.
+
 RemoteDesk's optional Windows NIS upscaler includes NVIDIA Image Scaling SDK
 1.0.3 (MIT), Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights
 reserved. Source revision `35e13ba316c98eeecf16f37eae70ce88019911f6`:

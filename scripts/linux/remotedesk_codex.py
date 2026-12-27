@@ -21,7 +21,9 @@ ASSETS = Path(__file__).resolve().with_name("codex")
 if not ASSETS.is_dir():
     ASSETS = Path(__file__).resolve().parents[2] / "src/RemoteDesk.Codex"
 FILES = {"index.html": "text/html", "app.js": "application/javascript", "wire.js": "application/javascript",
-         "images.js": "application/javascript", "style.css": "text/css"}
+         "images.js": "application/javascript", "markdown-it.min.js": "application/javascript",
+         "prism.min.js": "application/javascript", "syntax-worker.js": "application/javascript",
+         "markdown.js": "application/javascript", "style.css": "text/css"}
 METHODS = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
 MAX_FRAME = 8 * 1024 * 1024
 MAX_CONTROL_LINE = 256 * 1024

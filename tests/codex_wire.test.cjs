@@ -49,7 +49,8 @@ function loadPanel(narrow = false) {
     const ctx = vm.createContext({document:{getElementById:element,addEventListener(){}},matchMedia:()=>media,
         window:{RemoteCodex:{ready(){},close(){},send(raw){sent.push(JSON.parse(raw));return true;}}},
         cancelAnimationFrame(){},clearTimeout,setTimeout,atob,queueMicrotask,Option:class {}});
-    vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex/images.js'),'utf8'),ctx);
+    for (const file of ['images.js','markdown-it.min.js','markdown.js'])
+        vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex',file),'utf8'),ctx);
     const app = fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex/app.js'),'utf8');
     vm.runInContext(app,ctx);
     return {ctx, sent, element, media};
@@ -91,7 +92,7 @@ test('image references stay scoped to the actual thread, turn, item and full con
     }
 });
 
-test('generation, tool and markdown images use raster data only, never a file or web URL', () => {
+test('generation and tool images use raster data only, Markdown remains intact for parsing', () => {
     const {ctx} = loadPanel();
     const decode = vm.runInContext('rasterUrl',ctx);
     const result = vm.runInContext('itemContent',ctx);
@@ -101,8 +102,7 @@ test('generation, tool and markdown images use raster data only, never a file or
         {type:'imageGeneration',result:raw},
         {type:'mcpToolCall',result:{content:[{type:'image',data:raw}]}},
         {type:'dynamicToolCall',contentItems:[{type:'inputImage',imageUrl:url}]},
-        {type:'functionCallOutput',output:[{type:'input_image',image_url:url}]},
-        {type:'agentMessage',text:'![preview]('+url+')'}
+        {type:'functionCallOutput',output:[{type:'input_image',image_url:url}]}
     ]) {
         const shown = result(item,'thread','turn');
         assert.equal(shown.images[0].url,url);
@@ -111,6 +111,8 @@ test('generation, tool and markdown images use raster data only, never a file or
     for (const value of ['UklGR','https://example.com/1.png','data:image/svg+xml;base64,PHN2Zy8+','file:///example.png','javascript:bad()'])
         assert.equal(decode(value),'');
     assert.equal(result({type:'imageView',path:'C:\\QA\\shot.png'}).images[0].file,'shot.png');
+    const text = '![preview]('+url+')';
+    assert.equal(result({type:'agentMessage',text}).text,text);
 });
 
 test('legacy image parameter rejection retries read only and remembers the fallback', async () => {
