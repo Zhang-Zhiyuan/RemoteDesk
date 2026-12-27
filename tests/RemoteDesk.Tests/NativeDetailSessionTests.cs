@@ -306,7 +306,12 @@ public sealed class NativeDetailSessionTests
         object gate = typeof(NativeDetailViewerSession).GetField("_cacheGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(receiver)!;
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        Task holder = Task.Run(() => { lock (gate) { entered.Set(); release.Wait(TimeSpan.FromSeconds(5)); } });
+        // Don't compete for pool workers with the decoder that is deliberately
+        // blocked by this test. The deadline measures lock contention.
+        Task holder = Task.Factory.StartNew(() =>
+        {
+            lock (gate) { entered.Set(); Assert.True(release.Wait(TimeSpan.FromSeconds(5))); }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
         Task? action = null;
         try
@@ -314,12 +319,12 @@ public sealed class NativeDetailSessionTests
             byte[] chunk = DetailTransfer.Encode(Manifest(), 0, TileBytes()).Chunk(0);
             for (int i = 0; i < NativeDetailViewerSession.MaximumQueuedChunks; i++) Assert.True(receiver.TryQueueChunk(chunk));
             Assert.False(receiver.TryQueueChunk(chunk));
-            action = Task.Run(() =>
+            action = Task.Factory.StartNew(() =>
             {
                 Assert.Null(receiver.TryPresent(Identity(), 100, Budget));
                 receiver.Invalidate();
                 Assert.False(receiver.IsEnabled);
-            });
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             Assert.Same(action, await Task.WhenAny(action, Task.Delay(1000)));
         }
         finally { release.Set(); await holder; if (action is not null) await action; }
