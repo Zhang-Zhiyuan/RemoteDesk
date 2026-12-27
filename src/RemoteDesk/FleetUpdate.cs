@@ -44,6 +44,7 @@ internal sealed record FleetStatus(
         "verify" => "正在校验",
         "install" => "安装中 · 等待重新上线",
         "approval" => "等待本机确认安装",
+        "capacity" => "中继下载繁忙 · 等待自动重试",
         "network" => "下载中断 · 稍后重试",
         "invalid" => "签名或更新包校验失败",
         "retry" => "上次安装未完成 · 等待重试",
@@ -51,6 +52,12 @@ internal sealed record FleetStatus(
         "failed" => "更新失败 · 请检查设备日志",
         _ => "中继未提供更新状态"
     };
+}
+
+internal sealed class FleetDownloadBusyException : IOException
+{
+    // Stagger retries when the same release was offered to several desktops.
+    internal int RetrySeconds { get; } = Random.Shared.Next(15, 31);
 }
 
 internal sealed record FleetUpdate(Version Version, string Build, long Size, string Sha256)
@@ -91,6 +98,18 @@ internal sealed record FleetUpdate(Version Version, string Build, long Size, str
         return new(memory.ToArray());
     }
 
+    internal static void EnsureDownloadReady(JsonElement response)
+    {
+        // Earlier servers only sent this exact error text when all download slots were full.
+        if (response.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False &&
+            (response.TryGetProperty("code", out var code)
+                ? code.ValueKind == JsonValueKind.String && code.ValueEquals("update-busy")
+                : response.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String &&
+                  error.ValueEquals("更新下载繁忙，请稍后重试。")))
+            throw new FleetDownloadBusyException();
+        RelayTls.EnsureSuccess(response);
+    }
+
     internal async Task DownloadAsync(RelayConnectionOptions options, string path, CancellationToken token,
         Action<int>? progress = null)
     {
@@ -101,7 +120,7 @@ internal sealed record FleetUpdate(Version Version, string Build, long Size, str
             await RelayTls.WriteJsonAsync(stream, new { version = 1, role = "update-package", token = options.AccessToken,
                 updatePlatform = Platform, sha256 = Sha256 }, token).ConfigureAwait(false);
             using var response = await RelayTls.ReadJsonAsync(stream, token).ConfigureAwait(false);
-            RelayTls.EnsureSuccess(response.RootElement);
+            EnsureDownloadReady(response.RootElement);
             if (response.RootElement.GetProperty("size").GetInt64() != Size) throw new InvalidDataException("更新大小有误。");
             await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

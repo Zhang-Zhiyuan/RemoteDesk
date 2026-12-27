@@ -192,19 +192,23 @@ def track(line, request):
                 params = msg["params"]
                 thread, turn = params["threadId"], params["turn"]["id"]
                 if method == "turn/started":
-                    for start, target in pending.items():
-                        if thread == target:
-                            active[start] = (thread, turn)
-                            del pending[start]
-                            break
+                    # A notification has no request id. An earlier turn on
+                    # this thread may finish before our actual start reply.
+                    pair = (thread, turn)
+                    if pair not in completed and pair not in active.values():
+                        for start, target in pending.items():
+                            if thread == target and start not in active:
+                                active[start] = pair
+                                break
                 else:
                     for start, pair in list(active.items()):
                         if pair == (thread, turn):
                             del active[start]
-                    if thread in pending.values():
+                    if thread in pending.values() and len(completed) < 64:
                         completed.add((thread, turn))
-            elif method is None and (key in pending or key in active):
-                thread = pending.pop(key) if key in pending else active.pop(key)[0]
+            elif method is None and key in pending:
+                thread = pending.pop(key)
+                active.pop(key, None)
                 turn = (msg.get("result") or {}).get("turn") or {}
                 pair = (thread, turn.get("id"))
                 if turn.get("status") == "inProgress" and pair[1] and pair not in completed:

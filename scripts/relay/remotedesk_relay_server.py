@@ -30,7 +30,7 @@ from typing import Optional
 from pathlib import Path
 
 
-RELAY_RELEASE_VERSION = "1.0.102"
+RELAY_RELEASE_VERSION = "1.0.103"
 # Capture once when this process loads, not when an installer replaces the file.
 RELAY_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -122,7 +122,7 @@ class UpdateChannel:
             return
         slot = self.small_slot if self.slots.locked() and ticket["size"] <= 1024 * 1024 else self.slots
         if slot.locked():
-            await write_error(writer, "更新下载繁忙，请稍后重试。")
+            await write_json(writer, {"ok": False, "code": "update-busy", "error": "更新下载繁忙，请稍后重试。"})
             return
         async with slot:
             path = self.directory / (ticket["sha256"] + ".bin")
@@ -256,7 +256,7 @@ def normalize_address_report(message):
 # Reports are transient diagnostics on the authenticated control connection.
 # Never forward host-supplied text, paths or the update ticket to the directory.
 UPDATE_STAGES = frozenset(("viewing", "hosting", "ssh", "disabled", "busy", "download",
-                           "verify", "install", "approval", "network", "invalid", "retry",
+                           "verify", "install", "approval", "capacity", "network", "invalid", "retry",
                            "failed", "unsupported", "space"))
 
 
@@ -295,6 +295,12 @@ class HostConnection:
     app_version: str = ""
     wsl_targets: dict = field(default_factory=dict)
     update_report: Optional[dict] = None
+    notice_version: str = ""
+    notice_until: float = 0.0
+    notice_delivered: bool = False
+
+    def online(self, now):
+        return not self.writer.is_closing() and now - self.last_seen < HOST_IDLE_TIMEOUT_SECONDS
 
     def update_status(self, tickets):
         if not self.update_platform:
@@ -345,8 +351,7 @@ class RelayServer:
         self.cert_file = config["cert_file"]
         self.key_file = config["key_file"]
         self.updates = UpdateChannel(Path(self.cert_file).parent / "updates")
-        self.next_update_check = 0.0
-        self.last_notified = 0
+        self.update_check_lock = asyncio.Lock()
         self.tcp_congestion_control = validate_congestion_control(config.get("tcp_congestion_control", ""))
         self.hosts: dict[str, HostConnection] = {}
         self.pending: dict[str, PendingSession] = {}
@@ -441,19 +446,7 @@ class RelayServer:
                                           "versions": {platform: published["version"]} if published else {},
                                           **self.updates.offer(hello)})
             elif role == "update-check":
-                if time.monotonic() >= self.next_update_check:
-                    self.next_update_check = time.monotonic() + 5
-                    self.updates.refresh(force=True)
-                    notices = []
-                    for active in tuple(self.hosts.values()):
-                        offered = self.updates.offer({"updatePlatform": active.update_platform, "appVersion": active.app_version})
-                        if offered:
-                            notices.append(asyncio.wait_for(self._write_host(active, {"type": "update", **offered}), 2))
-                    results = await asyncio.gather(*notices, return_exceptions=True)
-                    self.last_notified = sum(not isinstance(item, BaseException) for item in results)
-                await write_json(writer, {"ok": True, "online": len(self.hosts),
-                                          "notified": self.last_notified,
-                                          "versions": {key: value["version"] for key, value in self.updates.tickets.items()}})
+                await write_json(writer, await self.notify_updates())
             elif role == "rename-device":
                 await self.handle_rename_device(writer, hello)
             elif role == "viewer":
@@ -515,9 +508,11 @@ class RelayServer:
         limit = hello.get("sshSessionLimit")
         if type(limit) is int and limit > 0:
             host.ssh_session_limit = min(limit, MAX_SSH_SESSIONS_PER_HOST)
-        if isinstance(hello.get("updatePlatform"), str) and hello["updatePlatform"] in UPDATE_PLATFORMS and update_version(hello.get("appVersion")):
-            host.update_platform, host.app_version = hello["updatePlatform"], hello["appVersion"]
-            host.update_report = update_report(hello)
+        if update_version(hello.get("appVersion")):
+            host.app_version = hello["appVersion"]
+            if isinstance(hello.get("updatePlatform"), str) and hello["updatePlatform"] in UPDATE_PLATFORMS:
+                host.update_platform = hello["updatePlatform"]
+                host.update_report = update_report(hello)
 
         old_host = None
         async with self.state_lock:
@@ -559,6 +554,34 @@ class RelayServer:
                         )
                     if not item.completed.done():
                         item.completed.set_result(None)
+
+    async def notify_updates(self):
+        # Overlapping checks must see the completed write result, not an old
+        # global count. Only throttle the same release on the same connection.
+        async with self.update_check_lock:
+            self.updates.refresh(force=True)
+            now = time.monotonic()
+            hosts = [host for host in self.hosts.values() if host.online(now)]
+            versions = {key: ticket["version"] for key, ticket in self.updates.tickets.items()}
+            notified = 0
+            pending = []
+            for host in hosts:
+                offer = self.updates.offer({"updatePlatform": host.update_platform, "appVersion": host.app_version})
+                if not offer:
+                    continue
+                version = offer["update"]["version"]
+                if host.notice_version == version and now < host.notice_until:
+                    notified += host.notice_delivered
+                else:
+                    pending.append((host, version, {"type": "update", **offer}))
+            results = await asyncio.gather(*(asyncio.wait_for(self._write_host(host, message), 2)
+                                             for host, _, message in pending), return_exceptions=True)
+            for (host, version, _), result in zip(pending, results):
+                host.notice_version = version
+                host.notice_until = now + 5
+                host.notice_delivered = not isinstance(result, BaseException)
+                notified += host.notice_delivered
+            return {"ok": True, "online": len(hosts), "notified": notified, "versions": versions}
 
     async def handle_directory(self, writer: asyncio.StreamWriter, request=None) -> None:
         request = request or {}
@@ -603,8 +626,7 @@ class RelayServer:
                                           if host.address_reported_at is not None else None),
                 }
                 for host in self.hosts.values()
-                if not host.writer.is_closing()
-                and now - host.last_seen < HOST_IDLE_TIMEOUT_SECONDS
+                if host.online(now)
             ]
         devices.sort(key=lambda item: (item["machineName"].casefold(), item["deviceId"]))
         if paged:
@@ -670,8 +692,7 @@ class RelayServer:
                 host = next((h for h in self.hosts.values() if device_id in h.wsl_targets), None)
                 if host is not None:
                     ssh_target, device_id = device_id, host.device_id
-            if (host is None or host.writer.is_closing()
-                    or time.monotonic() - host.last_seen >= HOST_IDLE_TIMEOUT_SECONDS):
+            if host is None or not host.online(time.monotonic()):
                 raise ValueError("目标设备不在线。")
             if service not in host.services:
                 raise ValueError("目标未开启 SSH 中继或版本不支持。" if service == "ssh" else "目标未开启远程桌面。")
@@ -790,9 +811,15 @@ async def read_json(reader: asyncio.StreamReader) -> dict:
 
 
 async def write_json(writer: asyncio.StreamWriter, value: dict) -> None:
-    payload = json.dumps(
-        value, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
+    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > MAX_HANDSHAKE_BYTES and "nextOffset" in value and "devices" in value:
+        # Clients require a fixed page stride. Drop only optional metadata on
+        # oversized pages, keeping every route, name and update status intact.
+        for device in value["devices"]:
+            device.pop("addressAgeSeconds", None)
+            if device.get("originalMachineName") == device.get("machineName"):
+                device.pop("originalMachineName", None)
+        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if not payload or len(payload) > MAX_HANDSHAKE_BYTES:
         raise ValueError("握手响应大小无效")
     writer.write(len(payload).to_bytes(4, "big") + payload)

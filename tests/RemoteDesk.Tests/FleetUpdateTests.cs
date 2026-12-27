@@ -26,6 +26,22 @@ public sealed class FleetUpdateTests
     }
 
     [Fact]
+    public void OnlyAnExplicitDownloadLimitTriggersTheShortRetry()
+    {
+        const string busy = "更新下载繁忙，请稍后重试。";
+        void Check(object reply) => FleetUpdate.EnsureDownloadReady(JsonSerializer.SerializeToElement(reply));
+        var limited = Assert.Throws<FleetDownloadBusyException>(() => Check(new { ok = false, code = "update-busy" }));
+        Assert.InRange(limited.RetrySeconds, 15, 30);
+        Assert.Throws<FleetDownloadBusyException>(() => Check(new { ok = false, error = busy }));
+        Assert.Throws<RelayProtocolException>(() => Check(new { ok = false, error = busy, code = "different" }));
+        Assert.Throws<RelayProtocolException>(() => Check(new { ok = false, error = busy + "稍后" }));
+        Assert.Throws<RelayProtocolException>(() => Check(new { error = busy }));
+        Assert.Throws<RelayAccessDeniedException>(() => Check(new { ok = false, error = "中继访问密钥错误。" }));
+        Check(new { ok = true, code = "update-busy" });
+        Assert.Equal("中继下载繁忙 · 等待自动重试", new FleetStatus("capacity", "1.0.102").Display);
+    }
+
+    [Fact]
     public void OnlyTheSignedWindowsPackageCanBeScheduled()
     {
         using var key = RSA.Create(2048);

@@ -7,7 +7,8 @@ let sequence = 0, view = 0, directory = 0, current = null, threadCursor = null, 
 let connected = false, loading = false, sending = false, activeTurn = null, resumed = false;
 let startedTurn = null;
 let readFailed = false, observedTurn = null;
-let threadBusy = false, archived = false, preferencesChanged = false, requestInFlight = false;
+let threadBusy = false, archived = false, preferencesChanged = false;
+const interrupts = new Map();
 let speed = '', speedModel = '';
 let transport, closeTransport, closed = false, privateStdio = false;
 let connectionEpoch = 0, reconnecting = false, initializedOnce = false;
@@ -63,7 +64,10 @@ function finishTask(task, result) {
     if (!task || task.done) return;
     task.done = result || 'unknown';
     task.approvals.clear();
-    if (task.live && !closed && connected) releaseThread(task.thread.id);
+    // While turn/start is pending, an earlier turn on this same thread can
+    // finish first. Let the submitter release only after its reply arrives.
+    if (task.live && !closed && connected && !(awaitingTurn && current?.id === task.thread.id))
+        releaseThread(task.thread.id);
     task.live = false;
     if (task.thread.id === current?.id && !loading) tasks.delete(task.thread.id);
     // Bound unread completed cards even during a long session.
@@ -76,6 +80,9 @@ function backgroundEvent(task, method, p) {
     if (method === 'thread/name/updated') task.thread.name = p.threadName;
     else if (method === 'thread/status/changed') task.thread.status = p.status;
     else if (method === 'turn/completed' && task.turnId === p.turn?.id) {
+        // The history reader can lag the final notification. Keep the final
+        // text with its turn, even if the stream sent only partial deltas.
+        for (const item of p.turn.items || []) cacheOutput(task,'item/completed',{item});
         finishTask(task, p.turn.status); return;
     } else return;
     renderTasks();
@@ -106,7 +113,8 @@ function restoreTask(task, last) {
     const box = el('transcript'), pinned = atLatest(box);
     for (const [id,text] of task.output) {
         const history = rows.get(id)?.mdSource || '';
-        if (text && (!history || (show && text.length > history.length && text.startsWith(history))))
+        const sameTurn = last?.id === task.turnId;
+        if (text && (!history || ((show || sameTurn) && text.length > history.length && text.startsWith(history))))
             message(id,'agentMessage',text,true,el('messages'));
     }
     if (pinned) box.scrollTop = box.scrollHeight;
@@ -167,9 +175,10 @@ function controls() {
     el('retryRead').textContent = checkSend ? '核对发送结果' : '重新加载';
     const noInput = attachments.busy || (!el('prompt').value.trim() && !attachments.count);
     el('send').disabled = blocked || !connected || loading || sending || joining !== null || threadBusy || archived || noInput;
-    el('stop').hidden = !stoppableTurn() || !connected;
+    const interruptible = stoppableTurn();
+    el('stop').hidden = !interruptible || !connected;
     el('send').hidden = !el('stop').hidden;
-    el('stop').disabled = sending || requestInFlight || el('stop').hidden;
+    el('stop').disabled = sending || el('stop').hidden || interrupts.get(current?.id) === interruptible;
     el('reviewRequest').hidden = blocked || !connected || archived || resumed || !current?.status?.activeFlags?.includes('waitingOnApproval');
     el('reviewRequest').disabled = loading || sending || joining !== null;
     el('model').disabled = el('effort').disabled = el('speed').disabled = loading || sending || threadBusy || archived || !connected;
@@ -285,7 +294,6 @@ function newView(thread, isArchived) {
     drafts.delete(old);
     if (el('prompt').value || attachments.count || preferencesChanged || (!old && el('cwd').value)) {
         drafts.set(old,{text:el('prompt').value,files:attachments.snapshot(),cwd:el('cwd').value,model:el('model').value,effort:el('effort').value,changed:preferencesChanged});
-        if (drafts.size > 30) drafts.delete(drafts.keys().next().value);
     }
     ++view; current = thread; archived = isArchived; activeTurn = startedTurn = null; resumed = false;
     completed.clear(); cancelAnimationFrame(paint); clearTimeout(paintDelay);
@@ -300,7 +308,12 @@ function newView(thread, isArchived) {
         button.updateNote();
     }
     if (mobile.matches) showHistory(false);
-    const draft = drafts.get(thread?.id || '');
+    // The composer owns the visible draft. Leaving a second copy here would
+    // restore a submitted draft if a fork or new chat disconnects mid-send.
+    const destination = thread?.id || '';
+    const draft = drafts.get(destination);
+    drafts.delete(destination);
+    if (drafts.size > 30) drafts.delete(drafts.keys().next().value);
     attachments.restore(draft?.files);
     if (draft) {
         el('prompt').value = draft.text; el('cwd').value = draft.cwd;
@@ -627,11 +640,13 @@ async function openThread(t, isArchived, recovering = false) {
             if (checked && !threadBusy) releaseThread(thread.id);
             const task = tasks.get(thread.id);
             if (task) restoreTask(task,last);
+            const terminal = task?.done && task.turnId === last?.id && last.status === 'inProgress'
+                ? {status:task.done} : last;
             updateCurrentNote();
             status(isArchived ? '已归档 · 可查看历史' :
                 unconfirmed.has(thread.id) ? '已恢复连接。请先核对发送结果。' :
                 task?.approvals.size ? '远端正在等待操作确认。' : activeTurn ? replyStatus() : threadBusy ? observingStatus() :
-                checked ? '已刷新。请核对最后一条消息，再决定是否重发。' : lastTurnStatus(last));
+                checked ? '已刷新。请核对最后一条消息，再决定是否重发。' : lastTurnStatus(terminal));
             if (threadBusy && !isArchived && !activeTurn) followThread(thread.id, generation);
         }
     } catch (e) {
@@ -823,6 +838,8 @@ async function sendTurn(fork = false) {
             activeTurn = startedTurn = result.turn.id; threadBusy = true;
             trackTurn(current,startedTurn);
             status(replyStatus());
+        } else if (result.turn && resumed && !activeTurn) {
+            releaseThread(current.id);
         }
         rememberCurrent();
     } catch (e) {
@@ -918,7 +935,7 @@ function receive(msg) {
     }
     else if (msg.method === 'turn/completed') {
         if (completed.has(p.turn.id) || (activeTurn && activeTurn !== p.turn.id)) return;
-        if (awaitingTurn) observedTurn = p.turn;
+        if (awaitingTurn && observedTurn?.id === p.turn.id) observedTurn = p.turn;
         completed.add(p.turn.id);
         if (completed.size > 64) completed.delete(completed.values().next().value);
         activeTurn = startedTurn = null; threadBusy = false;
@@ -930,7 +947,7 @@ function receive(msg) {
         updateJump();
         el('approvals').replaceChildren();
         if (task?.turnId === p.turn.id) finishTask(task,p.turn.status);
-        if (resumed) releaseThread(p.threadId);
+        if (resumed && !awaitingTurn) releaseThread(p.threadId);
         status(p.turn.status === 'interrupted' ? '已停止生成' : lastTurnStatus(p.turn));
     } else if (msg.method === 'thread/status/changed') {
         current.status = p.status;
@@ -973,7 +990,8 @@ function beginReconnect(attempt, maxAttempts) {
     activeTurn = startedTurn = observedTurn = joining = null;
     release = Promise.resolve();
     reconnecting = true;
-    connected = loading = sending = awaitingTurn = requestInFlight = resumed = false;
+    interrupts.clear();
+    connected = loading = sending = awaitingTurn = resumed = false;
     el('approvals').replaceChildren();
     for (const id of ['refresh','archived','older','moreThreads']) el(id).disabled = true;
     for (const button of el('threads').children) button.disabled = true;
@@ -1072,11 +1090,17 @@ el('reviewRequest').onclick = async () => {
 el('stop').onclick = async () => {
     const turnId = stoppableTurn();
     if (!current || !turnId || el('stop').disabled) return;
-    const generation = view, epoch = connectionEpoch;
-    requestInFlight = true; controls(); status('正在停止生成…');
-    try { await rpc('turn/interrupt',{threadId:current.id,turnId}); }
-    catch(e) { if (generation === view && !closed) status(errorText(e)); }
-    finally { if (epoch === connectionEpoch) { requestInFlight=false; controls(); } }
+    const threadId = current.id, epoch = connectionEpoch;
+    interrupts.set(threadId,turnId); controls(); status('正在停止生成…');
+    try { await rpc('turn/interrupt',{threadId,turnId}); }
+    catch(e) {
+        if (!closed && epoch === connectionEpoch && current?.id === threadId && stoppableTurn() === turnId)
+            status(errorText(e));
+    } finally {
+        if (epoch === connectionEpoch && interrupts.get(threadId) === turnId) {
+            interrupts.delete(threadId); controls();
+        }
+    }
 };
 el('disconnect').onclick = async () => {
     const warning = leaveWarning();

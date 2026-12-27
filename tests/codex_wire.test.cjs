@@ -889,3 +889,110 @@ test('image-only drafts stay in their own conversation and are cleared only on a
     assert.equal(run("calls.find(([m])=>m==='turn/start')[1].input[0].type"),'image');
     assert.equal(run('attachments.count'),0);
 });
+
+test('a delayed interrupt only disables the stop button for the requested turn', async () => {
+    const {run,element}=multitaskPanel();
+    await run("start('a')");
+    run(`
+        let acknowledge;
+        const normal = rpc;
+        rpc = (method,p) => method === 'turn/interrupt' && p.threadId === 'a'
+            ? new Promise(resolve => {acknowledge = resolve;}) : normal(method,p);
+        const stopping = el('stop').onclick();
+    `);
+    assert.equal(element('stop').disabled,true);
+    await run("start('b')");
+    assert.equal(element('stop').disabled,false);
+    await run("el('stop').onclick()");
+    assert.equal(run("calls.find(([m])=>m==='turn/interrupt')[1].turnId"),'turn-b');
+    await run("openThread({id:'a'},false)");
+    assert.equal(element('stop').disabled,true);
+    await run('acknowledge({}); stopping');
+    assert.equal(element('stop').disabled,false);
+});
+
+test('completion before the start response cannot unsubscribe an unrelated pending turn', async () => {
+    for (const earlier of ['old','turn-a']) {
+        const {run,ctx,element}=multitaskPanel();
+        ctx.earlier = earlier;
+        await run(`
+            const normal = rpc;
+            rpc = (method,p) => {
+                if (method === 'turn/start') {
+                    receive({method:'turn/started',params:{threadId:'a',turn:{id:earlier,status:'inProgress'}}});
+                    receive({method:'turn/completed',params:{threadId:'a',turn:{id:earlier,status:'completed'}}});
+                }
+                return normal(method,p);
+            };
+            start('a')
+        `);
+        if (earlier !== 'turn-a') {
+            assert.equal(run("calls.filter(([m])=>m==='thread/unsubscribe').length"),0);
+            assert.equal(run("resumed"),true);
+            run("finish('a')");
+        }
+        assert.equal(run("calls.filter(([m])=>m==='thread/unsubscribe').length"),1);
+        assert.equal(run("tasks.size"),0);
+        assert.equal(element('stop').hidden,true);
+    }
+});
+
+test('dropping the connection during a new or forked turn never resurrects its old image draft', async () => {
+    for (const fork of [false,true]) for (const started of [true,false]) {
+        const {run,ctx,type,element}=multitaskPanel();
+        ctx.fork = fork;
+        ctx.started = started;
+        run(`
+            const origin = fork ? {id:'original',status:{type:'active'}} : null;
+            newView(origin,false);
+            attachments.restore([{url:'data:image/png;base64,AA==',width:1,height:1}]);
+        `);
+        type('picture');
+        run("newView({id:'other'},false); newView(origin,false)");
+        assert.equal(element('prompt').value,'picture');
+        assert.equal(run('attachments.count'),1);
+        await run(`
+            const normal = rpc;
+            rpc = async (method,p) => {
+                if (method !== 'turn/start') return normal(method,p);
+                if (started) receive({method:'turn/started',params:{threadId:'created',turn:{id:'t',status:'inProgress'}}});
+                beginReconnect(1,4);
+                throw Error('closed');
+            };
+            sendTurn(fork)
+        `);
+        assert.equal(run("current.id"),'created');
+        assert.equal(run('attachments.count'),started ? 0 : 1);
+        assert.equal(run('unconfirmed.has(current.id)'),!started);
+        run('connected=true; newView(origin,false)');
+        assert.equal(element('prompt').value,'');
+        assert.equal(run('attachments.count'),0);
+        run("newView({id:'created'},false); clearTimeout(detachedTimer)");
+        assert.equal(element('prompt').value,started ? '' : 'picture');
+        assert.equal(run('attachments.count'),started ? 0 : 1);
+    }
+});
+
+test('a background completion supplies the final text even when the history page still has only a prefix', async () => {
+    const {run,element}=multitaskPanel();
+    await run("start('a')");
+    await run("start('b')");
+    await run(`
+        const finalItem = {type:'agentMessage',id:'a1',text:'long final answer'};
+        receive({method:'item/agentMessage/delta',params:{threadId:'a',turnId:'turn-a',itemId:'a1',delta:'long'}});
+        receive({method:'turn/completed',params:{threadId:'a',turn:{id:'turn-a',status:'completed',items:[finalItem]}}});
+        const normal = rpc;
+        rpc = async (method,p) => method === 'thread/turns/list'
+            ? {data:[{id:'turn-a',status:'inProgress',items:[{...finalItem,text:'long'}]}]} : normal(method,p);
+        message = (id,kind,text) => {
+            const row = {mdSource:text};
+            rows.set(id,row);
+            return row;
+        };
+        openThread({id:'a'},false)
+    `);
+    assert.equal(run("rows.get('a1').mdSource"),'long final answer');
+    assert.match(element('status').textContent,/已完成/);
+    assert.equal(run("tasks.has('a')"),false);
+    assert.equal(run("tasks.get('b').turnId"),'turn-b');
+});

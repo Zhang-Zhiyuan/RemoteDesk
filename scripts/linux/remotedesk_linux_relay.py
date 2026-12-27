@@ -805,6 +805,7 @@ def update_columns(item):
         "unsupported": "当前安装方式不支持自动更新", "disabled": "自动更新已关闭", "viewing": "已暂缓 · 正在控制其他设备",
         "hosting": "已暂缓 · 正在被控", "ssh": "已暂缓 · SSH 会话中", "busy": "已暂缓 · 设备忙碌",
         "download": "下载中", "verify": "正在校验", "install": "安装中 · 等待重新上线",
+        "capacity": "中继下载繁忙 · 等待自动重试",
         "approval": "等待本机确认安装", "network": "下载中断 · 稍后重试", "invalid": "签名或更新包校验失败",
         "retry": "上次安装未完成 · 等待重试", "space": "存储空间不足", "failed": "更新失败 · 请检查设备日志",
     }

@@ -140,6 +140,7 @@ public final class AndroidFleetUpdate extends BroadcastReceiver {
             case "verify" -> "正在校验";
             case "install" -> "安装中 · 等待重新上线";
             case "approval" -> "等待本机确认安装";
+            case "capacity" -> "中继下载繁忙 · 等待自动重试";
             case "network" -> "下载中断 · 稍后重试";
             case "invalid" -> "签名或更新包校验失败";
             case "retry" -> "上次安装未完成 · 等待重试";

@@ -121,24 +121,26 @@ class StdioTurns:
                 if not isinstance(turn, str) or not turn:
                     return
                 if method == "turn/started":
-                    key = next((key for key, target in self.pending.items() if target == thread), None)
-                    if key is not None:
-                        self.active[key] = (thread, turn)
-                        del self.pending[key]
+                    # A thread notification is provisional. Keep the request
+                    # until its own reply identifies which turn was submitted.
+                    pair = (thread, turn)
+                    if pair not in self.completed and pair not in self.active.values():
+                        for key, target in self.pending.items():
+                            if target == thread and key not in self.active:
+                                self.active[key] = pair
+                                break
                 else:
                     for key, pair in list(self.active.items()):
                         if pair == (thread, turn):
                             del self.active[key]
-                    if thread in self.pending.values():
+                    if thread in self.pending.values() and len(self.completed) < 64:
                         self.completed.add((thread, turn))
             elif "method" not in msg and "id" in msg:
                 key = msg["id"]
-                if key in self.pending:
-                    thread = self.pending.pop(key)
-                elif key in self.active:
-                    thread, _ = self.active.pop(key)
-                else:
+                if key not in self.pending:
                     return
+                thread = self.pending.pop(key)
+                self.active.pop(key, None)
                 turn = (msg.get("result") or {}).get("turn") or {}
                 if turn.get("status") == "inProgress" and turn.get("id") and (thread, turn["id"]) not in self.completed:
                     self.active[key] = (thread, turn["id"])

@@ -81,8 +81,14 @@ internal sealed class CodexTurnLifetime
                         {
                             if (!state.Completed.Contains(key.GetString()!)) state.Turn ??= key.GetString();
                         }
-                        else if (state.Turn != null && key.ValueEquals(state.Turn)) submissions.Remove(seq);
-                        else if (state.Pending && state.Completed.Count < 64) state.Completed.Add(key.GetString()!);
+                        else if (state.Pending)
+                        {
+                            // A notification identifies the thread, not our RPC.
+                            // A previous turn can start and finish before our reply.
+                            if (key.ValueEquals(state.Turn)) state.Turn = null;
+                            if (state.Completed.Count < 64) state.Completed.Add(key.GetString()!);
+                        }
+                        else if (key.ValueEquals(state.Turn)) submissions.Remove(seq);
                     }
                 }
                 else if (msg.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number &&

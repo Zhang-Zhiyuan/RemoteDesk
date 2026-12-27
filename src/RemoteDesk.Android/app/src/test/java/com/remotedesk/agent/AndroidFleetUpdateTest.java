@@ -20,6 +20,8 @@ public final class AndroidFleetUpdateTest {
         assertTrue(AndroidFleetUpdate.describeDevice(device).endsWith("下载中"));
         info.put("stage", "viewing");
         assertTrue(AndroidFleetUpdate.describeDevice(device).endsWith("正在控制其他设备"));
+        info.put("stage", "capacity");
+        assertTrue(AndroidFleetUpdate.describeDevice(device).endsWith("中继下载繁忙 · 等待自动重试"));
         info.put("stage", "untrusted").put("target", "unknown");
         assertEquals("当前 1.0.101\n中继未提供更新状态", AndroidFleetUpdate.describeDevice(device));
     }

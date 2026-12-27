@@ -111,6 +111,62 @@ class RelayServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("serverVersion", response)
         self.assertNotIn("serverSourceSha256", response)
 
+    async def test_update_directory_keeps_valid_versions_for_unsupported_installations(self):
+        # Android debug builds send their version but deliberately opt out of offers.
+        for version in ("1.0.102", "bad value"):
+            await self.register_host(str(uuid.uuid4()), machineName=version, appVersion=version, updatePlatform="")
+        reader, writer = await self.connect()
+        await write_json(writer, dict(version=1, role="directory", pageSize=16, updateStatus=True, token=TOKEN))
+        devices = (await read_json(reader))["devices"]
+        self.assertEqual(["1.0.102", ""], [d["appVersion"] for d in devices])
+        self.assertEqual([{"stage": "unsupported"}] * 2, [d["updateStatus"] for d in devices])
+
+    async def check_updates(self):
+        reader, writer = await self.connect()
+        await write_json(writer, dict(version=1, role="update-check", token=TOKEN))
+        return await asyncio.wait_for(read_json(reader), 5)
+
+    async def test_concurrent_update_checks_share_the_completed_notice(self):
+        reader, _ = await self.register_host(str(uuid.uuid4()), updatePlatform="win-x64", appVersion="1.0.100")
+        ticket = {"version": "1.0.101"}
+        original = self.relay._write_host
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_write(host, value):
+            started.set()
+            await resume.wait()
+            await original(host, value)
+
+        with mock.patch.object(self.relay.updates, "refresh"), \
+             mock.patch.dict(self.relay.updates.tickets, {"win-x64": ticket}), \
+             mock.patch.object(self.relay, "_write_host", side_effect=slow_write) as send:
+            first = asyncio.create_task(self.check_updates())
+            await asyncio.wait_for(started.wait(), 3)
+            second = asyncio.create_task(self.check_updates())
+            # Give the second client a chance to observe an in-flight write.
+            await asyncio.wait([second], timeout=.1)
+            resume.set()
+            replies = await asyncio.gather(first, second)
+            self.assertEqual([1, 1], [reply["notified"] for reply in replies])
+            self.assertEqual(1, send.await_count)
+            self.assertEqual(ticket, (await read_json(reader))["update"])
+
+    async def test_notification_throttle_tracks_current_connection_and_release(self):
+        device_id = str(uuid.uuid4())
+        await self.register_host(device_id, updatePlatform="win-x64", appVersion="1.0.100")
+        with mock.patch.object(self.relay.updates, "refresh"), \
+             mock.patch.dict(self.relay.updates.tickets, {"win-x64": {"version": "1.0.101"}}):
+            self.assertEqual(1, (await self.check_updates())["notified"])
+            reader, _ = await self.register_host(device_id, updatePlatform="win-x64", appVersion="1.0.101")
+            self.assertEqual(0, (await self.check_updates())["notified"])
+            self.relay.updates.tickets["win-x64"] = {"version": "1.0.102"}
+            reply = await self.check_updates()
+            self.assertEqual(1, reply["notified"])
+            self.assertEqual("1.0.102", (await asyncio.wait_for(read_json(reader), 3))["update"]["version"])
+            self.relay.hosts[device_id].last_seen -= relay.HOST_IDLE_TIMEOUT_SECONDS + 1
+            reply = await self.check_updates()
+            self.assertEqual((0, 0), (reply["online"], reply["notified"]))
+
     async def test_multichunk_update_download_without_asyncio_to_thread(self):
         # The relay installer accepts Python 3.8, which lacks asyncio.to_thread.
         body = bytes(range(251)) * 1100

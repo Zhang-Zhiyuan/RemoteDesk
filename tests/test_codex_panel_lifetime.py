@@ -159,3 +159,20 @@ class CodexPanelLifetimeTests(unittest.TestCase):
         panel.drain(pending_timeout=.001, timeout=.05)
         self.assertGreaterEqual(time.monotonic() - start, .04)
         self.assertLess(time.monotonic() - start, .8)
+
+    def test_same_thread_notification_cannot_consume_an_unanswered_start(self):
+        tracker = codex.StdioTurns()
+        tracker.pending[1] = "t"
+
+        def event(kind, turn):
+            tracker.feed(json.dumps({"method": "turn/" + kind,
+                                     "params": {"threadId": "t", "turn": {"id": turn}}}).encode() + b"\n")
+
+        event("started", "earlier")
+        event("completed", "earlier")
+        self.assertEqual({1: "t"}, tracker.pending)
+        self.assertFalse(tracker.active)
+        tracker.feed(b'{"id":1,"result":{"turn":{"id":"ours","status":"inProgress"}}}\n')
+        self.assertEqual({1: ("t", "ours")}, tracker.active)
+        event("completed", "ours")
+        self.assertFalse(tracker.active or tracker.pending or tracker.completed)

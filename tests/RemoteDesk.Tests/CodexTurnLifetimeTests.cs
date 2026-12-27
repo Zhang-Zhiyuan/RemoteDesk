@@ -56,6 +56,21 @@ public sealed class CodexTurnLifetimeTests
     }
 
     [Fact]
+    public void SameThreadNotificationCannotConsumeAnUnansweredStart()
+    {
+        var state = new CodexTurnLifetime();
+        Start(state);
+        Send(state, new { method = "turn/started", @params = new { threadId = "t", turn = new { id = "earlier" } } });
+        Complete(state, "earlier");
+        Assert.True(state.KeepAlive(TimeSpan.Zero));
+        Assert.False(state.KeepAlive(TimeSpan.FromSeconds(16)));
+        Confirm(state);
+        Assert.True(state.KeepAlive(TimeSpan.FromMinutes(1)));
+        Complete(state, "ours");
+        Assert.False(state.KeepAlive(TimeSpan.Zero));
+    }
+
+    [Fact]
     public void FailureEarlyCompletionOrRemoteSupervisionCannotLeakSsh()
     {
         var state = new CodexTurnLifetime();

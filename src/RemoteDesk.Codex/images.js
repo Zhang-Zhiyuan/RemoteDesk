@@ -353,15 +353,16 @@ async function encodeUpload(file) {
 
 const attachments = (() => {
     const limit = 4;
-    let files = [], locked = true, busy = false, generation = 0, pickerGeneration = -1;
+    const fullNote = '最多附 4 张图片，请减少选择数量。';
+    let files = [], locked = true, batch = null, generation = 0, pickerGeneration = -1;
     function note(text) {
         el('uploadNote').textContent = text;
         el('uploadNote').hidden = !text;
     }
     function lock(value) {
         locked = value;
-        el('attach').disabled = locked || busy || files.length >= limit;
-        for (const button of el('pendingImages').querySelectorAll?.('.discard') || []) button.disabled = locked || busy;
+        el('attach').disabled = locked || !!batch || files.length >= limit;
+        for (const button of el('pendingImages').querySelectorAll?.('.discard') || []) button.disabled = locked || !!batch;
     }
     function render() {
         const box = el('pendingImages');
@@ -378,7 +379,7 @@ const attachments = (() => {
             remove.className = 'discard'; remove.textContent = '×';
             remove.setAttribute('aria-label','移除图片 ' + (index + 1));
             remove.onclick = () => {
-                if (locked || busy || files[index] !== file) return;
+                if (locked || batch || files[index] !== file) return;
                 files.splice(index, 1); note(''); render(); controls();
             };
             slot.append(preview, remove); box.append(slot);
@@ -387,36 +388,45 @@ const attachments = (() => {
     }
     function restore(saved) {
         ++generation;
-        busy = false; files = saved?.slice(0, limit) || [];
+        batch = null; files = saved?.slice(0, limit) || [];
         note(''); render();
     }
     async function add(selected) {
         if (locked || !selected?.length) return;
-        if (busy) return note('正在处理图片，请稍候。');
-        if (selected.length > limit - files.length)
-            return note('最多附 4 张图片，请减少选择数量。');
-        const batch = Array.from(selected), current = generation;
-        busy = true; controls(); lock(locked);
-        let failed = 0, reason = '';
-        for (const [index, file] of batch.entries()) {
-            note('正在处理图片 ' + (index + 1) + ' / ' + batch.length + '…');
+        // Clipboard and drop FileLists expire after the event. Snapshot them
+        // now, but only decode one image at a time, including across pastes.
+        if (selected.length > limit - files.length - (batch?.queue.length || 0)) {
+            if (batch) batch.overflow = true;
+            return note(fullNote);
+        }
+        if (batch) {
+            batch.queue.push(...Array.from(selected));
+            return;
+        }
+        const active = batch = {queue:Array.from(selected),overflow:false};
+        controls(); lock(locked);
+        let failed = 0, reason = '', processed = 0;
+        while (active.queue.length) {
+            note('正在处理图片 ' + (processed + 1) + ' / ' + (processed + active.queue.length) + '…');
             try {
-                const item = await encodeUpload(file);
-                if (current !== generation) return;
+                const item = await encodeUpload(active.queue[0]);
+                if (active !== batch) return;
                 files.push(item);
             } catch (error) {
-                if (current !== generation) return;
-                ++failed; reason = error.message || '无法读取图片';
+                if (active !== batch) return;
+                ++failed; reason = error?.message || '无法读取图片';
             }
+            active.queue.shift();
+            ++processed;
         }
-        busy = false;
-        note(failed ? failed + ' 张未添加。' + reason : '');
+        batch = null;
+        note((failed ? failed + ' 张未添加。' + reason : '') + (active.overflow ? fullNote : ''));
         render(); controls();
     }
     function init() {
         const picker = el('pickImages');
         el('attach').onclick = () => {
-            if (locked || busy || files.length >= limit) return;
+            if (locked || batch || files.length >= limit) return;
             pickerGeneration = generation;
             picker.click();
         };
@@ -433,7 +443,7 @@ const attachments = (() => {
         document.addEventListener('dragover', event => {
             if (!event.dataTransfer?.types.includes('Files')) return;
             event.preventDefault();
-            const accept = !locked && !busy && !el('chat').inert;
+            const accept = !locked && !el('chat').inert;
             event.dataTransfer.dropEffect = accept ? 'copy' : 'none';
             if (accept) el('compose').setAttribute('data-drop','true');
         });
@@ -447,7 +457,7 @@ const attachments = (() => {
     }
     return {
         init, lock, restore, clear:() => restore(), snapshot:() => files.slice(),
-        get busy() { return busy; }, get count() { return files.length; },
+        get busy() { return !!batch; }, get count() { return files.length; },
         input:(text, saved) => [
             ...(text.trim() ? [{type:'text',text,text_elements:[]}] : []),
             ...saved.map(file => ({type:'image',url:file.url}))

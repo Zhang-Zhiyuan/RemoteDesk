@@ -99,6 +99,13 @@ public sealed partial class MainForm
             file = null; // The updater now owns this file, including rollback and cleanup.
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (FleetDownloadBusyException busy)
+        {
+            _nextFleetAttempt = DateTime.UtcNow.AddSeconds(busy.RetrySeconds);
+            Report("capacity");
+            if (!_isClosing && !IsDisposed)
+                SetRelayStatus($"中继下载繁忙，约 {busy.RetrySeconds} 秒后自动重试。", MutedTextColor);
+        }
         catch (Exception ex)
         {
             Report(ex switch

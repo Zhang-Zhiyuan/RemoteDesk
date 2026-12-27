@@ -109,6 +109,7 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(relay.handle_connection(reader, writer), 2)
             reply, body = self.package_reply(writer)
             self.assertFalse(reply["ok"])
+            self.assertEqual("update-busy", reply["code"])
             self.assertEqual(b"", body)
 
         async with relay.updates.slots, relay.updates.slots, relay.updates.slots:
@@ -208,6 +209,7 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tickets["linux-python"], (await client.read_json(reader))["update"])
             with mock.patch.object(client, "connect_tls", side_effect=dial):
                 for report, expected in (
+                    ({"stage": "capacity", "target": "1.0.55"}, "中继下载繁忙 · 等待自动重试"),
                     ({"stage": "viewing", "target": "1.0.55"}, "已暂缓 · 正在控制其他设备"),
                     ({"stage": "download", "percent": 42, "target": "1.0.55", "error": "private"}, "下载中 42%"),
                     ({"stage": "download", "percent": True, "target": "1.0.55"}, "下载中"),

@@ -181,7 +181,7 @@ test('attachment headers bound size before decoding JPEG, PNG and WebP', async (
     await assert.rejects(p.ctx.encodeUpload({size:128}), /分辨率过大/);
 });
 
-test('attachment selection does not submit, enforces the four-image limit, and preserves text and draft order', async () => {
+function attachmentPanel() {
     const p = panel(), events = {};
     p.ctx.controls = () => {};
     p.ctx.document.addEventListener = (key, handler) => { events[key] = handler; };
@@ -193,6 +193,11 @@ test('attachment selection does not submit, enforces the four-image limit, and p
     p.ctx.encodeUpload = async file => ({url:file.url,width:1,height:1});
     const a = vm.runInContext('attachments',p.ctx);
     a.init(); a.lock(false);
+    return {p,events,a};
+}
+
+test('attachment selection does not submit, enforces the four-image limit, and preserves text and draft order', async () => {
+    const {p,events,a} = attachmentPanel();
     const file = {url:png, name:'private.png',path:'/private.png'};
     const paste = n => p.elements.compose.onpaste({clipboardData:{files:Array(n).fill(file)},preventDefault(){}});
     paste(2);
@@ -221,6 +226,48 @@ test('attachment selection does not submit, enforces the four-image limit, and p
     paste(1); await tick(); assert.equal(a.count,0);
     a.lock(false);
     paste(1); a.restore(); await tick(); assert.equal(a.count,0);
+});
+
+test('quick pastes and drops share one ordered encoder queue and report excess selections', async () => {
+    const {p,events,a} = attachmentPanel();
+    const encodes = [];
+    p.ctx.encodeUpload = file => new Promise(resolve => encodes.push({file,resolve}));
+    const paste = (...files) => p.elements.compose.onpaste({clipboardData:{files},preventDefault(){}});
+    paste('one');
+    paste('two');
+    events.drop({dataTransfer:{files:['three','four']},preventDefault(){}});
+    paste('extra');
+    for (const [i,name] of ['one','two','three','four'].entries()) {
+        assert.equal(a.busy,true);
+        assert.equal(encodes.length,i+1);
+        assert.equal(encodes[i].file,name);
+        encodes[i].resolve({url:name});
+        await tick();
+    }
+    assert.equal(a.busy,false);
+    assert.equal(encodes.length,4);
+    assert.deepEqual(Array.from(a.snapshot(),f => f.url), ['one','two','three','four']);
+    assert.match(p.elements.uploadNote.textContent,/最多附 4 张/);
+});
+
+test('abandoning an upload discards queued files without affecting the next draft', async () => {
+    const {p,a} = attachmentPanel();
+    const encodes = [];
+    p.ctx.encodeUpload = file => new Promise(resolve => encodes.push({file,resolve}));
+    const paste = (...files) => p.elements.compose.onpaste({clipboardData:{files},preventDefault(){}});
+    paste('old');
+    paste('also old');
+    a.restore();
+    paste('new');
+    encodes[0].resolve({url:'old'});
+    await tick();
+    assert.equal(a.busy,true);
+    assert.equal(a.count,0);
+    encodes[1].resolve({url:'new'});
+    await tick();
+    assert.deepEqual(encodes.map(e => e.file),['old','new']);
+    assert.deepEqual(Array.from(a.snapshot(),f => f.url),['new']);
+    assert.equal(a.busy,false);
 });
 
 test('refresh preserves unchanged cards and ignores superseded image replies', async () => {

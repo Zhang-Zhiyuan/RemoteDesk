@@ -66,6 +66,10 @@ def cli():
             time.sleep(.45)
         if mode == "race":
             complete("a")
+        if mode == "same-thread":
+            write({"method": "turn/started", "params": {"threadId": "t", "turn": {"id": "earlier"}}})
+            complete("earlier")
+            time.sleep(.2)
         if mode == "started":
             write({"method": "turn/started", "params": {"threadId": "t", "turn": {"id": "a"}}})
         else:
@@ -121,8 +125,8 @@ class LinuxCodexLifetimeTests(unittest.TestCase):
         self.assertTrue(select.select([viewer.stdout], [], [], 5)[0], "No response from local CLI fixture")
         return viewer.stdout.readline()
 
-    def wait_for(self, name):
-        limit = time.monotonic() + 5
+    def wait_for(self, name, timeout=5):
+        limit = time.monotonic() + timeout
         while not (self.root / name).exists():
             if (self.root / "interrupted").exists():
                 self.fail("Legacy Codex lost its input or received a fabricated reply")
@@ -159,6 +163,18 @@ class LinuxCodexLifetimeTests(unittest.TestCase):
         viewer = self.launch_turn("started")
         self.assertEqual("turn/started", json.loads(self.line(viewer))["method"])
         viewer.communicate(timeout=4)
+        (self.root / "release").touch()
+        self.wait_for("completed")
+        # A started/completed pair alone cannot resolve an unanswered RPC.
+        # Completion stays immediate; stdin closes after the 15s reply window.
+        self.wait_for("idle", timeout=18)
+
+    def test_same_thread_notifications_do_not_end_an_unanswered_start(self):
+        viewer = self.launch_turn("same-thread")
+        self.assertEqual("turn/started", json.loads(self.line(viewer))["method"])
+        self.assertEqual("turn/completed", json.loads(self.line(viewer))["method"])
+        viewer.communicate(timeout=4)
+        time.sleep(.4)
         (self.root / "release").touch()
         self.wait_for("completed")
         self.wait_for("idle")
