@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -21,6 +22,7 @@ ASSETS = Path(__file__).resolve().with_name("codex")
 if not ASSETS.is_dir():
     ASSETS = Path(__file__).resolve().parents[2] / "src/RemoteDesk.Codex"
 FILES = {"index.html": "text/html", "app.js": "application/javascript", "wire.js": "application/javascript",
+         "quota.js": "application/javascript",
          "images.js": "application/javascript", "markdown-it.min.js": "application/javascript",
          "prism.min.js": "application/javascript", "syntax-worker.js": "application/javascript",
          "markdown.js": "application/javascript", "style.css": "text/css"}
@@ -33,6 +35,33 @@ UNREAD_QUEUE_TIMEOUT = 15
 UNKNOWN_SYSTEM_COMMAND = "codex -c thread_unload_delay_secs=1 app-server"
 STDIO_V1 = b"RD-CODEX-STDIO/1\r\n"
 STDIO_V2 = b"RD-CODEX-STDIO/2\r\n"
+
+
+def unique_json_fields(pairs):
+    # Reject ambiguous envelope and parameter names before dict conversion.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError()
+    return fields
+
+
+def check_quota_request(msg, params):
+    # Quota RPCs must be acknowledged. Do not accept notifications, null
+    # identifiers or optional authorization fields supplied by the page.
+    if (set(msg) != {"method", "params", "id"} or type(msg["id"]) is not int
+            or not 0 < msg["id"] <= 9007199254740991):
+        raise ValueError()
+    if msg["method"] == "account/rateLimits/read":
+        return
+    key = params.get("idempotencyKey")
+    if not isinstance(key, str) or not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", key, re.I):
+        raise ValueError()
+    if "creditId" in params:
+        credit = params["creditId"]
+        if (not isinstance(credit, str) or not credit.strip() or len(credit.encode("utf-16-le")) > 1024
+                or re.search(r"[\x00-\x1f\x7f-\x9f]", credit)):
+            raise ValueError()
 
 
 def check_turn_input(parts, size):
@@ -280,6 +309,8 @@ class Panel:
             params = msg.get("params", {})
             if keys is None or not isinstance(params, dict) or set(params).difference(keys):
                 raise ValueError()
+            if msg["method"].startswith("account/"):
+                check_quota_request(msg, params)
         elif "id" not in msg or ("result" in msg) == ("error" in msg):
             raise ValueError()
         encoded = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode()
@@ -399,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if size < 1 or size > (MAX_IMAGE_TURN if self.path == "/api/send" else MAX_CONTROL_LINE):
                 return self.respond(413)
-            msg = json.loads(self.rfile.read(size))
+            msg = json.loads(self.rfile.read(size), object_pairs_hook=unique_json_fields)
             panel.last_visit = time.monotonic()
             if self.path == "/api/open":
                 with panel.condition:

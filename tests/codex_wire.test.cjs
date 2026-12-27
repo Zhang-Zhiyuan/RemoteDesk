@@ -49,12 +49,275 @@ function loadPanel(narrow = false) {
     const ctx = vm.createContext({document:{getElementById:element,addEventListener(){}},matchMedia:()=>media,
         window:{RemoteCodex:{ready(){},close(){},send(raw){sent.push(JSON.parse(raw));return true;}}},
         cancelAnimationFrame(){},clearTimeout,setTimeout,atob,queueMicrotask,Option:class {}});
-    for (const file of ['images.js','markdown-it.min.js','markdown.js'])
+    for (const file of ['images.js','markdown-it.min.js','markdown.js','quota.js'])
         vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex',file),'utf8'),ctx);
     const app = fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex/app.js'),'utf8');
     vm.runInContext(app,ctx);
     return {ctx, sent, element, media};
 }
+
+// Use the actual stdio framing, RPC queue and reconnect callbacks. Only the
+// native send/receive boundary is synthetic; no account is queried or charged.
+const limitsMethod = 'account/rateLimits/read';
+const consumeMethod = 'account/rateLimitResetCredit/consume';
+const quotaNow = 1800000000;
+function limitsReply(overrides = {}) {
+    return {accountId:'fixture-A', rateLimits:{planType:'plus',
+        primary:{usedPercent:80, windowDurationMins:300, resetsAt:quotaNow + 3600},
+        secondary:{usedPercent:30, windowDurationMins:10080, resetsAt:quotaNow + 86400}},
+        rateLimitResetCredits:{availableCount:1, credits:[{id:'owned-card', status:'available',
+            resetType:'codexRateLimits', title:'Fixture card', expiresAt:quotaNow+600}]}, ...overrides};
+}
+function quotaPanel(t) {
+    const {ctx,element,sent} = loadPanel(true);
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const timers = new Map();
+    let now = quotaNow * 1000, next = 0, seq = 0, session = 0;
+    ctx.Date = class extends Date {static now() {return now;}};
+    ctx.setTimeout = (callback, ms) => { timers.set(++next,{callback,time:now+ms}); return next; };
+    ctx.clearTimeout = id => timers.delete(id);
+    ctx.crypto = require('node:crypto').webcrypto;
+    ctx.CodexWire = Wire;
+    ctx.window.RemoteCodex.ack = () => {};
+    t.after(() => { ctx.window.codexClosed(); timers.clear(); });
+    async function advance(ms) {
+        now += ms;
+        for (const [id,{callback,time}] of [...timers]) {
+            if (time <= now && timers.delete(id)) callback();
+        }
+        await tick();
+    }
+    ctx.document.createElement = ctx.document.createDocumentFragment = tag => ({
+        tag, children:[], setAttribute(){}, append(...nodes){this.children.push(...nodes);}
+    });
+    for (const id of ['quotaWindows','quotaCards']) Object.assign(element(id), {
+        append(...nodes){this.children.push(...nodes);}, replaceChildren(){this.children=[];}
+    });
+    for (const id of ['quotaRefresh','quotaCancel']) element(id).focus = () => {ctx.document.activeElement = element(id);};
+    const dialog = Object.assign(element('quotaPanel'), {
+        open:false, showModal(){this.open=true;}, close(){this.open=false;}
+    });
+    const open = () => element('quotaToggle').onclick();
+    const card = () => element('quotaCards').children.find(row => row.className === 'quotaCard')?.children[1];
+    const back = () => ctx.window.codexBack();
+    const submit = () => element('quotaSubmit').onclick();
+    const requests = method => sent.filter(item => item.method === method);
+    const writes = () => requests(consumeMethod);
+    const reads = () => requests(limitsMethod);
+    async function output(data) {
+        ctx.window.codexOutput(Buffer.from(data).toString('base64'), seq++, 'session-'+session);
+        await tick();
+    }
+    const message = data => output(JSON.stringify(data)+'\n');
+    const reply = (request,result) => message({id:request.id,result});
+    const read = data => reply(reads().at(-1),data);
+    async function connect() {
+        ctx.window.codexConnected('Owned host','session-'+(++session)); seq = 0;
+        await output('RD-CODEX-STDIO/2\r\n');
+        await reply(requests('initialize').at(-1),{});
+        for (const method of ['thread/list','model/list']) await reply(requests(method).at(-1),{data:[]});
+        assert.deepEqual(reads().at(-1).params,{});
+    }
+    async function show(data=limitsReply()) { await connect(); await read(data); open(); }
+    return {ctx,element,dialog,open,card,back,submit,tick,advance,message,reply,read,reads,writes,requests,connect,show};
+}
+
+test('quota failure never blocks the draft or history on an older remote', async t => {
+    const p = quotaPanel(t);
+    await p.connect();
+    p.open();
+    p.element('prompt').value = 'keep this draft';
+    p.element('prompt').oninput();
+    await p.message({id:p.reads()[0].id,error:{code:-32601,message:'Unsupported method'}});
+    assert.match(p.element('quotaState').textContent,/不支持/);
+    assert.equal(p.element('quotaBadge').textContent,'');
+    assert.equal(p.element('send').disabled,false);
+    p.back();
+    p.element('refresh').onclick();
+    await p.tick();
+    const history = p.requests('thread/list');
+    assert.equal(history.length,2);
+    await p.reply(history[1],{data:[]});
+    assert.equal(p.element('listStatus').textContent,'');
+    assert.equal(p.element('prompt').value,'keep this draft');
+    assert.equal(p.writes().length,0);
+});
+
+test('Back cancels a card review before closing the quota dialog without spending', async t => {
+    const p = quotaPanel(t);
+    await p.show();
+    assert.equal(p.element('quotaBadge').textContent,'20%');
+    const [primary,weekly] = p.element('quotaWindows').children;
+    assert.equal(primary.children[1].value,20);
+    assert.equal(weekly.children[1].value,70);
+    assert.match(primary.children[2].textContent,/重置.*1 小时/);
+    p.card().onclick();
+    assert.equal(p.element('quotaConfirm').hidden,false);
+    assert.match(p.element('quotaReview').textContent,/Owned host.*Fixture card/);
+    assert.equal(p.ctx.document.activeElement,p.element('quotaCancel'));
+    await p.advance(61000);
+    assert.equal(p.element('quotaConfirm').hidden,false);
+    assert.equal(p.reads().length,1);
+    assert.equal(p.back(),true);
+    assert.equal(p.dialog.open,true);
+    assert.equal(p.element('quotaConfirm').hidden,true);
+    assert.equal(p.back(),true);
+    assert.equal(p.dialog.open,false);
+    await p.submit();
+    assert.equal(p.reads().length,1);
+    assert.deepEqual(p.writes(),[]);
+});
+
+test('confirm rechecks eligibility, blocks repeat clicks, and reads back the new balance', async t => {
+    const p = quotaPanel(t);
+    const named = limitsReply({accountId:null});
+    await p.show(named);
+    const stale = p.card();
+    stale.onclick();
+    assert.equal(p.writes().length,0);
+    const done = p.submit();
+    await p.submit();
+    assert.equal(p.reads().length,2);
+    assert.equal(p.writes().length,0);
+    await p.read(named);
+    stale.onclick();
+    await p.submit();
+    assert.equal(p.writes().length,1);
+    const req = p.writes()[0];
+    assert.equal(req.params.creditId,'owned-card');
+    assert.match(req.params.idempotencyKey,/^[a-f0-9-]{36}$/);
+    await p.reply(req,{outcome:'reset'});
+    assert.equal(p.reads().length,3);
+    await p.read(limitsReply({accountId:null,rateLimits:{primary:{usedPercent:0}},
+        rateLimitResetCredits:{availableCount:0,credits:[]}}));
+    await done;
+    assert.match(p.element('quotaResult').textContent,/已重置/);
+    assert.equal(p.element('quotaBadge').textContent,'100%');
+    assert.equal(p.card(),undefined);
+    assert.equal(p.writes().length,1);
+});
+
+test('reconnect only reads state; explicit retry of an uncertain redemption reuses its key', async t => {
+    const p = quotaPanel(t);
+    await p.show();
+    p.card().onclick();
+    const first = p.submit();
+    await p.tick();
+    await p.read(limitsReply());
+    const original = p.writes()[0];
+    assert.ok(original);
+    p.ctx.window.codexReconnecting(1,4);
+    await first;
+    assert.equal(p.element('quotaSubmit').disabled,true);
+    await p.connect();
+    await p.read(limitsReply());
+    await p.reply(original,{outcome:'reset'}); // Old socket's reply cannot finish a new attempt.
+    assert.equal(p.writes().length,1);
+    assert.match(p.element('quotaResult').textContent,/未确认/);
+    p.card().onclick();
+    const retry = p.submit();
+    await p.tick();
+    await p.read(limitsReply());
+    const again = p.writes()[1];
+    assert.deepEqual(again.params,original.params);
+    assert.notEqual(again.id,original.id);
+    await p.reply(again,{outcome:'alreadyRedeemed'});
+    await p.read(limitsReply({rateLimitResetCredits:{availableCount:0}}));
+    await retry;
+    assert.match(p.element('quotaResult').textContent,/已使用/);
+    assert.equal(p.writes().length,2);
+});
+
+test('changed account, expired card, or reopening during preflight aborts the pending write', async t => {
+    for (const reason of ['account','expired','reopened']) {
+        const p = quotaPanel(t);
+        await p.show();
+        p.card().onclick();
+        const done = p.submit();
+        await p.tick();
+        if (reason === 'expired') await p.advance(600000);
+        if (reason === 'reopened') { p.back(); p.open(); }
+        const current = limitsReply(reason === 'account' ? {accountId:'fixture-B'} : {});
+        await p.read(current);
+        assert.deepEqual(p.writes(),[], reason);
+        await p.read(current);
+        await done;
+        assert.match(p.element('quotaResult').textContent,/未提交/);
+    }
+});
+
+test('automatic selection requires a known account and fresh count-only data', async t => {
+    const p = quotaPanel(t);
+    const count = {availableCount:1,credits:null};
+    await p.show(limitsReply({accountId:null,rateLimitResetCredits:count}));
+    assert.equal(p.card(),undefined);
+    const automatic = limitsReply({rateLimitResetCredits:count});
+    await p.message({method:'account/updated'});
+    await p.read(automatic);
+    p.card().onclick();
+    const done = p.submit();
+    await p.tick();
+    await p.read(automatic);
+    const req = p.writes()[0];
+    assert.deepEqual(Object.keys(req.params),['idempotencyKey']);
+    await p.reply(req,{outcome:'nothingToReset'});
+    await p.read(automatic);
+    await done;
+    assert.match(p.element('quotaResult').textContent,/没有需要重置/);
+});
+
+test('sparse limit events coalesce, then a full read refreshes the badge and keeps cards', async t => {
+    const p = quotaPanel(t);
+    await p.show();
+    for (let n=0;n<3;n++) await p.message({method:'account/rateLimits/updated',params:{rateLimits:{}}});
+    await p.advance(14999);
+    assert.equal(p.reads().length,1);
+    await p.advance(1);
+    assert.equal(p.reads().length,2);
+    await p.read(limitsReply({rateLimits:{primary:{usedPercent:68}}}));
+    assert.equal(p.element('quotaBadge').textContent,'32%');
+    assert.equal(p.card().disabled,false);
+    assert.deepEqual(p.writes(),[]);
+});
+
+test('account change invalidates old read responses and card actions even if SSH stays open', async t => {
+    const p = quotaPanel(t);
+    await p.show();
+    const stale = p.card();
+    stale.onclick();
+    const done = p.submit();
+    await p.tick();
+    const old = p.reads().at(-1);
+    await p.message({method:'account/updated'});
+    await p.read(limitsReply({accountId:'fixture-B', rateLimits:{primary:{usedPercent:77}},
+        rateLimitResetCredits:{availableCount:0,credits:[]}}));
+    await p.reply(old,limitsReply());
+    await done;
+    stale.onclick();
+    await p.submit();
+    assert.equal(p.element('quotaBadge').textContent,'23%');
+    assert.equal(p.element('quotaConfirm').hidden,true);
+    assert.equal(p.card(),undefined);
+    assert.deepEqual(p.writes(),[]);
+});
+
+test('a timed-out card redemption recovers by reading and never repeats the write on its timer', async t => {
+    const p = quotaPanel(t);
+    await p.show();
+    p.card().onclick();
+    const done = p.submit();
+    await p.tick();
+    await p.read(limitsReply());
+    await p.advance(60000);
+    assert.equal(p.reads().length,3);
+    await p.read(limitsReply());
+    await done;
+    assert.match(p.element('quotaResult').textContent,/未确认/);
+    await p.advance(60000);
+    await p.read(limitsReply());
+    assert.equal(p.reads().length,4);
+    assert.equal(p.writes().length,1);
+});
 
 test('v2 marker distinguishes protected stdio even with a split handshake', () => {
     const calls = [];

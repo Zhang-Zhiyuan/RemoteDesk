@@ -1,6 +1,8 @@
 {
   "initialize": ["clientInfo", "capabilities"],
   "initialized": [],
+  "account/rateLimits/read": [],
+  "account/rateLimitResetCredit/consume": ["idempotencyKey", "creditId"],
   "model/list": ["cursor", "limit"],
   "thread/list": ["cursor", "limit", "archived", "sortKey", "sourceKinds", "modelProviders"],
   "thread/read": ["threadId", "includeTurns"],

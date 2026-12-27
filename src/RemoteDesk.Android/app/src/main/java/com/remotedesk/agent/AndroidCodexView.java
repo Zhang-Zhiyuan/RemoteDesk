@@ -28,6 +28,7 @@ import java.util.Iterator;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 
 final class AndroidCodexView {
     static final int IMAGE_REQUEST = 7102;
@@ -98,7 +99,7 @@ final class AndroidCodexView {
                 if (url.startsWith(ORIGIN)) {
                     String file = url.substring(ORIGIN.length());
                     String mime = switch (file) { case "index.html" -> "text/html"; case "style.css" -> "text/css";
-                        case "app.js", "wire.js", "images.js", "markdown-it.min.js", "markdown.js",
+                        case "app.js", "wire.js", "images.js", "quota.js", "markdown-it.min.js", "markdown.js",
                                 "prism.min.js", "syntax-worker.js" -> "application/javascript";
                         default -> null; };
                     if (mime != null) try { return new WebResourceResponse(mime, "utf-8", activity.getAssets().open("codex/" + file)); }
@@ -242,6 +243,44 @@ final class AndroidCodexView {
         web.evaluateJavascript("codexOutput('" + encoded + "'," + sequence + "," + JSONObject.quote(activeAccept) + ")", null);
     }
 
+    // Android's JSONObject collapses repeated names. Compare the number of
+    // fields on the wire with the decoded envelope and its flat params.
+    private static boolean uniqueQuotaFields(JSONTokener json, JSONObject object, boolean envelope) throws JSONException {
+        if (json.nextClean() != '{') return false;
+        if (object.length() == 0) return json.nextClean() == '}';
+        for (int i = 0; i < object.length(); i++) {
+            if (i != 0 && json.nextClean() != ',') return false;
+            Object key = json.nextValue();
+            if (json.nextClean() != ':') return false;
+            if (envelope && "params".equals(key)) {
+                if (!uniqueQuotaFields(json, object.getJSONObject("params"), false)) return false;
+            } else json.nextValue();
+        }
+        return json.nextClean() == '}';
+    }
+
+    static boolean validQuotaRequest(String raw, JSONObject msg, JSONObject params) throws JSONException {
+        Object id = msg.opt("id");
+        if (msg.length() != 3 || !(id instanceof Integer || id instanceof Long) ||
+            ((Number)id).longValue() <= 0 || ((Number)id).longValue() > 9007199254740991L) return false;
+        JSONTokener json = new JSONTokener(raw);
+        if (!uniqueQuotaFields(json, msg, true) || json.nextClean() != 0) return false;
+        if ("account/rateLimits/read".equals(msg.opt("method"))) return params.length() == 0;
+        if (!(params.opt("idempotencyKey") instanceof String key) ||
+            !key.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")) return false;
+        if (!params.has("creditId")) return true;
+        if (!(params.opt("creditId") instanceof String credit) || credit.length() > 512) return false;
+        boolean visible = false;
+        for (int i = 0; i < credit.length();) {
+            int c = credit.codePointAt(i);
+            // UTF-8 encoding would silently replace an unpaired surrogate.
+            if (Character.isISOControl(c) || (c >= 0xd800 && c <= 0xdfff)) return false;
+            if (!Character.isWhitespace(c) && !Character.isSpaceChar(c)) visible = true;
+            i += Character.charCount(c);
+        }
+        return visible;
+    }
+
     private final class Bridge {
         @JavascriptInterface public void ready() { activity.runOnUiThread(() -> { if (!closed) { pageReady = true; initialize(); } }); }
         @JavascriptInterface public void ack(int sequence, String accept) { activity.runOnUiThread(() -> { if (current(accept)) callbacks.ack(sequence); }); }
@@ -266,6 +305,7 @@ final class AndroidCodexView {
                         for (int i=0; i<allowed.length(); i++) if (key.equals(allowed.optString(i))) { found = true; break; }
                         if (!found) return false;
                     }
+                    if (msg.getString("method").startsWith("account/") && !validQuotaRequest(value, msg, params)) return false;
                 } else if (!msg.has("id") || msg.has("result") == msg.has("error")) return false;
                 byte[] bytes = msg.toString().getBytes(StandardCharsets.UTF_8);
                 if (!AndroidCodexUpload.valid(msg, bytes.length)) return false;

@@ -4,10 +4,11 @@
 <title>远端 Codex · RemoteDesk</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css">
 <script src="wire.js" defer></script><script src="images.js" defer></script>
 <script src="markdown-it.min.js" defer></script><script src="markdown.js" defer></script>
-<script src="app.js" defer></script></head>
+<script src="quota.js" defer></script><script src="app.js" defer></script></head>
 <body>
 <header><button id="historyToggle" aria-expanded="true" aria-controls="history">历史对话</button><strong>远端 Codex</strong>
 <div class="connection" id="host"><span id="hostName"></span><span id="compat" hidden>兼容连接</span></div>
+<button id="quotaToggle" type="button" aria-haspopup="dialog" aria-controls="quotaPanel" disabled>额度 <span id="quotaBadge"></span></button>
 <button id="disconnect">断开</button></header>
 <main>
 <button id="historyBackdrop" type="button" tabindex="-1" aria-label="收起历史对话" hidden></button>
@@ -49,6 +50,25 @@
 </div>
 <div id="speedNote" role="status" hidden></div>
 </form></section></main>
+<dialog id="quotaPanel" aria-labelledby="quotaTitle">
+<div class="quotaBar"><h2 id="quotaTitle">远端额度</h2>
+<button id="quotaRefresh" type="button">刷新</button><button id="quotaClose" type="button" autofocus>关闭</button></div>
+<div id="quotaBody">
+<p id="quotaAccount"></p>
+<p id="quotaResult" role="status" hidden></p>
+<p id="quotaState" role="status"></p>
+<div id="quotaWindows"></div>
+<div id="quotaResets" hidden>
+<h3>重置卡 <span id="quotaCount"></span></h3>
+<div id="quotaCards"></div>
+<div id="quotaConfirm" hidden>
+<strong>确认使用 1 张重置卡？</strong>
+<p id="quotaReview"></p><p>仅重置符合条件的额度。使用后无法撤销，共享额度的 ChatGPT 也会受到影响。</p>
+<div><button type="button" id="quotaCancel">取消</button>
+<button type="button" class="primary" id="quotaSubmit">确认使用</button></div>
+</div></div>
+<p id="quotaStamp"></p>
+</div></dialog>
 <dialog id="preview" aria-labelledby="imageTitle">
 <div class="previewBar"><strong id="imageTitle"></strong><button id="scaleImage" type="button">原始尺寸</button><button id="closeImage" type="button" autofocus>关闭</button></div>
 <div class="imageCanvas"><img id="original" alt=""></div>

@@ -177,6 +177,47 @@ class CodexPanelTests(unittest.TestCase):
         self.assertIn(b" 410 ", header)
         self.assertEqual("SSH disconnected", json.loads(body)["error"])
 
+    def test_quota_requests_are_bounded_and_never_notifications(self):
+        panel = codex.Panel.__new__(codex.Panel)
+        panel.stdio = True
+        panel.write = Mock()
+        key = "d5c28940-4f50-42de-8025-a89576aca4b1"
+        read = {"method": "account/rateLimits/read", "params": {}, "id": 1}
+        consume = {"method": "account/rateLimitResetCredit/consume", "id": 2}
+        for message in (read, dict(consume, params={"idempotencyKey": key}),
+                        dict(consume, params={"idempotencyKey": key, "creditId": "opaque:/+="})):
+            panel.send(message)
+            panel.write.assert_called_once()
+            self.assertEqual(message, json.loads(panel.write.call_args.args[0]))
+            self.assertIsNone(panel.write.call_args.args[1])
+            panel.write.reset_mock()
+        params = {"idempotencyKey": key}
+        for message in ({"method": read["method"], "params": {}}, {"method": read["method"], "id": 2},
+                        dict(read, params={"token":"x"}), dict(read, id=None), dict(read, id=False),
+                        dict(read, id=-1), dict(read, method="account/read"),
+                        {"method": consume["method"], "params": params}, dict(consume, params={}),
+                        dict(consume, params=params, data="unrelated"),
+                        dict(consume, params=dict(params, extra=True)),
+                        *(dict(consume, params={"idempotencyKey": candidate}) for candidate in
+                          (None, 1, "", key.replace("-42", "-12"), key.replace("-80", "-c0"), key + " ")),
+                        *(dict(consume, params=dict(params, creditId=credit)) for credit in
+                          (True, None, "", " ", 12, "a\nb", "x" * 513))):
+            with self.subTest(message=message), self.assertRaises(ValueError):
+                panel.send(message)
+        panel.write.assert_not_called()
+
+    def test_duplicate_quota_fields_never_reach_ssh(self):
+        for raw in (b'{"id":1,"id":2,"method":"account/rateLimits/read","params":{}}',
+                    b'{"id":1,"method":"account/rateLimitResetCredit/consume","params":'
+                    b'{"creditId":"one","creditId":"two","idempotencyKey":"be657796-477a-41f2-a269-45b97a7d6993"}}'):
+            handler = self.request("send")
+            handler.rfile = io.BytesIO(raw)
+            handler.headers.replace_header("Content-Length", str(len(raw)))
+            handler.server.panel.send = Mock()
+            handler.do_POST()
+            self.assertIn(b" 400 ", handler.wfile.getvalue())
+            handler.server.panel.send.assert_not_called()
+
     def test_loopback_auth_protocol_and_close(self):
         urls = Queue()
         command = [sys.executable, "-u", "-c", inspect.getsource(echo_server) + "\necho_server()"]

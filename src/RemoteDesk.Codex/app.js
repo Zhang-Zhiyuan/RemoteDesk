@@ -165,6 +165,7 @@ function replyStatus() {
 }
 function leaveWarning() {
     if (closed) return '';
+    if (quota.submitted()) return '重置卡的使用结果尚未确认。断开后请先核对远端额度，避免重复使用。仍要断开吗？';
     if (awaitingTurn || unconfirmed.size) return '远端尚未确认收到这条消息。断开后请先检查历史对话，避免重复发送。仍要断开吗？';
     if (privateStdio && window.RemoteCodex && (startedTurn || [...tasks.values()].some(t => !t.done))) return '兼容连接断开后，进行中的回复可能中断。仍要断开吗？';
     return '';
@@ -203,13 +204,208 @@ function rpc(method, params) {
         });
     });
 }
+// Account state belongs to this SSH session, never a thread or local storage.
+// A delayed reply from a different account must not re-enable an old button.
+const quota = (() => {
+    const dialog = el('quotaPanel'), toggle = el('quotaToggle'), refresh = el('quotaRefresh');
+    let epoch = 0, openings = 0, snapshot = null, checked = 0, reading = false, submitting = false;
+    let selection = null, attempt = null, notice = '', problem = '', timer = 0, due = Infinity;
+    const uncertain = '上次使用结果未确认。请先核对额度和卡数量，系统不会自动重试。';
+    const automatic = {id:null, title:'由 Codex 选择一张可用卡', description:'远端只提供了可用数量。', expiresAt:null};
+    function when(seconds) {
+        const date = new Date(seconds * 1000);
+        return date.toLocaleString('zh-CN', {year:'numeric',month:'2-digit',day:'2-digit',
+            hour:'2-digit',minute:'2-digit',hour12:false});
+    }
+    function resetTime(seconds) {
+        if (!seconds) return '未提供重置时间';
+        const minutes = Math.ceil((seconds * 1000 - Date.now()) / 60000);
+        if (minutes <= 0) return '已到重置时间，等待远端更新';
+        const left = minutes >= 1440 ? Math.floor(minutes / 1440) + ' 天 ' + Math.floor(minutes % 1440 / 60) + ' 小时'
+            : minutes >= 60 ? Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分' : minutes + ' 分钟';
+        return when(seconds) + ' 重置 · 还剩 ' + left;
+    }
+    function node(name, text) {
+        const item = document.createElement(name);
+        if (text) item.textContent = text;
+        return item;
+    }
+    function eligible(state, id) {
+        return id === null ? state.countOnly && !!state.accountId : state.cards.some(card => card.id === id &&
+            (!card.expiresAt || card.expiresAt * 1000 > Date.now()));
+    }
+    function render() {
+        const data = snapshot, main = data?.windows[0], host = el('hostName').textContent;
+        toggle.disabled = !connected;
+        el('quotaBadge').textContent = main && !problem ? main.remaining + '%' : '';
+        toggle.title = main && !problem ? data.windows.map(w => w.name + '剩余 ' + w.remaining + '% · ' +
+            resetTime(w.resetsAt)).join('\n') : '查看远端额度和重置卡';
+        if (!dialog.open) return;
+        refresh.disabled = !connected || reading || submitting;
+        el('quotaAccount').textContent = [host, data?.plan, data?.balance ? '额外点数 ' + data.balance : ''].filter(Boolean).join(' · ');
+        el('quotaResult').hidden = !notice;
+        el('quotaResult').textContent = notice;
+        el('quotaState').textContent = !connected ? '连接已断开，重连后重新获取。' :
+            submitting ? '正在核对并使用重置卡…' : reading && !data ? '正在查询远端额度…' : problem ||
+            (data?.ordinaryUsageAllowed === false ? '远端账号当前无法使用常规额度。' : '');
+        el('quotaStamp').textContent = checked ? '按本机时间显示 · 更新于 ' + new Date(checked).toLocaleTimeString('zh-CN') : '';
+        const windows = el('quotaWindows');
+        windows.replaceChildren();
+        el('quotaResets').hidden = !data;
+        el('quotaCards').replaceChildren();
+        el('quotaConfirm').hidden = !selection;
+        el('quotaCards').hidden = !!selection;
+        el('quotaSubmit').disabled = !selection || reading || submitting || !connected;
+        if (!data) return;
+        for (const w of data.windows) {
+            const section = node('section'), heading = node('div'), bar = node('progress');
+            section.className = 'quotaWindow';
+            bar.max = 100; bar.value = w.remaining;
+            bar.setAttribute('aria-label',w.name + '剩余额度');
+            heading.append(node('strong',w.name), node('b','剩余 ' + w.remaining + '%'));
+            section.append(heading,bar,node('p',resetTime(w.resetsAt)));
+            windows.append(section);
+        }
+        if (!data.windows.length) windows.append(node('p','远端未提供周期额度。请检查远端 Codex 的登录方式。'));
+        el('quotaCount').textContent = data.availableCount === null ? '未提供' : data.availableCount + ' 张可用';
+        const cards = data.countOnly && data.accountId ? [automatic] : data.cards;
+        if (!cards.length) el('quotaCards').append(node('p', data.availableCount === null ?
+            '远端未返回重置卡信息，请确认远端 Codex 版本和 ChatGPT 登录状态。' :
+            data.countOnly ? '远端只返回了数量，无法核对账号。请更新远端 Codex 后重试。' :
+            data.availableCount ? '暂无可操作的卡，请刷新后核对。' : '当前没有可用的重置卡。'));
+        for (const card of cards) {
+            const row = node('div'), detail = node('div'), button = node('button','使用重置卡');
+            row.className = 'quotaCard';
+            detail.append(node('strong',card.title), node('p',card.description),
+                node('p',card.expiresAt ? when(card.expiresAt) + ' 到期' : '未提供到期时间'));
+            button.type = 'button';
+            button.disabled = reading || submitting || !!problem || !eligible(data, card.id);
+            button.onclick = () => {
+                if (!dialog.open || data !== snapshot || button.disabled || selection || !connected || submitting || reading) return;
+                clearTimeout(timer); due = Infinity;
+                selection = card;
+                el('quotaReview').textContent = [host,card.title,card.expiresAt ? when(card.expiresAt) + ' 到期' : ''].filter(Boolean).join(' · ');
+                render();
+                el('quotaCancel').focus();
+            };
+            row.append(detail, button);
+            el('quotaCards').append(row);
+        }
+    }
+    function schedule(delay) {
+        // An active stream can send many notifications per second. Never
+        // push back an earlier refresh, or the badge can stay stale forever.
+        if (delay !== undefined && due <= Date.now() + delay) return;
+        clearTimeout(timer);
+        due = Infinity;
+        if (!connected || closed || submitting || reading || selection) return;
+        // Only poll while the details are open or at a known reset boundary.
+        if (delay === undefined) {
+            const times = (snapshot?.windows || []).map(w => w.resetsAt * 1000 - Date.now()).filter(t => t > 0);
+            delay = Math.min(dialog.open ? 60000 : Infinity, ...times.map(t => t + 1500));
+        }
+        if (Number.isFinite(delay)) {
+            due = Date.now() + delay;
+            timer = setTimeout(read, Math.min(delay, 2147483647));
+        }
+    }
+    const fetchLimits = async () => CodexQuota.snapshot(await rpc('account/rateLimits/read',{}));
+    async function read() {
+        if (!connected || closed || submitting || reading) return;
+        const generation = epoch;
+        selection = null; reading = true;
+        clearTimeout(timer);
+        render();
+        try {
+            const next = await fetchLimits();
+            if (generation !== epoch) return;
+            if (snapshot && next.accountId !== snapshot.accountId) notice = '';
+            snapshot = next; checked = Date.now(); problem = '';
+        } catch (e) {
+            if (generation !== epoch) return;
+            problem = e.code === -32601 ? '远端 Codex 不支持查询额度，请更新远端 Codex。'
+                : '额度暂时无法读取，请确认远端已使用 ChatGPT 登录，或稍后刷新。';
+            snapshot = null; checked = 0;
+        } finally {
+            if (generation === epoch) { reading = false; render(); schedule(); }
+        }
+    }
+    async function submit() {
+        if (!selection || !connected || !dialog.open || submitting || reading || problem) return;
+        const generation = epoch, opened = openings, original = snapshot, id = selection.id;
+        submitting = true; selection = null; notice = '';
+        clearTimeout(timer); render();
+        let sent = false;
+        try {
+            // Confirm against a fresh account, not a cached list from before a
+            // workspace change. A count-only offer must still be count-only.
+            const live = await fetchLimits();
+            if (generation !== epoch) return;
+            if (opened !== openings || !dialog.open || original.accountId !== live.accountId || !eligible(live,id) ||
+                original.availableCount !== live.availableCount) {
+                notice = '账号或卡状态已变化，或确认窗口已关闭。未提交，请重新核对。';
+                return;
+            }
+            // An explicit retry of an uncertain request reuses the original
+            // idempotency key. Never enqueue another write on reconnect.
+            if (!attempt || attempt.account !== live.accountId || attempt.id !== id || attempt.count !== live.availableCount)
+                attempt = {account:live.accountId, id, count:live.availableCount, params:CodexQuota.redemption(id)};
+            sent = true;
+            const reply = await rpc('account/rateLimitResetCredit/consume',attempt.params);
+            if (generation !== epoch) return;
+            const result = CodexQuota.outcome(reply?.outcome);
+            if (result) attempt = null;
+            notice = result || uncertain;
+        } catch (e) {
+            if (generation !== epoch) return;
+            if (e.code === -32601) attempt = null;
+            notice = !sent ? '无法核对重置卡，未提交。请刷新后重试。' :
+                e.code === -32601 ? '远端 Codex 不支持使用重置卡，请先更新远端 Codex。' : uncertain;
+        } finally {
+            if (generation === epoch) {
+                submitting = false;
+                snapshot = null; checked = 0;
+                await read();
+            }
+        }
+    }
+    function reset() {
+        ++epoch; clearTimeout(timer); due = Infinity;
+        notice = attempt ? uncertain : '';
+        snapshot = selection = null; checked = 0;
+        submitting = reading = false; problem = '';
+        render();
+    }
+    function back() {
+        if (!dialog.open) return false;
+        if (selection) { selection = null; render(); schedule(); refresh.focus(); }
+        else { dialog.close(); schedule(); }
+        return true;
+    }
+    toggle.onclick = () => {
+        if (!connected || dialog.open) return;
+        ++openings;
+        closeHistoryOverlay();
+        dialog.showModal(); render();
+        if (Date.now() - checked > 15000) void read();
+        else schedule();
+    };
+    el('quotaClose').onclick = () => { selection = null; back(); };
+    el('quotaCancel').onclick = back;
+    el('quotaSubmit').onclick = submit;
+    dialog.oncancel = event => { event.preventDefault(); back(); };
+    refresh.onclick = read;
+    return {read, reset, back, submitted:() => submitting && !!attempt,
+        updated:() => schedule(Math.max(750, checked + 15000 - Date.now()))};
+})();
+
 function stopClient(note) {
     if (closed) return;
     clearTimeout(handshakeTimer);
     clearTimeout(detachedTimer);
     stopFollowing();
     flushItems();
-    closed = true; connected = false; renderSpeed(true);
+    closed = true; connected = false; renderSpeed(true); quota.reset();
     disconnectImages();
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error('连接已断开')); }
     pending.clear(); el('approvals').replaceChildren(); controls();
@@ -239,6 +435,7 @@ function closeHistoryOverlay() {
     return true;
 }
 function panelBack() {
+    if (quota.back()) return true;
     if (closeImage()) return true;
     if (!el('history').hidden && el('threadFilter').value && (mobile.matches || document.activeElement === el('threadFilter'))) {
         el('threadFilter').value = ''; filterThreads(); return true;
@@ -962,6 +1159,8 @@ function receive(msg) {
         else wait.resolve(msg.result); return;
     }
     const p = msg.params || {};
+    if (msg.method === 'account/rateLimits/updated') { quota.updated(); return; }
+    if (msg.method === 'account/updated') { quota.reset(); void quota.read(); return; }
     if (msg.method === 'serverRequest/resolved') {
         for (const task of tasks.values()) {
             if ((!p.threadId || p.threadId === task.thread.id) && task.approvals.delete(p.requestId)) renderTasks();
@@ -1059,6 +1258,7 @@ function beginReconnect(attempt, maxAttempts) {
     reconnecting = true;
     interrupts.clear();
     connected = loading = sending = awaitingTurn = resumed = false;
+    quota.reset();
     el('approvals').replaceChildren();
     for (const id of ['refresh','archived','older','moreThreads']) el(id).disabled = true;
     for (const button of el('threads').children) button.disabled = true;
@@ -1103,6 +1303,7 @@ async function initialize(label) {
         await transport({method:'initialized',params:{}});
         if (closed || epoch !== connectionEpoch) return;
         connected = initializedOnce = true; el('compat').hidden = false;
+        void quota.read();
         if (reconnecting) { await restoreConnection(epoch); return; }
         status(privateStdio ? el('host').title : '已连接 · 选择历史对话或开始新对话'); controls();
         await Promise.all([listThreads(), getModels().catch(e => { if (!closed) status('模型列表暂不可用，可用远端默认模型。'+errorText(e)); })]);
