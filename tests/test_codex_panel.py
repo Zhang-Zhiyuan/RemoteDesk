@@ -71,7 +71,9 @@ def linux_test_cli():
         return
     assert "--listen" in args
     path = Path(args[-1].removeprefix("unix://"))
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # Simulate a CLI that exits before removing its private socket. The
+    # launcher owns cleanup, but only after the last viewer and turn end.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.alarm(15)
     with socket.socket(socket.AF_UNIX) as listener:
         (home / "server").write_text(str(os.getpid()))
@@ -143,7 +145,7 @@ class CodexPanelTests(unittest.TestCase):
 
     def request(self, path):
         handler = codex.Handler.__new__(codex.Handler)
-        panel = SimpleNamespace(token="local", claimed=True, events=lambda: b"{}", reason="SSH disconnected")
+        panel = SimpleNamespace(token="local", claimed=True, events=lambda: b"{}", detach=Mock(), reason="SSH disconnected")
         handler.server = SimpleNamespace(authority="localhost", panel=panel)
         handler.request_version = "HTTP/1.1"
         handler.path = "/api/" + path
@@ -165,6 +167,7 @@ class CodexPanelTests(unittest.TestCase):
                 handler.do_POST()
                 self.assertTrue(handler.close_connection)
                 self.assertEqual(writes, handler.wfile.write.call_count)
+                handler.server.panel.detach.assert_called_once_with()
 
     def test_broken_ssh_still_returns_the_disconnect_reason(self):
         handler = self.request("send")

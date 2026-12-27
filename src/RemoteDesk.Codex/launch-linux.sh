@@ -23,7 +23,7 @@ temporary_server() {
         # This helper owns only its child, never the account's managed daemon.
         # Its lock is independent of the proxy's shared lock on descriptor 8.
         python3 -I - "$1" "$sock" 8<"$dir" >/dev/null 2>&1 <<'PY' &
-import base64, fcntl, json, os, socket, subprocess, sys, time
+import base64, fcntl, json, os, socket, stat, subprocess, sys, time
 
 if os.getsid(0) != os.getpid():
     # A shell background job still belongs to the SSH process group.
@@ -112,6 +112,14 @@ with subprocess.Popen([exe, "app-server", "--listen", "unix://" + path],
         except subprocess.TimeoutExpired:
             fcntl.flock(8, fcntl.LOCK_UN)
             child.wait()
+        # A listener can exit without unlinking its socket. We still hold
+        # owner.lock, so no successor can have published a new socket yet.
+        try:
+            entry = os.lstat(path)
+            if stat.S_ISSOCK(entry.st_mode) and entry.st_uid == os.getuid():
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
         # Hand off ownership before admitting new viewers to avoid a race
         # between the old listener exiting and the next proxy starting.
         fcntl.flock(9, fcntl.LOCK_UN)
