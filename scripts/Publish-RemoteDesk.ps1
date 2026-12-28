@@ -584,8 +584,17 @@ function Invoke-LinuxPythonTests {
     }
 
     $wslRoot = ConvertTo-WslPath -WindowsPath $Root -Distro $Distro
-    & wsl.exe -d $Distro --cd $wslRoot -- bash -lc `
-        'exec python3 -m unittest discover -s tests -p "test_*.py" -v'
+    # WSLg can put Tk test dialogs on the user's desktop. Keep typing,
+    # clipboard and focus isolated, including the opt-in GUI regression cases.
+    $testCommand = @(
+        'export PYTHONDONTWRITEBYTECODE=1'
+        'set -- python3 -m unittest discover -s tests -p "test_*.py" -v'
+        'if command -v xvfb-run >/dev/null && command -v xauth >/dev/null; then'
+        '  exec env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 REMOTEDESK_RUN_TK_TESTS=1 REMOTEDESK_ISOLATED_XVFB=1 xvfb-run -a -s "-screen 0 1920x1110x24 -nolisten tcp -noreset" "$@"'
+        'fi'
+        'exec "$@"'
+    ) -join "`n"
+    & wsl.exe -d $Distro --cd $wslRoot --exec bash -lc $testCommand
     if ($LASTEXITCODE -ne 0) {
         throw "Linux Python tests failed with exit code $LASTEXITCODE"
     }

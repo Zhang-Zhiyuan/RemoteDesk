@@ -76,9 +76,11 @@ class DevicePanelUiTests(unittest.TestCase):
         self.assertIn("暂无已保存设备", self.panel.status.cget("text"))
         self.assertFalse(self.panel.results.winfo_ismapped())
         self.add_device("PC.", "45678", "test-one", "测试电脑")
+        self.assertEqual(("pc", 45678), (self.panel.book.nodes[0].host, self.panel.book.nodes[0].port))
         self.assertIn("已保存 1 个设备", self.panel.status.cget("text"))
         original = self.panel.book.nodes[0].id
         self.add_device("pc", "45678", "test-two", "")
+        self.assertEqual(("pc", 45678), (self.panel.book.nodes[0].host, self.panel.book.nodes[0].port))
         self.assertEqual(1, len(self.panel.book.nodes)); self.assertEqual(original, self.panel.book.nodes[0].id)
         self.assertEqual("测试电脑", self.panel.book.nodes[0].remark)
         self.assertEqual("45678", self.app.viewer_port.get())

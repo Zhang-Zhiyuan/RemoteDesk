@@ -171,9 +171,12 @@ public sealed class ReleaseScriptContractTests
             script,
             StringComparison.Ordinal);
         Assert.Contains(
-            "& wsl.exe -d $Distro --cd $wslRoot -- bash -lc",
+            "& wsl.exe -d $Distro --cd $wslRoot --exec bash -lc $testCommand",
             script,
             StringComparison.Ordinal);
+        Assert.Contains("command -v xvfb-run", script, StringComparison.Ordinal);
+        Assert.Contains("REMOTEDESK_RUN_TK_TESTS=1 REMOTEDESK_ISOLATED_XVFB=1 xvfb-run -a", script, StringComparison.Ordinal);
+        Assert.Contains("-nolisten tcp", script, StringComparison.Ordinal);
         Assert.DoesNotContain(
             @"cd ""$1"" && exec python3 -m unittest",
             script,
