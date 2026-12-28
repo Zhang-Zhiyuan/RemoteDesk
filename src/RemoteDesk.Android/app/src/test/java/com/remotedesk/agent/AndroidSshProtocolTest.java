@@ -56,7 +56,7 @@ public final class AndroidSshProtocolTest {
     }
     @Test public void wrongDeviceKeyReleasesNoProof() throws Exception {
         ByteArrayOutputStream output=new ByteArrayOutputStream();
-        assertThrows(IOException.class,()->AndroidSshProtocol.authenticate(new ByteArrayInputStream(hello(1)),output,ID,"wrong"));
+        assertThrows(AndroidSshProtocol.DeviceKeyRejected.class,()->AndroidSshProtocol.authenticate(new ByteArrayInputStream(hello(1)),output,ID,"wrong"));
         assertEquals(0,output.size());
     }
     @Test public void reflectedClientProofIsNotServerProof() throws Exception {
@@ -76,6 +76,7 @@ public final class AndroidSshProtocolTest {
             IOException ex=assertThrows(IOException.class,()->AndroidSshProtocol.authenticate(new ByteArrayInputStream(hello(code)),new ByteArrayOutputStream(),ID,KEY));
             assertEquals(code==2 || code==3,ex.getMessage().contains("不可达"));
             assertEquals(code==3,ex.getMessage().contains("WSL"));
+            assertEquals(code==0,ex instanceof AndroidSshProtocol.DeviceKeyRejected);
         }
     }
     @Test public void malformedProofInputsRejected() throws Exception {

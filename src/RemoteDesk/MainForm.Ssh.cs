@@ -290,6 +290,14 @@ public sealed partial class MainForm
 
     private Task OpenSshTerminalAsync() => OpenSshTerminalCoreAsync();
 
+    private void ApplyVerifiedSshKey(RelayOnlineDevice selected, RelayConnectionOptions route, string originalDraft, string key)
+    {
+        // A prompt or handshake can outlive a selection change or a fresh edit.
+        if (_relayKeySelection == RelayDeviceKeys.Scope(route) + ":" + selected.DeviceId &&
+            _relayViewerPasswordBox.Text == originalDraft)
+            _relayViewerPasswordBox.Text = key;
+    }
+
     private static SshTerminalProfile? CommandLogin(RelayConnectionOptions route, string alias)
     {
         try
@@ -460,8 +468,10 @@ public sealed partial class MainForm
         { SetRelayStatus("最多同时打开 8 个 SSH 终端，请先关闭不再使用的会话。", MutedTextColor); return; }
         long generation = _relayConfigurationGeneration;
         var profile = _settings.Viewer.SshProfiles.FirstOrDefault(item => item.HostKeyAlias == alias) ?? CommandLogin(route, alias);
+        string originalDraft = _relayViewerPasswordBox.Text;
         string key = GetSshDeviceKey(selected, route), user = profile?.Username ?? "", identity = profile?.IdentityFile ?? "";
-        if (configure || profile?.CanQuickConnect(alias, key) != true)
+        bool quickLogin = !configure && profile?.CanQuickConnect(alias, key) == true;
+        if (!quickLogin)
         {
             using var dialog = CreateSshConnectionDialog(display, Font, key, profile,
                 out TextBox username, out TextBox deviceKey, out TextBox identityFile,
@@ -479,7 +489,22 @@ public sealed partial class MainForm
         {
             SetRelayStatus($"正在连接 {display} 的 SSH...", MutedTextColor);
             string? reported = null;
-            connection = await SshRelayClient.OpenAsync(route, key, pending.Token, deviceFingerprint: value => reported = value);
+            try
+            {
+                connection = await SshRelayClient.OpenAsync(route, key, pending.Token, deviceFingerprint: value => reported = value);
+            }
+            catch (UnauthorizedAccessException) when (quickLogin && !_isClosing && !IsDisposed &&
+                generation == _relayConfigurationGeneration && !pending.IsCancellationRequested)
+            {
+                SetRelayStatus($"{display} 拒绝了设备密钥，请核对目标并输入当前密钥。", DangerColor);
+                using var prompt = CreateRelayDeviceKeyDialog(display, Font, out var input);
+                if (prompt.ShowDialog(this) != DialogResult.OK || _isClosing || IsDisposed ||
+                    generation != _relayConfigurationGeneration) throw new OperationCanceledException();
+                pending.Token.ThrowIfCancellationRequested();
+                key = input.Text;
+                reported = null;
+                connection = await SshRelayClient.OpenAsync(route, key, pending.Token, deviceFingerprint: value => reported = value);
+            }
             if (reported != null && !await SshHostKeyReview.HasSavedFingerprintAsync(
                 SshCommandProfiles.KnownHostsPath, alias, reported, pending.Token))
             {
@@ -493,6 +518,7 @@ public sealed partial class MainForm
             }
             if (_isClosing || IsDisposed || generation != _relayConfigurationGeneration) return;
             pending.Token.ThrowIfCancellationRequested();
+            ApplyVerifiedSshKey(selected, route, originalDraft, key);
             string? protectedKey = AppSettingsService.ProtectSecret(key);
             if (protectedKey is not null)
             {
@@ -575,6 +601,7 @@ public sealed partial class MainForm
             string display = selected.MachineName + " · " + system.Label;
             var onDisk = previous is null ? null : SshCommandProxy.ReadAvailableCredentials(previous, SshCommandProfiles.DefaultSettingsPath);
             string selectedKey = GetSshDeviceKey(selected, route);
+            string originalDraft = _relayViewerPasswordBox.Text;
             bool editedKey = _relayKeySelection == RelayDeviceKeys.Scope(route) + ":" + selected.DeviceId &&
                 _relayViewerPasswordBox.Text.Length > 0 && _relayViewerPasswordBox.Text != AppSettingsService.UnprotectSecret(
                     RelayDeviceKeys.Find(_settings.Relay.DeviceKeys, route with { DeviceId = selected.DeviceId }));
@@ -663,8 +690,7 @@ public sealed partial class MainForm
                     throw new IOException("设备密钥未保存，未配置 SSH 别名。");
                 }
             }
-            if (_relayKeySelection == RelayDeviceKeys.Scope(route) + ":" + selected.DeviceId)
-                _relayViewerPasswordBox.Text = key;
+            ApplyVerifiedSshKey(selected, route, originalDraft, key);
             SshAliasConfigResult result;
             if (!quickOpen) SshCommandProfiles.Save(profile);
             try { result = SshAliasConfig.Install(profile, helper, config, SshCommandProfiles.ManagedConfigPath, SshCommandProfiles.KnownHostsPath); }

@@ -28,8 +28,14 @@
     <string name="ssh_password_required">请填写目标账号密码，或选择已授权的 SSH 私钥。</string>
     <string name="ssh_secret_too_long">密码或私钥口令最多 4096 个字符。</string>
     <string name="ssh_device_key_required">请填写目标设备的 RemoteDesk 设备密钥。</string>
+    <string name="ssh_device_key_retry">请重新输入目标设备密钥</string>
     <string name="ssh_public_key_selected">选中的是公钥。请选择对应私钥，例如 id_ed25519，不要选择 .pub 文件。</string>
-    <string name="ssh_wsl_target">连接 WSL 发行版</string>
+    <string name="ssh_pair_direct_hint">首次配对需在电脑上确认。SSH 账号和端口会自动获取。</string>
+    <string name="ssh_pair_invalid">%1$s 的手机授权不可用。请检查目标账号或重新配对。</string>
+    <string name="ssh_repair_windows">重新配对 Windows</string>
+    <string name="ssh_repair_unix">重新登记这台手机</string>
+    <string name="ssh_codex_auto_reconnect">Codex 断线后自动重连</string>
+    <string name="ssh_codex_reconnecting">Codex 正在重连 · %1$d/%2$d</string>
     <string name="ssh_command_ready">命令已填入。确认处于 shell 提示符后按回车。</string>
     <string name="ssh_password_mode">将使用目标 SSH 账号密码登录。</string>
     <string name="ssh_key_reading">正在读取所选 SSH 私钥……</string>

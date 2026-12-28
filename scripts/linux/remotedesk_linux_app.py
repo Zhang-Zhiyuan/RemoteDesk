@@ -6981,22 +6981,30 @@ class RemoteDeskLinuxApp:
             return
         system = self._ssh_target_system(parent, target)
         quick = open_editor or pair_key or open_codex
+        key = self.relay_password.get().strip()
         if quick:
             try:
                 existing = ssh_terminal.editor_alias(options)
                 if existing:
-                    if open_codex:
-                        ssh_terminal.open_codex(existing, system)
-                    elif pair_key:
-                        ssh_terminal.open_key_pairing(existing, options)
-                        self.relay_status.config(text=f"正在终端检查 {existing} 的免密登录。")
-                    else:
-                        self._launch_ssh_editor(existing)
+                    saved = relay.load_device_key(options)
+                    if not key and not saved:
+                        self.relay_status.config(text="此 SSH 别名未保存设备密钥，请填写目标设备的密钥。")
+                        return
+                    if key and key != saved:
+                        if not messagebox.askokcancel("更新 SSH 设备密钥",
+                                f"验证当前填写的设备密钥，成功后更新 {existing} 并继续连接？\n"
+                                "只更新此设备的密钥，不改 SSH 账号、私钥或配置文件。", parent=self.root):
+                            return
+                        if self.closing or current != self.relay_options:
+                            return
+                        self._begin_ssh_verification(current, options, existing, key, open_editor, pair_key,
+                            system if open_codex else None, previous_key=saved)
+                        return
+                    self._launch_verified_ssh(existing, options, open_editor, pair_key, system if open_codex else None)
                     return
             except (OSError, ValueError) as error:
                 messagebox.showerror("SSH 别名不可用", str(error), parent=self.root)
                 return
-        key = self.relay_password.get().strip()
         if not key:
             self.relay_status.config(text="请填写所选设备的设备密钥；别名仅引用本用户加密保存的设备密钥。")
             return
@@ -7019,12 +7027,17 @@ class RemoteDeskLinuxApp:
             return
         if self.closing or current != self.relay_options:
             return
+        self._begin_ssh_verification(current, options, alias, key, open_editor, pair_key,
+            system if open_codex else None, username=username.strip(), identity_file=identity_file or None)
+
+    def _begin_ssh_verification(self, current, options, alias, key, open_editor, pair_key, codex_system,
+                                *, username=None, identity_file=None, previous_key=None):
         token, events = str(uuid4()), self.events
         operation = ssh_terminal.GateVerification(options, key,
             lambda verified: put_ui_event(events, "ssh_alias_verified", (token, verified)))
         self.ssh_alias_pending = dict(token=token, current=current, generation=self.relay_setup_generation,
-            alias=alias, username=username.strip(), options=options, key=key, identity_file=identity_file or None, operation=operation,
-            open_editor=open_editor, pair_key=pair_key, codex_system=system if open_codex else None)
+            alias=alias, username=username, options=options, key=key, identity_file=identity_file, operation=operation,
+            open_editor=open_editor, pair_key=pair_key, codex_system=codex_system, previous_key=previous_key)
         self.relay_ssh_alias_button.configure(text="取消 SSH 别名验证", state=tk.NORMAL)
         self.relay_status.config(text="正在验证中继与目标 SSH 设备门禁（最多 20 秒）；再次点击可取消，尚未保存配置。")
         operation.start()
@@ -7035,6 +7048,7 @@ class RemoteDeskLinuxApp:
         if pending is not None:
             pending["operation"].close()
             pending["key"] = ""
+            pending.pop("previous_key", None)
         if not getattr(self, "closing", False) and hasattr(self, "relay_ssh_alias_button"):
             self.relay_ssh_alias_button.configure(text="命令行别名（可选）…")
             self._update_relay_device_actions()
@@ -7045,6 +7059,7 @@ class RemoteDeskLinuxApp:
         if pending is None or token != pending["token"]:
             return
         self.ssh_alias_pending = None
+        previous_key = pending.pop("previous_key", None)
         self.relay_ssh_alias_button.configure(text="命令行别名（可选）…")
         self._update_relay_device_actions()
         if self.closing or pending["current"] != self.relay_options or pending["generation"] != self.relay_setup_generation:
@@ -7055,26 +7070,38 @@ class RemoteDeskLinuxApp:
             messagebox.showerror("SSH 别名未配置", "SSH 设备门禁验证失败或超时；请检查当前中继、设备密钥及目标 SSH 服务。原设备密钥和 SSH 配置未修改。", parent=self.root)
             return
         try:
-            result = ssh_terminal.configure_terminal_alias(pending["alias"], pending["username"], pending["options"], pending["key"],
-                identity_file=pending["identity_file"])
+            if previous_key is not None:
+                options = pending["options"]
+                if (ssh_terminal.editor_alias(options) != pending["alias"] or
+                        relay.load_device_key(options) != previous_key):
+                    raise ValueError("验证期间 SSH 别名或设备密钥已变化。未覆盖新设置，请重新连接。")
+                relay.save_device_key(options, pending["key"])
+                self.relay_status.config(text=f"已验证并更新 {pending['alias']} 的设备密钥。")
+            else:
+                result = ssh_terminal.configure_terminal_alias(pending["alias"], pending["username"], pending["options"], pending["key"],
+                    identity_file=pending["identity_file"])
+                self.relay_status.config(text=f"已配置：ssh {pending['alias']}。系统 SSH 负责登录和主机身份验证；不需要 GUI 保持运行。" +
+                                         (" 原配置备份：" + result["backup"] if result["backup"] else ""))
         except (OSError, ValueError) as error:
             messagebox.showerror("SSH 别名未配置", str(error) + "\n请审阅冲突或选择其他别名后再试。", parent=self.root)
             return
         finally:
             pending["key"] = ""
-        self.relay_status.config(text=f"已配置：ssh {pending['alias']}。系统 SSH 负责登录和主机身份验证；不需要 GUI 保持运行。" +
-                                 (" 原配置备份：" + result["backup"] if result["backup"] else ""))
-        if pending.get("codex_system"):
+        self._launch_verified_ssh(pending["alias"], pending["options"], pending.get("open_editor"),
+                                  pending.get("pair_key"), pending.get("codex_system"))
+
+    def _launch_verified_ssh(self, alias, options, open_editor, pair_key, codex_system):
+        if codex_system:
             try:
-                ssh_terminal.open_codex(pending["alias"], pending["codex_system"])
+                ssh_terminal.open_codex(alias, codex_system)
             except (OSError, ValueError) as error:
                 messagebox.showerror("Codex 会话", str(error), parent=self.root)
-        elif pending.get("open_editor"):
-            self._launch_ssh_editor(pending["alias"])
-        elif pending.get("pair_key"):
+        elif open_editor:
+            self._launch_ssh_editor(alias)
+        elif pair_key:
             try:
-                ssh_terminal.open_key_pairing(pending["alias"], pending["options"])
-                self.relay_status.config(text=f"正在终端检查 {pending['alias']} 的免密登录。")
+                ssh_terminal.open_key_pairing(alias, options)
+                self.relay_status.config(text=f"正在终端检查 {alias} 的免密登录。")
             except (OSError, ValueError) as error:
                 messagebox.showerror("SSH 免密登录", str(error), parent=self.root)
 

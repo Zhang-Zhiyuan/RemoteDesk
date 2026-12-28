@@ -54,6 +54,31 @@ public class AndroidSshPairingTest {
         assertEquals(windows, AndroidSshPairing.signer(windows,"a"));
     }
 
+    @Test public void directDiscoveryCanFillOrOmitIdOnlyForOneMatchingAddress() {
+        var desk = new AndroidDirectSshTarget("Example.TEST", 56565);
+        String known = AndroidSshPairing.scope(null, desk, ID);
+        String manual = AndroidSshPairing.scope(null, desk, "");
+        String another = manual + "22222222-2222-4222-8222-222222222222";
+        String differentPort = AndroidSshPairing.scope(null, new AndroidDirectSshTarget("example.test", 56566), ID);
+        assertEquals(known, AndroidSshPairing.directCandidate(desk, "", java.util.Set.of(known, differentPort)));
+        assertEquals(manual, AndroidSshPairing.directCandidate(desk, ID, java.util.Set.of(manual)));
+        assertNull(AndroidSshPairing.directCandidate(desk, ID, java.util.Set.of(another)));
+        assertNull(AndroidSshPairing.directCandidate(desk, "", java.util.Set.of(known, another)));
+        assertNull(AndroidSshPairing.directCandidate(desk, ID, java.util.Set.of(another, manual)));
+        assertNull(AndroidSshPairing.directCandidate(desk, ID, java.util.Set.of(manual, known)));
+        assertNull(AndroidSshPairing.directCandidate(desk, "", java.util.Set.of(differentPort, "windows/relay")));
+    }
+
+    @Test public void lostOrReplacedPhoneKeyDoesNotAuthenticateFromSavedMetadata() throws Exception {
+        byte[] current = { 1, 2, 3 };
+        String expected = AndroidSshProtocol.fingerprint(current);
+        AndroidSshPairing.checkPhoneKey(expected, current);
+        assertThrows(AndroidSshPairing.MissingIdentity.class, () ->
+            AndroidSshPairing.checkPhoneKey(expected, new byte[]{3, 2, 1}));
+        assertThrows(AndroidSshPairing.MissingIdentity.class, () -> AndroidSshPairing.checkPhoneKey(null, current));
+        assertThrows(AndroidSshPairing.MissingIdentity.class, () -> AndroidSshPairing.checkPhoneKey("", current));
+    }
+
     @Test public void pairOnlyHandshakeHasNoDesktopFallback() throws Exception {
         byte[] greeting = new byte[37];
         System.arraycopy("RDK1".getBytes(StandardCharsets.US_ASCII),0,greeting,0,4);

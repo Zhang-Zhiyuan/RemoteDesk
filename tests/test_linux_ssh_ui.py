@@ -535,6 +535,61 @@ class SshUiTests(unittest.TestCase):
             self.ui._configure_terminal_ssh_alias()
             configure.assert_not_called()
 
+    def test_editor_and_codex_use_verified_current_device_key_without_rewriting_alias(self):
+        self.target(["ssh"])
+        with mock.patch.object(app.ssh_terminal, "editor_alias", return_value="rd-owned"), \
+                mock.patch.object(relay, "load_device_key", return_value="old-key"), \
+                mock.patch.object(relay, "save_device_key") as save, \
+                mock.patch.object(app.messagebox, "askokcancel", return_value=True), \
+                mock.patch.object(app.ssh_terminal, "GateVerification") as gate, \
+                mock.patch.object(app.ssh_terminal, "configure_terminal_alias") as configure, \
+                mock.patch.object(app.ssh_terminal, "open_codex") as codex, \
+                mock.patch.object(self.ui, "_launch_ssh_editor") as editor:
+            for use_codex in (True, False):
+                self.ui._configure_terminal_ssh_alias(open_codex=use_codex, open_editor=not use_codex)
+                pending = self.ui.ssh_alias_pending
+                self.assertEqual("owned-device-key", gate.call_args.args[1])
+                save.assert_not_called()
+                self.ui._finish_ssh_alias_verification((pending["token"], True))
+                self.assertEqual("", pending["key"])
+                self.assertNotIn("previous_key", pending)
+                save.assert_called_once_with(pending["options"], "owned-device-key")
+                save.reset_mock()
+            codex.assert_called_once_with("rd-owned", "linux")
+            editor.assert_called_once_with("rd-owned")
+            configure.assert_not_called()
+
+    def test_existing_ssh_alias_rejects_stale_or_failed_device_key_change(self):
+        self.target(["ssh"])
+        with mock.patch.object(app.ssh_terminal, "editor_alias", return_value="rd-owned"), \
+                mock.patch.object(relay, "load_device_key", return_value="old-key") as current, \
+                mock.patch.object(relay, "save_device_key") as save, \
+                mock.patch.object(app.messagebox, "askokcancel", return_value=True), \
+                mock.patch.object(app.messagebox, "showerror") as error, \
+                mock.patch.object(app.ssh_terminal, "GateVerification"), \
+                mock.patch.object(app.ssh_terminal, "open_codex") as codex:
+            for verified in (False, True):
+                self.ui._configure_terminal_ssh_alias(open_codex=True)
+                pending = self.ui.ssh_alias_pending
+                if verified:
+                    current.return_value = "changed-while-waiting"
+                self.ui._finish_ssh_alias_verification((pending["token"], verified))
+                self.assertEqual("", pending["key"])
+                self.assertNotIn("previous_key", pending)
+            self.assertEqual(2, error.call_count)
+            codex.assert_not_called()
+            save.assert_not_called()
+
+    def test_existing_ssh_alias_with_matching_key_skips_login_prompt(self):
+        self.target(["ssh"])
+        with mock.patch.object(app.ssh_terminal, "editor_alias", return_value="rd-owned"), \
+                mock.patch.object(relay, "load_device_key", return_value="owned-device-key"), \
+                mock.patch.object(app.messagebox, "askokcancel") as confirm, \
+                mock.patch.object(app.ssh_terminal, "open_codex") as codex:
+            self.ui._configure_terminal_ssh_alias(open_codex=True)
+            codex.assert_called_once_with("rd-owned", "linux")
+            confirm.assert_not_called()
+
     def test_alias_conflict_has_clear_error_and_no_success_status(self):
         self.target(["ssh"])
         with mock.patch.object(self.ui, "_ask_terminal_alias", return_value="5090"), \

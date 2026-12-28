@@ -265,6 +265,25 @@ public sealed class SshMainFormTests
     });
 
     [Fact]
+    public void VerifiedSshKeyReplacesStaleDraftButNeverAChangedDeviceOrNewEdit() => OnSta(() =>
+    {
+        using var main = CreatePreview();
+        var route = new RelayConnectionOptions("owned.invalid", 56567, new string('t', 32), new string('A', 64), Device.DeviceId);
+        var field = Field<TextBox>(main, "_relayViewerPasswordBox");
+        var selection = typeof(MainForm).GetField("_relayKeySelection", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        selection.SetValue(main, RelayDeviceKeys.Scope(route) + ":" + Device.DeviceId);
+        field.Text = "old";
+        Call(main, "ApplyVerifiedSshKey", Device, route, "old", "corrected");
+        Assert.Equal("corrected", Call(main, "GetSshDeviceKey", Device, route));
+        field.Text = "new-edit";
+        Call(main, "ApplyVerifiedSshKey", Device, route, "corrected", "ignored");
+        Assert.Equal("new-edit", field.Text);
+        selection.SetValue(main, RelayDeviceKeys.Scope(route) + ":bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        Call(main, "ApplyVerifiedSshKey", Device, route, "new-edit", "wrong-device");
+        Assert.Equal("new-edit", field.Text);
+    });
+
+    [Fact]
     public void SshTargetCannotBorrowDifferentDesktopDevicesKeyDraft() => OnSta(() =>
     {
         using var main = CreatePreview();

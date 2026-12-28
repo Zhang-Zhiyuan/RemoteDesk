@@ -39,9 +39,13 @@ public final class AndroidSshTerminalActivity extends Activity {
     private AndroidDirectSshTarget direct;
     private AndroidDirectSshTarget desk;
     private String pairingId = "", pairingScope, sessionScope;
+    private String alternateScope, alternatePin, sessionPhoneKey;
+    private boolean authorizationFailed;
+    private boolean requireDeviceKey;
     private AndroidSshPairing.Profile paired;
     private android.widget.CheckBox useDevice, registerPhone;
     private TextView pairingHint;
+    private Button repairPairing;
     private boolean renewPairing;
     private volatile AndroidRelayNetworkSelector.Dial pairing;
     private enum PairStep { NONE, REGISTER, VERIFY }
@@ -176,6 +180,19 @@ public final class AndroidSshTerminalActivity extends Activity {
             if (login == AndroidSshLogin.WINDOWS) {
                 pairingScope = AndroidSshPairing.scope(target, desk, pairingId);
                 paired = AndroidSshPairing.saved(this, pairingScope);
+                if (desk != null && paired == null) {
+                    String candidate = AndroidSshPairing.directCandidate(this, desk, pairingId);
+                    var previous = candidate == null ? null : AndroidSshPairing.saved(this, candidate);
+                    if (previous != null && previous.port > 0) {
+                        String alias = new AndroidDirectSshTarget(desk.host, previous.port).alias();
+                        String pin = new AndroidSshHostKeys(this).get(alias);
+                        if (!pin.isEmpty()) {
+                            alternateScope = candidate;
+                            alternatePin = pin;
+                            paired = previous;
+                        }
+                    }
+                }
                 if (desk != null && paired != null) {
                     if (paired.port > 0) direct = new AndroidDirectSshTarget(desk.host, paired.port);
                     else paired = null;
@@ -242,6 +259,10 @@ public final class AndroidSshTerminalActivity extends Activity {
             if (desk == null) form.addView(useDevice);
             pairingHint = AndroidUiTheme.createSectionSubtitle(this, "");
             form.addView(pairingHint);
+            repairPairing = button(getString(login == AndroidSshLogin.WINDOWS ?
+                R.string.ssh_repair_windows : R.string.ssh_repair_unix), v -> repairLogin());
+            AndroidUiTheme.styleInlineAction(this, repairPairing, true);
+            form.addView(repairPairing);
         }
         LinearLayout manual = new LinearLayout(this);
         manual.setOrientation(LinearLayout.VERTICAL);
@@ -287,13 +308,6 @@ public final class AndroidSshTerminalActivity extends Activity {
                 manual.setVisibility(checked ? View.GONE : View.VISIBLE);
                 refreshPairing();
             });
-            if (login == AndroidSshLogin.WINDOWS) advanced.addView(button("重新配对 Windows", v -> {
-                renewPairing = true;
-                useDevice.setChecked(true);
-                setAdvanced(false);
-                refreshPairing();
-                deviceKey.requestFocus();
-            }));
             refreshPairing();
         } else if (direct == null) {
             if (savedKey.isEmpty()) {
@@ -306,7 +320,7 @@ public final class AndroidSshTerminalActivity extends Activity {
             }
         }
         reconnectCodex = new android.widget.CheckBox(this);
-        reconnectCodex.setText("Codex 断线后自动重连");
+        reconnectCodex.setText(R.string.ssh_codex_auto_reconnect);
         reconnectCodex.setTextColor(AndroidUiTheme.TEXT);
         reconnectCodex.setChecked(true);
         reconnectCodex.setMinHeight(AndroidDisplay.dp(this, 48));
@@ -424,19 +438,38 @@ public final class AndroidSshTerminalActivity extends Activity {
         if (!destroyed && codexView == null) disconnect(note);
     }
 
+    private void repairLogin() {
+        if (connection != null || pairing != null || identityBusy || paired == null) return;
+        setAdvanced(false);
+        if (login == AndroidSshLogin.WINDOWS) {
+            renewPairing = true;
+            useDevice.setChecked(true);
+            refreshPairing();
+            deviceKey.requestFocus();
+        } else {
+            useDevice.setChecked(false);
+            username.setText(paired.user);
+            registerPhone.setChecked(true);
+            password.requestFocus();
+        }
+    }
+
     private void refreshPairing() {
         if (useDevice == null) return;
+        repairPairing.setVisibility(paired != null && useDevice.isChecked() && !renewPairing
+            ? View.VISIBLE : View.GONE);
         if (login != AndroidSshLogin.WINDOWS) {
             useDevice.setVisibility(paired == null ? View.GONE : View.VISIBLE);
             pairingHint.setVisibility(paired != null && useDevice.isChecked() ? View.VISIBLE : View.GONE);
-            if (paired != null) pairingHint.setText(getString(R.string.ssh_pair_unix_ready, paired.user));
+            if (paired != null) pairingHint.setText(getString(authorizationFailed ?
+                R.string.ssh_pair_invalid : R.string.ssh_pair_unix_ready, paired.user));
             return;
         }
         boolean pending = paired == null || renewPairing;
         deviceKey.setVisibility(desk == null || pending ? View.VISIBLE : View.GONE);
         pairingHint.setVisibility(useDevice.isChecked() ? View.VISIBLE : View.GONE);
         pairingHint.setText(pending ? getString(R.string.ssh_pair_first) :
-            getString(R.string.ssh_pair_ready, paired.user));
+            getString(authorizationFailed ? R.string.ssh_pair_invalid : R.string.ssh_pair_ready, paired.user));
     }
 
     private void cancelPairing() {
@@ -474,6 +507,8 @@ public final class AndroidSshTerminalActivity extends Activity {
                     if (pairing != attempt || destroyed || !foreground) return;
                     cancelPairing();
                     paired = profile;
+                    alternateScope = alternatePin = null;
+                    authorizationFailed = false;
                     renewPairing = false;
                     if (desk != null) direct = new AndroidDirectSshTarget(desk.host, paired.port);
                     refreshPairing();
@@ -514,7 +549,7 @@ public final class AndroidSshTerminalActivity extends Activity {
             disconnect("服务器登录已变化，请从在线列表重新打开 SSH。"); return;
         }
         boolean managed = useDevice != null && useDevice.isChecked();
-        String key = deviceKey.length() == 0 ? savedKey : deviceKey.getText().toString();
+        String key = deviceKey.length() == 0 && !requireDeviceKey ? savedKey : deviceKey.getText().toString();
         if (managed && login == AndroidSshLogin.WINDOWS && (paired == null || renewPairing)) {
             if (key.trim().isEmpty() || key.length() > 4096) {
                 loginError(deviceKey, R.string.ssh_device_key_required);
@@ -560,7 +595,8 @@ public final class AndroidSshTerminalActivity extends Activity {
             return;
         }
         keepAliveId = sessionId;
-        sessionScope = managed ? AndroidSshPairing.signer(pairingScope, user) : null;
+        sessionScope = managed ? AndroidSshPairing.signer(alternateScope == null ? pairingScope : alternateScope, user) : null;
+        sessionPhoneKey = managed ? paired.fingerprint : null;
         if (register) registerPhone.setChecked(false);
         ++selectionGeneration; // A pending provider read must not replace the chosen authentication mode.
         password.setText(""); deviceKey.setText("");
@@ -592,7 +628,8 @@ public final class AndroidSshTerminalActivity extends Activity {
         updateKeyMode();
         if (asCodex && reconnectCodex.isChecked()) recovery = register ?
             new AndroidCodexRecovery(new byte[0], null) : new AndroidCodexRecovery(secret, privateKey);
-        connectAttempt(asCodex, sessionId, key, user, secret, privateKey, null, register ? PairStep.REGISTER : PairStep.NONE);
+        connectAttempt(asCodex, sessionId, key, user, secret, privateKey, managed ? alternatePin : null,
+            register ? PairStep.REGISTER : PairStep.NONE);
     }
 
     private void connectAttempt(boolean asCodex, String sessionId, String key, String user,
@@ -601,12 +638,46 @@ public final class AndroidSshTerminalActivity extends Activity {
         final AndroidSshConnection[] owner = new AndroidSshConnection[1];
         AndroidSshConnection next = new AndroidSshConnection(this, new AndroidSshConnection.Listener() {
             private boolean current() { return !destroyed && connection == owner[0]; }
-            @Override public void verifyRegistration(String fingerprint) {
+            @Override public void verifyRegistration(String fingerprint, String phoneFingerprint) {
                 ui.post(() -> {
                     if (!current() || step != PairStep.REGISTER || fingerprint == null) return;
                     sessionScope = AndroidSshPairing.signer(pairingScope, user);
+                    sessionPhoneKey = phoneFingerprint;
                     status.setText(R.string.ssh_pair_verifying);
                     connectAttempt(asCodex, sessionId, key, user, new byte[0], null, fingerprint, PairStep.VERIFY);
+                });
+            }
+            @Override public void verified(AndroidSshPairing.Profile profile) {
+                ui.post(() -> {
+                    if (!current() || step != PairStep.VERIFY) return;
+                    paired = profile;
+                    authorizationFailed = false;
+                    useDevice.setChecked(true);
+                    refreshPairing();
+                });
+            }
+            @Override public void pairingRejected(String text) {
+                ui.post(() -> {
+                    if (!current()) return;
+                    if (paired != null && step == PairStep.NONE) {
+                        authorizationFailed = true;
+                        refreshPairing();
+                    }
+                    connectionEnded(text, false, sessionId, key, user);
+                });
+            }
+            @Override public void deviceKeyRejected(String text) {
+                ui.post(() -> {
+                    if (!current()) return;
+                    // The SSH identity and the device gate are independent. Do not
+                    // erase a pairing or silently retry a rejected history entry.
+                    requireDeviceKey = true;
+                    deviceKey.setHint(R.string.ssh_device_key_retry);
+                    connectionEnded(text, false, sessionId, key, user);
+                    if (loginPanel.getVisibility() == View.VISIBLE) {
+                        if (deviceKey.getParent() == advanced) setAdvanced(true);
+                        deviceKey.requestFocus();
+                    }
                 });
             }
             @Override public boolean confirmHostKey(String fingerprint) throws Exception {
@@ -630,10 +701,7 @@ public final class AndroidSshTerminalActivity extends Activity {
                 status.setText(text);
                 if (!asCodex) terminal.evaluateJavascript("sshEnabled(" + text.startsWith("SSH 已连接") + "," + sessionGeneration + ")", null);
                 if (text.startsWith("SSH 已连接")) {
-                    if (step == PairStep.VERIFY) {
-                        paired = AndroidSshPairing.saved(AndroidSshTerminalActivity.this, pairingScope);
-                        if (paired != null) { useDevice.setChecked(true); refreshPairing(); }
-                    }
+                    if (sessionScope != null && authorizationFailed) { authorizationFailed = false; refreshPairing(); }
                     sshConnected = true;
                     AndroidSshKeepAliveService.markConnected(sessionId);
                     devicesButton.setContentDescription("返回设备列表，保持" + (asCodex ? " Codex 会话" : " SSH 连接"));
@@ -672,7 +740,7 @@ public final class AndroidSshTerminalActivity extends Activity {
             @Override public void ended(String text, boolean transientFailure) {
                 ui.post(() -> { if (current()) connectionEnded(text, transientFailure, sessionId, key, user); });
             }
-        }, asCodex, expectedFingerprint, sessionScope);
+        }, asCodex, expectedFingerprint, sessionScope, sessionPhoneKey);
         if (step != PairStep.NONE) next.unixRegistration(pairingScope, step == PairStep.VERIFY);
         // Listener callbacks must be fenced to the exact session, never a later retry.
         owner[0] = next;
@@ -699,7 +767,7 @@ public final class AndroidSshTerminalActivity extends Activity {
         pendingOutput = null;
         if (outputWait != null) { outputWait.countDown(); outputWait = null; }
         old.close();
-        status.setText("Codex 正在重连 · " + state.attempts() + "/" + state.limit());
+        status.setText(getString(R.string.ssh_codex_reconnecting, state.attempts(), state.limit()));
         codexView.reconnecting(state.attempts(), state.limit());
         pendingRetry = () -> {
             pendingRetry = null;
@@ -867,6 +935,12 @@ public final class AndroidSshTerminalActivity extends Activity {
                         try { keys.forget(alias); removed = true; } catch (IOException ex) { removed = false; }
                         final boolean success = removed;
                         ui.post(() -> { if (!destroyed) { identityBusy = false; connect.setEnabled(pageReady);
+                            if (success && alternateScope != null) {
+                                alternateScope = alternatePin = null;
+                                paired = null;
+                                direct = desk;
+                                refreshPairing();
+                            }
                             status.setText(success ? "仅此设备的 SSH 主机身份已忘记；下次连接必须重新核实指纹。" : "无法忘记 SSH 主机身份，原身份保留。"); } });
                     }).start();
                 }).show();

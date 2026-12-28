@@ -18,6 +18,10 @@ import org.json.JSONObject;
 final class AndroidSshProtocol {
     private AndroidSshProtocol() { }
 
+    static final class DeviceKeyRejected extends IOException {
+        DeviceKeyRejected() { super("设备密钥验证失败，请核对所选设备并输入当前密钥。"); }
+    }
+
     static boolean available(JSONObject directory, JSONObject device) {
         if (!Boolean.TRUE.equals(directory.opt("sshTunneling"))) return false;
         JSONArray services = device.optJSONArray("services");
@@ -67,7 +71,7 @@ final class AndroidSshProtocol {
                 throw new IOException("SSH 设备身份不符，已拒绝连接。");
             byte[] nonce = Arrays.copyOfRange(hello, 4, 36);
             if (!MessageDigest.isEqual(proof(key, "server", id, nonce), Arrays.copyOfRange(hello, 72, 104)))
-                throw new IOException("SSH 设备密钥不正确或身份不符，已拒绝连接。");
+                throw new DeviceKeyRejected();
             byte[] client = proof(key, "client", id, nonce);
             try { output.write(client); output.flush(); } finally { Arrays.fill(client, (byte) 0); }
             int accepted = input.read();
@@ -81,6 +85,7 @@ final class AndroidSshProtocol {
                     "需要检查 sshd 路径、配置和主机密钥", "需要以管理员身份运行 RemoteDesk", "安装后尚未注册 sshd 服务"};
                 throw new IOException("目标 Windows " + reasons[accepted - 20] + "。");
             }
+            if (accepted == 0) throw new DeviceKeyRejected();
             if (accepted != 1) throw new IOException("目标主机拒绝 SSH 设备认证。");
         } finally { Arrays.fill(key, (byte) 0); }
     }

@@ -11,6 +11,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Set;
 import java.util.function.Consumer;
 import org.json.JSONObject;
 
@@ -42,6 +43,33 @@ final class AndroidSshPairing {
         return (login == AndroidSshLogin.WSL ? "wsl/" : "linux/") + alias;
     }
 
+    // Manual entry may lack the device ID returned by LAN discovery. Only bridge
+    // that difference for one unambiguous endpoint with a previously pinned host.
+    static String directCandidate(AndroidDirectSshTarget desk, String deviceId, Set<String> scopes) {
+        String prefix = scope(null, desk, "");
+        if (scopes.contains(prefix + deviceId)) return null;
+        String only = null;
+        for (String entry : scopes) {
+            if (!entry.startsWith(prefix)) continue;
+            if (only != null || (!deviceId.isEmpty() && !entry.equals(prefix))) return null;
+            only = entry;
+        }
+        return only;
+    }
+
+    static String directCandidate(Context context, AndroidDirectSshTarget desk, String deviceId) {
+        return directCandidate(desk, deviceId, prefs(context).getAll().keySet());
+    }
+
+    static final class MissingIdentity extends IOException {
+        MissingIdentity() { super("手机登录密钥已丢失或更换，请重新配对。"); }
+    }
+
+    static void checkPhoneKey(String expected, byte[] publicKey) throws Exception {
+        if (expected == null || !AndroidSshProtocol.fingerprint(publicKey).equals(expected))
+            throw new MissingIdentity();
+    }
+
     static String signer(String scope, String user) {
         return scope.startsWith("windows/") ? scope : scope + "/user/" + user;
     }
@@ -60,15 +88,17 @@ final class AndroidSshPairing {
         } catch (Exception invalid) { return null; }
     }
 
-    static void save(Context context, String scope, Profile profile) throws Exception {
+    static Profile save(Context context, String scope, Profile profile, String registeredKey) throws Exception {
         SharedPreferences p = prefs(context);
         if (!p.contains(scope) && p.getAll().size() >= 256) throw new IOException("手机上已保存的 SSH 配对过多。");
         JSONObject data = new JSONObject().put("Username", profile.user);
         AndroidSshIdentity local = AndroidSshIdentity.load(signer(scope, profile.user), false);
-        try { data.put("PhoneKey", AndroidSshProtocol.fingerprint(local.getPublicKeyBlob())); }
+        try { checkPhoneKey(registeredKey, local.getPublicKeyBlob()); }
         finally { local.clear(); }
+        data.put("PhoneKey", registeredKey);
         if (profile.port != 0) data.put("Port", profile.port);
         if (!p.edit().putString(scope, data.toString()).commit()) throw new IOException("无法保存配对结果，请检查手机存储空间。");
+        return new Profile(profile.user, profile.port, registeredKey);
     }
 
     private static Profile parseProfile(JSONObject reply) throws IOException {
@@ -110,8 +140,7 @@ final class AndroidSshPairing {
             dial.checkOpen();
             if (relay == null && profile.port == 0)
                 throw new IOException("授权已确认，但 Windows SSH 仅监听本机。请改从公网中继连接。");
-            save(context, scope, profile);
-            return new Profile(profile.user, profile.port, AndroidSshProtocol.fingerprint(identity.getPublicKeyBlob()));
+            return save(context, scope, profile, AndroidSshProtocol.fingerprint(identity.getPublicKeyBlob()));
         } catch (EOFException end) {
             throw new IOException("目标未完成配对。请确认被控端为新版 Windows RemoteDesk，且已开启 SSH。");
         }

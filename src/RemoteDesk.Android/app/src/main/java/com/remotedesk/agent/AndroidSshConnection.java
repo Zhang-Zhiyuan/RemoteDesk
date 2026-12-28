@@ -28,7 +28,10 @@ import javax.net.ssl.SSLSocket;
 final class AndroidSshConnection implements AutoCloseable {
     interface Listener {
         boolean confirmHostKey(String fingerprint) throws Exception;
-        void verifyRegistration(String fingerprint);
+        void verifyRegistration(String fingerprint, String phoneFingerprint);
+        void verified(AndroidSshPairing.Profile profile);
+        void deviceKeyRejected(String text);
+        void pairingRejected(String text);
         void status(String text);
         void output(byte[] bytes) throws Exception; // Backpressure: caller acknowledges parsing before returning.
         void ended(String text, boolean transientFailure);
@@ -39,7 +42,7 @@ final class AndroidSshConnection implements AutoCloseable {
     private final Listener listener;
     private final AndroidSshHostKeys hostKeys;
     private final boolean codex;
-    private final String pairedScope;
+    private final String pairedScope, phoneFingerprint;
     private String registerUnix, verifyUnix;
     boolean isCodexSession() { return codex; }
     private final AndroidRelayNetworkSelector.Dial dial = new AndroidRelayNetworkSelector.Dial();
@@ -63,13 +66,15 @@ final class AndroidSshConnection implements AutoCloseable {
     }
 
     AndroidSshConnection(Context context, Listener listener, boolean codex, String expectedFingerprint) {
-        this(context, listener, codex, expectedFingerprint, null);
+        this(context, listener, codex, expectedFingerprint, null, null);
     }
 
-    AndroidSshConnection(Context context, Listener listener, boolean codex, String expectedFingerprint, String pairedScope) {
+    AndroidSshConnection(Context context, Listener listener, boolean codex, String expectedFingerprint,
+                         String pairedScope, String phoneFingerprint) {
         this.context = context.getApplicationContext(); this.listener = listener;
         this.codex = codex;
         this.pairedScope = pairedScope;
+        this.phoneFingerprint = phoneFingerprint;
         hostFingerprint = expectedFingerprint;
         hostKeys = new AndroidSshHostKeys(this.context);
     }
@@ -87,7 +92,7 @@ final class AndroidSshConnection implements AutoCloseable {
         else registerUnix = profile;
     }
 
-    private void registerPhone(String scope, String user) throws Exception {
+    private String registerPhone(String scope, String user) throws Exception {
         listener.status("正在为已登录的 Linux 账号登记手机公钥…");
         var identity = AndroidSshIdentity.load(AndroidSshPairing.signer(scope, user), true);
         byte[] line = (identity.publicLine() + "\n").getBytes(StandardCharsets.US_ASCII);
@@ -113,6 +118,7 @@ final class AndroidSshConnection implements AutoCloseable {
             checkOpen();
             if (setup.getExitStatus() != 0)
                 throw new IOException("手机公钥登记失败，请确认目标为 Linux / WSL，已安装 Python 3，且此账号可更新 SSH 授权文件。");
+            return AndroidSshProtocol.fingerprint(identity.getPublicKeyBlob());
         } finally {
             deadline.cancel(false);
             setup.disconnect();
@@ -161,7 +167,17 @@ final class AndroidSshConnection implements AutoCloseable {
     private void run(AndroidRelay.Options target, AndroidDirectSshTarget direct, String key, String username, byte[] password, byte[] privateKey) {
         JSch jsch = new JSch();
         boolean readingOutput = false;
+        boolean authenticating = false;
         try {
+            // Check the registered identity before opening a network channel, including on retries.
+            if (pairedScope != null) {
+                var identity = AndroidSshIdentity.load(pairedScope, false);
+                try {
+                    AndroidSshPairing.checkPhoneKey(phoneFingerprint, identity.getPublicKeyBlob());
+                    jsch.addIdentity(identity, null);
+                } catch (Exception failure) { identity.clear(); throw failure; }
+            }
+            checkOpen();
             listener.status(direct == null ? "正在核对 SSH 能力与设备身份……" : "正在直连 " + direct.address() + "……");
             ScheduledFuture<?> timeout = DEADLINES.schedule(dial::close, 20, TimeUnit.SECONDS);
             Socket socket;
@@ -215,14 +231,14 @@ final class AndroidSshConnection implements AutoCloseable {
                 @Override public InputStream getInputStream(Socket value) throws IOException { return value.getInputStream(); }
                 @Override public OutputStream getOutputStream(Socket value) throws IOException { return value.getOutputStream(); }
             });
-            if (pairedScope != null) jsch.addIdentity(AndroidSshIdentity.load(pairedScope, false), null);
-            else if (privateKey == null) session.setPassword(password);
-            else try { jsch.addIdentity("selected-target-key", privateKey, null, password.length == 0 ? null : password); }
+            if (pairedScope == null && privateKey == null) session.setPassword(password);
+            else if (privateKey != null) try { jsch.addIdentity("selected-target-key", privateKey, null, password.length == 0 ? null : password); }
             catch (com.jcraft.jsch.JSchException ex) {
                 throw new IOException("所选 SSH 私钥无法解析或算法不受当前 Android 加密组件支持；请检查私钥格式与口令。", ex);
             }
             listener.status("正在验证 SSH 主机身份并登录目标账号……");
-            try { session.connect(20000); }
+            authenticating = true;
+            try { session.connect(20000); authenticating = false; }
             finally {
                 Arrays.fill(password, (byte) 0); session.setPassword((byte[]) null);
                 if (privateKey != null) Arrays.fill(privateKey, (byte) 0);
@@ -232,13 +248,14 @@ final class AndroidSshConnection implements AutoCloseable {
             session.setServerAliveInterval(15000);
             session.setServerAliveCountMax(2);
             if (registerUnix != null) {
-                registerPhone(registerUnix, username);
+                String registered = registerPhone(registerUnix, username);
                 session.disconnect();
-                if (!closed.get()) listener.verifyRegistration(hostFingerprint);
+                if (!closed.get()) listener.verifyRegistration(hostFingerprint, registered);
                 return;
             }
             if (verifyUnix != null)
-                AndroidSshPairing.save(context, verifyUnix, new AndroidSshPairing.Profile(username, 0));
+                listener.verified(AndroidSshPairing.save(context, verifyUnix,
+                    new AndroidSshPairing.Profile(username, 0), phoneFingerprint));
             if (codex) {
                 ChannelExec exec = (ChannelExec) session.openChannel("exec");
                 exec.setPty(false);
@@ -271,6 +288,18 @@ final class AndroidSshConnection implements AutoCloseable {
                 listener.ended(message, codex && channel.getExitStatus() != 78 && channel.getExitStatus() != 127);
             }
         } catch (Exception ex) {
+            if (!closed.get() && ex instanceof AndroidSshProtocol.DeviceKeyRejected) {
+                listener.deviceKeyRejected(ex.getMessage());
+                return;
+            }
+            if (!closed.get() && pairedScope != null && trustFailure == null &&
+                    (ex instanceof AndroidSshPairing.MissingIdentity ||
+                     (authenticating && verifyUnix == null && ex instanceof com.jcraft.jsch.JSchException &&
+                      String.valueOf(ex.getMessage()).startsWith("Auth fail")))) {
+                listener.pairingRejected(ex instanceof AndroidSshPairing.MissingIdentity ? ex.getMessage() :
+                    "目标未接受手机公钥。请核对账号或重新配对。");
+                return;
+            }
             if (!closed.get()) listener.ended(trustFailure != null ? trustFailure :
                 ex instanceof AndroidRelay.IdentityFailure ? ex.getMessage() :
                 ex instanceof IOException && ex.getMessage() != null && ex.getMessage().matches(".*[\\p{IsHan}].*") ? ex.getMessage() :

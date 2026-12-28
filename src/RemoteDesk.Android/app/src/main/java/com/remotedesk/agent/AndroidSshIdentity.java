@@ -37,7 +37,7 @@ final class AndroidSshIdentity implements Identity {
                 KeyStore.PrivateKeyEntry entry = (KeyStore.PrivateKeyEntry)store.getEntry(alias, null);
                 return new AndroidSshIdentity(new KeyPair(entry.getCertificate().getPublicKey(), entry.getPrivateKey()));
             }
-            if (!create) throw new IOException("手机上的配对密钥已不可用，请重新配对。");
+            if (!create) throw new AndroidSshPairing.MissingIdentity();
             KeyPairGenerator gen = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
             gen.initialize(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
                 .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))

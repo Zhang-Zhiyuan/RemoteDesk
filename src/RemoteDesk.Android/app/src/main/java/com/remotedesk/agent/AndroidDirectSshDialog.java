@@ -47,7 +47,7 @@ final class AndroidDirectSshDialog {
             portTitle.setText(index == 0 ? "RemoteDesk 端口" : "SSH 端口");
             port.setHint(index == 0 ? "自动探测" : index == 1 ? "22" : "WSL 映射端口");
             port.setContentDescription(portTitle.getText());
-            if (index == 0) hint.setText("首次配对需在电脑上确认。SSH 账号和端口会自动获取。");
+            if (index == 0) hint.setText(R.string.ssh_pair_direct_hint);
             else hint.setText(index == 2 ? R.string.ssh_direct_wsl_hint : R.string.ssh_direct_system_hint);
         };
         fill.run();
