@@ -84,7 +84,7 @@ function panel(android = false, extra = {}) {
     if (android) ctx.RemoteCodex = {};
     for (const script of scripts) script.runInContext(ctx);
     const body = new Element('div');
-    return {body, sources, copies, document, itemContent:ctx.itemContent, render:text => ctx.renderMarkdown(body, text)};
+    return {body, sources, copies, document, ctx, itemContent:ctx.itemContent, render:text => ctx.renderMarkdown(body, text)};
 }
 
 test('Codex headings, emphasis, quotes and ordered and unordered lists preserve structure', () => {
@@ -95,6 +95,47 @@ test('Codex headings, emphasis, quotes and ordered and unordered lists preserve 
     assert.equal(body.all('ol')[0].start, 3);
     assert.deepEqual(body.all('ol')[0].all('li').map(li => li.textContent), ['构建', '测试']);
     assert.deepEqual(body.all('ul')[0].all('li').map(li => li.textContent), ['Windows', 'Linux']);
+});
+
+test('Android and desktop format Chinese bold punctuation without changing the copied source or literal code', () => {
+    for (const android of [true,false]) {
+        const {body,render} = panel(android);
+        const prefix = '**结论：**可以使用**「预览」**功能。';
+        const source = prefix + '\n\n**注意：**Codex 的 **结果（测试）**不变。\n\n' +
+            '\\*\\*原文：\\*\\*保留 `**代码：**原文`\n\n~~~md\n' + prefix + '\n~~~';
+        for (const chunk of ['**结论：','**结论：**','**结论：**可',prefix,source]) render(chunk);
+        assert.deepEqual(body.all('strong').map(n => n.textContent),['结论：','「预览」','注意：','结果（测试）']);
+        assert.match(body.textContent,/\*\*原文：\*\*保留/);
+        assert.deepEqual(body.all('code').map(n => n.textContent),['**代码：**原文',prefix+'\n']);
+        assert.equal(body.mdSource,source);
+    }
+});
+
+test('an unavailable syntax observer cannot downgrade a Markdown answer containing a code block', () => {
+    const {body,render}=panel(true,{el:()=>({}), Worker:class {},
+        IntersectionObserver:class { constructor(){ throw Error('unsupported observer'); } }});
+    render('## 验证\n\n~~~js\nconst n = 1;\n~~~\n\n**完成**');
+    assert.equal(body.all('h2')[0].textContent,'验证');
+    assert.equal(body.all('pre')[0].textContent,'const n = 1;\n');
+    assert.equal(body.all('strong')[0].textContent,'完成');
+});
+
+test('Android retries an unavailable local parser once and formats the latest streamed text when it loads', () => {
+    const {body,ctx,render,document,sources} = panel(true);
+    document.head = document.createElement('head');
+    document.querySelectorAll = selector => selector === '.markdown' ? [body] : [];
+    const parser = ctx.markdownit;
+    ctx.markdownit = undefined;
+    render('## 结果');
+    render('## 结果\n\n- **完成**');
+    assert.equal(body.textContent,'## 结果\n\n- **完成**');
+    assert.deepEqual(sources,['markdown-it.min.js']);
+    ctx.markdownit = parser;
+    document.head.firstElementChild.onload();
+    assert.equal(body.all('h2')[0].textContent,'结果');
+    assert.equal(body.all('li')[0].all('strong')[0].textContent,'完成');
+    assert.equal(document.head.children.length,0);
+    assert.equal(body.mdSource,'## 结果\n\n- **完成**');
 });
 
 test('task checkboxes are read-only and a table keeps headers and inline formatting', () => {

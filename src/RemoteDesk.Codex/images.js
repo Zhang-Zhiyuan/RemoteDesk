@@ -142,7 +142,7 @@ function enqueueImage(card) {
     readImages();
 }
 function observeImage(card) {
-    imageObserver ??= new IntersectionObserver((entries, observer) => {
+    if (!imageObserver) imageObserver = new IntersectionObserver((entries, observer) => {
         if (observer !== imageObserver) return;
         for (const {target, isIntersecting} of entries) {
             // Unobserving cannot recall entries already queued for delivery.

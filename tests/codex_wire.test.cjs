@@ -49,7 +49,7 @@ function loadPanel(narrow = false) {
     const ctx = vm.createContext({document:{getElementById:element,addEventListener(){}},matchMedia:()=>media,
         window:{RemoteCodex:{ready(){},close(){},send(raw){sent.push(JSON.parse(raw));return true;}}},
         cancelAnimationFrame(){},clearTimeout,setTimeout,atob,queueMicrotask,Option:class {}});
-    for (const file of ['images.js','markdown-it.min.js','markdown.js','quota.js'])
+    for (const file of ['images.js','markdown-it.min.js','markdown.js','quota.js','questions.js'])
         vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex',file),'utf8'),ctx);
     const app = fs.readFileSync(path.join(__dirname,'../src/RemoteDesk.Codex/app.js'),'utf8');
     vm.runInContext(app,ctx);
@@ -1202,6 +1202,277 @@ function multitaskPanel() {
     `);
     return harness;
 }
+
+// Keep the real server request handler, task lifecycle and dialog logic. Only
+// the native transport, history reads and the handful of DOM operations are fake.
+function questionPanel() {
+    const panel = multitaskPanel(), {ctx,run,element} = panel;
+    const responses = [];
+    ctx.TextEncoder = TextEncoder;
+    ctx.capture = msg => responses.push(structuredClone(msg));
+    run('transport = async msg => capture(msg)');
+    const dialog = Object.assign(element('questions'),{
+        open:false, showModal(){this.open=true;}, close(){this.open=false;}
+    });
+    const cards = element('approvals'), body = element('questionsBody');
+    for (const box of [body,cards]) {
+        box.append = child => {
+            box.children.push(child);
+            child.remove = () => {
+                child.isConnected = false;
+                box.children = box.children.filter(item => item !== child);
+            };
+        };
+        box.replaceChildren = () => { for (const child of box.children) child.remove(); };
+    }
+    const ask = (id=0, questions=[{id:'note',question:'说明原因'}], threadId='a') => {
+        ctx.incoming = {id,method:'item/tool/requestUserInput',params:{
+            threadId,turnId:'turn-'+threadId,itemId:'item-'+id,questions
+        }};
+        run('receive(incoming)');
+    };
+    const field = i => body.children[i].children;
+    const input = i => field(i).find(n => n.className==='answerText');
+    const option = (i,j) => field(i).filter(n => n.className==='answerOption')[j].children[0];
+    const select = (i,j) => {const radio=option(i,j); radio.checked=true; radio.onchange();};
+    const typeAnswer = (i,text) => {const box=input(i); box.value=text; box.oninput();};
+    return {...panel,dialog,cards,ask,select,option,input,typeAnswer,responses,
+        open:() => cards.children[0].openQuestions(),submit:element('questionsSubmit')};
+}
+
+test('tool questions require every answer and submit the original numeric zero id exactly once', async () => {
+    const p = questionPanel();
+    await p.run("start('a')");
+    p.type('留给下一轮的草稿');
+    const options = [{label:'甲',description:'方案 A'},{label:'乙',description:'方案 B'}];
+    p.ask(0,[{id:'choice',header:'方案',question:'选哪个？',options},
+        {id:'extra',question:'自填或选择',isOther:true,options},
+        {id:'reason',question:'补充原因',options:null}]);
+    p.open();
+    assert.equal(p.submit.disabled,true);
+    p.select(0,1);
+    p.select(1,0);
+    p.typeAnswer(1,'另一种方案');
+    assert.equal(p.option(1,0).checked,false);
+    p.typeAnswer(2,'  ');
+    await p.submit.onclick();
+    assert.deepEqual(p.responses,[]);
+    p.typeAnswer(2,'第一行\n第二行');
+    assert.equal(p.submit.disabled,false);
+    const send = p.submit.onclick;
+    await Promise.all([send(),send()]);
+    assert.equal(p.dialog.open,false);
+    assert.equal(p.cards.children.length,0);
+    assert.deepEqual(p.responses,[{id:0,result:{answers:{
+        choice:{answers:['乙']},extra:{answers:['另一种方案']},reason:{answers:['第一行\n第二行']}
+    }}}]);
+    p.run('receive(incoming)');
+    assert.equal(p.cards.children.length,0);
+    assert.equal(p.element('prompt').value,'留给下一轮的草稿');
+    assert.equal(p.run("calls.filter(([m])=>m==='turn/start').length"),1);
+});
+
+test('resolved or completed questions cannot be answered by a queued click or a replay', async () => {
+    for (const end of ['resolved','completed']) {
+        const p = questionPanel();
+        await p.run("start('a')");
+        p.ask('0'); p.open(); p.typeAnswer(0,'stale');
+        const send = p.submit.onclick;
+        p.run("receive({method:'serverRequest/resolved',params:{threadId:'a',requestId:0}})");
+        assert.equal(p.dialog.open,true); // Numeric 0 and string "0" are distinct RPC IDs.
+        p.run(end==='resolved' ? "receive({method:'serverRequest/resolved',params:{threadId:'a',requestId:'0'}})" : "finish('a')");
+        assert.equal(p.dialog.open,false);
+        await send();
+        p.run('receive(incoming)');
+        assert.equal(p.cards.children.length,0);
+        assert.deepEqual(p.responses,[]);
+    }
+});
+
+test('background questions keep ordinary drafts across views but never restore secret input', async () => {
+    const p = questionPanel();
+    await p.run("start('a')");
+    await p.run("start('b')");
+    p.ask('form',[{id:'note',question:'说明'},{id:'private',question:'保密回答',isSecret:true}]);
+    assert.equal(p.cards.children.length,0);
+    assert.equal(p.run("taskLabel(tasks.get('a'))"),'待回答');
+    await p.run("openThread({id:'a'},false)");
+    p.open();
+    assert.equal(p.input(1).type,'password');
+    p.typeAnswer(0,'回答草稿'); p.typeAnswer(1,'synthetic-only');
+    const stale = p.submit.onclick;
+    assert.equal(p.ctx.window.codexBack(),true);
+    assert.equal(p.dialog.open,false);
+    await p.run("openThread({id:'b'},false)");
+    await p.run("openThread({id:'a'},false)");
+    p.open();
+    assert.equal(p.input(0).value,'回答草稿');
+    assert.equal(p.input(1).value,'');
+    assert.equal(p.submit.disabled,true);
+    p.typeAnswer(1,'new-test-answer');
+    await stale();
+    assert.deepEqual(p.responses,[]);
+    await p.submit.onclick();
+    assert.deepEqual(p.responses,[{id:'form',result:{answers:{
+        note:{answers:['回答草稿']},private:{answers:['new-test-answer']}
+    }}}]);
+});
+
+test('reopening the same card invalidates stale submit handlers, including a discarded secret',async () => {
+    const p = questionPanel();
+    await p.run("start('a')");
+    p.ask('private',[{id:'code',question:'输入测试值',isSecret:true}]);
+    p.open(); p.typeAnswer(0,'discarded');
+    const stale = p.submit.onclick;
+    p.element('questionsLater').onclick();
+    p.open();
+    assert.equal(p.input(0).value,'');
+    p.typeAnswer(0,'replacement');
+    await stale();
+    assert.equal(p.dialog.open,true);
+    assert.deepEqual(p.responses,[]);
+    await p.submit.onclick();
+    assert.deepEqual(p.responses,[{id:'private',result:{answers:{code:{answers:['replacement']}}}}]);
+});
+
+test('observing an IDE question stays read-only until an explicit join receives a live request',async t => {
+    const p = questionPanel();
+    t.after(() => p.run('stopFollowing()'));
+    p.ctx.readThread = id => ({thread:{id,status:{type:'active',activeFlags:['waitingOnUserInput']}}});
+    await p.run("openThread({id:'ide'},false)");
+    p.ask('external',undefined,'ide');
+    assert.equal(p.cards.children.length,0);
+    assert.equal(p.element('reviewRequest').hidden,false);
+    assert.equal(p.element('fork').hidden,true);
+    assert.equal(p.run("calls.some(([m])=>m==='thread/resume')"),false);
+    await p.element('reviewRequest').onclick();
+    assert.equal(p.cards.children.length,0); // activeFlags alone are not a question.
+    assert.equal(p.run("calls.filter(([m])=>m==='thread/resume').length"),1);
+    p.ask('external',undefined,'ide');
+    assert.equal(p.dialog.open,true);
+    p.typeAnswer(0,'继续');
+    await p.submit.onclick();
+    assert.deepEqual(p.responses,[{id:'external',result:{answers:{note:{answers:['继续']}}}}]);
+    assert.equal(p.run("calls.some(([m])=>m==='turn/start')"),false);
+});
+
+test('questions arriving before the turn acknowledgement survive switching and are never resubmitted on a lost reply',async () => {
+    const p = questionPanel();
+    p.ctx.early = () => p.ask('early');
+    await p.run(`
+        const saved = rpc;
+        rpc = async (method,params) => {
+            if (method==='turn/start') early();
+            return saved(method,params);
+        };
+        start('a')
+    `);
+    assert.equal(p.run("tasks.get('a').approvals.size"),1);
+    await p.run("openThread({id:'b'},false)");
+    await p.run("openThread({id:'a'},false)");
+    p.open(); p.typeAnswer(0,'ok');
+    p.run("transport = async msg => {capture(msg); throw Error('offline');}");
+    const send = p.submit.onclick;
+    await send();
+    assert.match(p.element('status').textContent,/未确认/);
+    await send();
+    p.run('receive(incoming)');
+    assert.equal(p.cards.children.length,0);
+    assert.deepEqual(p.responses,[{id:'early',result:{answers:{note:{answers:['ok']}}}}]);
+});
+
+test('a recovered question needs explicit rejoining and a fresh server request before or after resume', async () => {
+    for (const before of [true,false]) {
+        const p = questionPanel();
+        await p.run("start('a')");
+        p.ask(); p.open(); p.typeAnswer(0,'obsolete');
+        const stale = p.submit.onclick;
+        p.ctx.replay = () => p.ask();
+        p.ctx.before = before;
+        await p.run(`
+            beginReconnect(1,4);
+            const saved=rpc;
+            rpc = async (method,p) => {
+                if(method==='thread/read')return {thread:{id:'a',status:{type:'active',activeFlags:['waitingOnUserInput']}}};
+                if(method==='thread/turns/list')return {data:[{id:'turn-a',status:'inProgress',items:[]}]};
+                if(method==='model/list')return {data:[]};
+                if(method==='thread/resume'){
+                    if(before) replay();
+                    return {thread:current};
+                }
+                return saved(method,p);
+            };
+            connected=true; restoreConnection(connectionEpoch)
+        `);
+        p.run('stopFollowing()');
+        assert.equal(p.dialog.open,false);
+        assert.equal(p.element('reviewRequest').hidden,false);
+        assert.equal(p.cards.children.length,0);
+        await p.element('reviewRequest').onclick();
+        if (!before) p.ask();
+        assert.equal(p.dialog.open,true);
+        assert.equal(p.input(0).value,'');
+        p.typeAnswer(0,'new');
+        await stale();
+        assert.deepEqual(p.responses,[]);
+        await p.submit.onclick();
+        assert.deepEqual(p.responses,[{id:0,result:{answers:{note:{answers:['new']}}}}]);
+    }
+});
+
+test('an async Codex question steers its originating turn only once, even after a replay', async () => {
+    const p = questionPanel();
+    await p.run("start('a')");
+    p.run(`
+        const promptItem = {type:'agentMessage', id:'qa', delivery:'async', questions:[
+            {title:'界面',options:['安卓','电脑']},{title:'颜色',options:null}
+        ]};
+        const savedRpc = rpc;
+        rpc = async (method,params) => {
+            if(method !== 'turn/steer') return savedRpc(method,params);
+            calls.push([method,params]);
+            return {turnId:'turn-a'};
+        };
+        showAsyncQuestion(promptItem,'turn-a');
+    `);
+    p.open(); p.select(0,0); p.typeAnswer(1,'浅蓝色');
+    p.run("showAsyncQuestion(promptItem,'turn-a')");
+    assert.equal(p.dialog.open,true);
+    const send = p.submit.onclick;
+    await Promise.all([send(),send()]);
+    p.run("showAsyncQuestion(promptItem,'turn-a')");
+    assert.equal(p.cards.children.length,0);
+    assert.deepEqual(structuredClone(p.run("calls.filter(([m])=>m==='turn/steer')")),[
+        ['turn/steer',{threadId:'a',expectedTurnId:'turn-a',
+            input:[{type:'text',text:'界面\n安卓\n\n颜色\n浅蓝色',text_elements:[]}]}]
+    ]);
+    assert.equal(p.run("calls.filter(([m])=>m==='turn/start').length"),1);
+    assert.deepEqual(p.responses,[]);
+});
+
+test('a turn finishing during async answer attachment never receives a stale steer or a new turn',async () => {
+    const p = questionPanel();
+    await p.run(`
+        const old = rpc;
+        rpc = async (method,params) => {
+            if(method==='thread/read')return {thread:{id:'a',status:{type:'active',activeFlags:[]}}};
+            if(method==='thread/turns/list')return {data:[{id:'turn-a',status:'inProgress',items:[
+                {type:'agentMessage',id:'qa',delivery:'async',text:'颜色？'}
+            ]}]};
+            if(method==='thread/resume'){finish('a');return {};}
+            return old(method,params);
+        };
+        renderItem = () => {};
+        openThread({id:'a'},false)
+    `);
+    assert.equal(p.cards.children.length,1);
+    assert.equal(p.run('resumed'),false);
+    p.open(); p.typeAnswer(0,'蓝色');
+    await p.submit.onclick();
+    assert.equal(p.cards.children.length,0);
+    assert.equal(p.run("calls.some(([m])=>m==='turn/steer'||m==='turn/start')"),false);
+    assert.equal(p.element('reviewRequest').hidden,true);
+});
 
 test('running conversations isolate background output, approvals, drafts and interrupts', async () => {
     const {run,type,element} = multitaskPanel();

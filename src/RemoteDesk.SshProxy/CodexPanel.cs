@@ -121,6 +121,7 @@ internal static class CodexPanel
                 var asset = path switch { "/" or "/index.html" => ("index.html", "text/html"), "/style.css" => ("style.css", "text/css"),
                     "/app.js" => ("app.js", "application/javascript"), "/wire.js" => ("wire.js", "application/javascript"),
                     "/quota.js" => ("quota.js", "application/javascript"),
+                    "/questions.js" => ("questions.js", "application/javascript"),
                     "/images.js" => ("images.js", "application/javascript"),
                     "/markdown-it.min.js" => ("markdown-it.min.js", "application/javascript"),
                     "/prism.min.js" => ("prism.min.js", "application/javascript"),

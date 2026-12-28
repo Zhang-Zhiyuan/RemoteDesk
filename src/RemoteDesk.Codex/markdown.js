@@ -3,6 +3,29 @@
 // Use the offline parser for tokenization only. Never insert HTML, attributes
 // or arbitrary element names supplied by a conversation into the WebView.
 let conversationParser;
+let parserRetried = false;
+// The Android origin serves only bundled assets. If the initial script
+// failed, retry that same resource once, keeping messages readable meanwhile.
+function retryBundledParser() {
+    if (parserRetried || !window.RemoteCodex || !document.head) return;
+    parserRetried = true;
+    const script = document.createElement('script');
+    script.src = 'markdown-it.min.js';
+    script.onload = () => {
+        script.remove();
+        if (typeof markdownit !== 'function') return;
+        for (const body of document.querySelectorAll('.markdown')) {
+            if (body.mdWaiting) renderMarkdown(body,body.mdSource);
+        }
+    };
+    script.onerror = () => script.remove();
+    document.head.append(script);
+}
+// CommonMark treats punctuation beside a word as the wrong side of an
+// emphasis delimiter. Chinese messages often omit the space in “**注意：**请”.
+// Adapt this parser's delimiter scan only. Rewriting the source would also
+// change literal code, escaped stars, link destinations and copied text.
+const mdCjkWord = /[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
 function parseConversation(text, env) {
     if (!conversationParser) {
         conversationParser = markdownit({html:false, breaks:true, linkify:true, maxNesting:20});
@@ -10,6 +33,18 @@ function parseConversation(text, env) {
         conversationParser.linkify.set({fuzzyLink:false, fuzzyEmail:false});
         const normalize = conversationParser.normalizeLink;
         conversationParser.normalizeLink = uri => /^data:image\//i.test(uri) ? uri : normalize(uri);
+        const inline = conversationParser.inline;
+        inline.State = class extends inline.State {
+            scanDelims(start, splitWord) {
+                const run = super.scanDelims(start, splitWord);
+                if (run.length === 2 && this.src[start] === '*') {
+                    const before = this.src[start - 1] || '', after = this.src[start + 2] || '';
+                    if (/[「『《〈【（〔“‘]/.test(after) && mdCjkWord.test(before)) run.can_open = true;
+                    if (/[」』》〉】）〕”’：；！？。，、…]/.test(before) && mdCjkWord.test(after)) run.can_close = true;
+                }
+                return run;
+            }
+        };
     }
     return conversationParser.parse(text, env);
 }
@@ -97,7 +132,8 @@ function highlightNext() {
             code.replaceChildren(fragment);
         } finally { finish(); }
     };
-    worker.postMessage({language:code.dataset.language,source});
+    try { worker.postMessage({language:code.dataset.language,source}); }
+    catch { worker.onerror(); }
 }
 
 function cancelHighlight(code) {
@@ -120,14 +156,22 @@ function observeCode(code, lang, defer = false) {
         }, 250);
         return;
     }
-    codeObserver ??= new IntersectionObserver(entries => {
-        for (const entry of entries) if (entry.isIntersecting && !entry.target.colorTimer && entry.target.mdSource.length <= 32768) {
-            codeObserver.unobserve(entry.target);
-            codeQueue.add(entry.target);
-        }
-        highlightNext();
-    }, {root:el('transcript'), rootMargin:'160px'});
-    codeObserver.observe(code);
+    try {
+        if (!codeObserver) codeObserver = new IntersectionObserver(entries => {
+            for (const entry of entries) if (entry.isIntersecting && !entry.target.colorTimer && entry.target.mdSource.length <= 32768) {
+                codeObserver.unobserve(entry.target);
+                codeQueue.add(entry.target);
+            }
+            highlightNext();
+        }, {root:el('transcript'), rootMargin:'160px'});
+        codeObserver.observe(code);
+    } catch {
+        // Some embedded browsers expose an incomplete observer. Losing
+        // syntax colors must not turn the entire answer into plain text.
+        codeDisabled = true;
+        codeObserver = null;
+        codeQueue.clear();
+    }
 }
 
 function updateCode(frame, source, delta) {
@@ -137,7 +181,7 @@ function updateCode(frame, source, delta) {
     // Keep the scroller, selection, copy button and previously highlighted spans
     // in place. A closing fence can also remove a partial delimiter.
     if (delta !== undefined || source.startsWith(previous)) {
-        delta ??= source.slice(previous.length);
+        if (delta === undefined) delta = source.slice(previous.length);
         if (code.lastChild?.nodeType === 3) code.lastChild.appendData(delta);
         else code.append(delta);
     } else code.textContent = source;
@@ -279,7 +323,8 @@ function boundedMarkdown(text) {
 }
 
 function renderMarkdown(body, text) {
-    if (body.mdSource === text) return;
+    if (body.mdSource === text && !(body.mdWaiting && typeof markdownit === 'function')) return;
+    body.mdWaiting = false;
     try {
         // Only a plain, unindented, unclosed top-level fence can take this
         // path. Let the parser handle possible closing marks and normalization.
@@ -295,6 +340,11 @@ function renderMarkdown(body, text) {
         body.mdOpenFence = null;
         // Keep exceptionally large logs readable without building a huge DOM.
         if (!boundedMarkdown(text)) throw Error('Large plain text');
+        if (typeof markdownit !== 'function') {
+            body.mdWaiting = true;
+            retryBundledParser();
+            throw Error('Parser unavailable');
+        }
         const env = {};
         const tokens = parseConversation(text, env);
         const lines = text.split(/\r\n?|\n/);

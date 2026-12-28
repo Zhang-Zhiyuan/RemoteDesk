@@ -1,4 +1,11 @@
 'use strict';
+// WebView 80–85 can parse these assets but predates replaceChildren.
+if (typeof Element !== 'undefined' && !Element.prototype.replaceChildren) {
+    Element.prototype.replaceChildren = function (...nodes) {
+        this.textContent = '';
+        this.append(...nodes);
+    };
+}
 const el = id => document.getElementById(id);
 const mobile = matchMedia('(max-width:680px), (max-width:960px) and (max-height:480px)');
 const pending = new Map(), rows = new Map(), models = new Map();
@@ -25,12 +32,28 @@ function errorText(e) { return e && e.message || String(e); }
 // from the visible transcript, and never acquire a writer just to observe it.
 const tasks = new Map();
 let detachedTimer = 0;
+const questionMethod = 'item/tool/requestUserInput';
+const isQuestion = msg => msg.method === questionMethod;
+const waitsForInput = thread => thread?.status?.activeFlags?.includes('waitingOnUserInput');
+const waitsForApproval = thread => thread?.status?.activeFlags?.includes('waitingOnApproval');
+const hasQuestion = () => Array.from(el('approvals').children).some(card => card.dataset?.question);
+const asyncCard = () => Array.from(el('approvals').children).find(card => card.dataset?.question === 'async');
+const isAsyncQuestion = item => item?.type === 'agentMessage' &&
+    (item.delivery === 'async' || (Array.isArray(item.questions) && item.questions.length > 0));
+const answeredAsync = new Set();
+let openingQuestion = null;
+function clearRequests() {
+    openingQuestion = null;
+    CodexQuestions.close();
+    el('approvals').replaceChildren();
+}
 function taskLabel(task) {
     if (task.done) return task.done === 'completed' ? '已完成' : task.done === 'failed' ? '失败' :
         task.done === 'interrupted' ? '已停止' : '查看进度';
     if (!connected) return '待恢复';
-    if (task.approvals.size || task.thread.status?.activeFlags?.includes('waitingOnApproval')) return '待确认';
-    if (task.thread.status?.activeFlags?.includes('waitingOnUserInput')) return '待补充';
+    if ([...task.approvals.values()].some(isQuestion) || waitsForInput(task.thread)) return '待回答';
+    if (task.approvals.size || waitsForApproval(task.thread)) return '待确认';
+    if (task.asyncItem) return '可回复';
     return task.check ? '核对中' : '进行中';
 }
 function renderTasks() {
@@ -41,7 +64,7 @@ function renderTasks() {
         const b = document.createElement('button'), badge = document.createElement('b');
         b.type = 'button';
         badge.textContent = taskLabel(task);
-        b.dataset.attention = String(['待确认','待补充','失败'].includes(badge.textContent));
+        b.dataset.attention = String(['待确认','待回答','失败'].includes(badge.textContent));
         const thread = task.thread;
         const name = thread.name || thread.preview || thread.cwd || '未命名对话';
         b.title = badge.textContent + ' · ' + name;
@@ -57,6 +80,11 @@ function trackTurn(thread, turnId) {
     const previous = tasks.get(thread.id);
     if (previous?.turnId === turnId && !previous.done) return previous;
     const task = {thread, turnId, live:true, approvals:new Map(), output:new Map()};
+    // A request can precede both turn/started and the turn/start reply.
+    for (const card of el('approvals').children) {
+        const msg = card.request;
+        if (msg?.params?.threadId === thread.id && msg.params.turnId === turnId) task.approvals.set(msg.id,msg);
+    }
     tasks.set(thread.id,task);
     renderTasks();
     return task;
@@ -64,6 +92,7 @@ function trackTurn(thread, turnId) {
 function finishTask(task, result) {
     if (!task || task.done) return;
     task.done = result || 'unknown';
+    task.asyncItem = null;
     task.approvals.clear();
     // While turn/start is pending, an earlier turn on this same thread can
     // finish first. Let the submitter release only after its reply arrives.
@@ -78,7 +107,9 @@ function finishTask(task, result) {
 }
 function backgroundEvent(task, method, p) {
     if (task.done) return;
-    if (method === 'thread/name/updated') task.thread.name = p.threadName;
+    if (method === 'item/completed' && p.turnId === task.turnId && (isAsyncQuestion(p.item) || p.item?.type === 'userMessage'))
+        task.asyncItem = isAsyncQuestion(p.item) ? p.item : null;
+    else if (method === 'thread/name/updated') task.thread.name = p.threadName;
     else if (method === 'thread/status/changed') task.thread.status = p.status;
     else if (method === 'turn/completed' && task.turnId === p.turn?.id) {
         // The history reader can lag the final notification. Keep the final
@@ -123,6 +154,7 @@ function restoreTask(task, last) {
         activeTurn = startedTurn = task.turnId;
         resumed = threadBusy = true;
         for (const request of task.approvals.values()) serverRequest(request);
+        if (task.asyncItem) showAsyncQuestion(task.asyncItem, task.turnId);
     } else if (task.done) {
         threadBusy = current.status?.type === 'active' && last?.status === 'inProgress' && last.id !== task.turnId;
         tasks.delete(current.id);
@@ -181,7 +213,10 @@ function controls() {
     el('stop').hidden = !interruptible || !connected;
     el('send').hidden = !el('stop').hidden;
     el('stop').disabled = sending || el('stop').hidden || interrupts.get(current?.id) === interruptible;
-    el('reviewRequest').hidden = blocked || !connected || archived || resumed || !current?.status?.activeFlags?.includes('waitingOnApproval');
+    const asking = threadBusy && waitsForInput(current);
+    el('reviewRequest').hidden = blocked || !connected || !threadBusy || archived || (!asking && !waitsForApproval(current)) ||
+        (asking ? hasQuestion() : resumed);
+    el('reviewRequest').textContent = asking ? '查看并回答问题' : '查看待确认的操作';
     el('reviewRequest').disabled = loading || sending || joining !== null;
     el('model').disabled = el('effort').disabled = el('speed').disabled = loading || sending || threadBusy || archived || !connected;
     el('prompt').disabled = connected && (loading || sending || archived);
@@ -190,7 +225,8 @@ function controls() {
     el('cwd').disabled = !connected || sending;
     el('newChat').disabled = !connected || sending || joining !== null;
     for (const button of el('taskStrip').children) button.disabled = el('newChat').disabled;
-    el('fork').hidden = blocked || !connected || archived || !current || (!writerConflict && !(threadBusy && !activeTurn && !tasks.has(current.id)));
+    el('fork').hidden = blocked || !connected || archived || !current || asking || hasQuestion() ||
+        (!writerConflict && !(threadBusy && !activeTurn && !tasks.has(current.id)));
     el('fork').disabled = loading || sending || joining !== null || noInput;
 }
 function rpc(method, params) {
@@ -483,7 +519,7 @@ function stopClient(note) {
     closed = true; connected = false; renderSpeed(true); quota.reset();
     disconnectImages();
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error('连接已断开')); }
-    pending.clear(); el('approvals').replaceChildren(); controls();
+    pending.clear(); clearRequests(); controls();
     el('disconnect').disabled = true;
     el('compat').hidden = true;
     el('host').title = '';
@@ -510,6 +546,7 @@ function closeHistoryOverlay() {
     return true;
 }
 function panelBack() {
+    if (CodexQuestions.close()) return true;
     if (quota.back()) return true;
     if (closeImage()) return true;
     if (!el('history').hidden && el('threadFilter').value && (mobile.matches || document.activeElement === el('threadFilter'))) {
@@ -568,7 +605,7 @@ function newView(thread, isArchived) {
     stopFollowing();
     resetTranscript();
     joining = null;
-    el('approvals').replaceChildren();
+    clearRequests();
     if (resumed && current && !activeTurn && !unconfirmed.has(current.id) && !tasks.get(current.id)?.live) releaseThread(current.id);
     readFailed = false;
     writerConflict = false;
@@ -720,7 +757,8 @@ function threadButton(t, isArchived) {
         note.textContent = unconfirmed.has(t.id) ? '待核对 · ' :
             tasks.has(t.id) ? taskLabel(tasks.get(t.id)) + ' · ' :
             current?.id !== t.id && (draft?.text || draft?.files?.length) ? '草稿 · ' :
-            !isArchived && busy ? '进行中 · ' : '';
+            !isArchived && busy ? (waitsForInput(current?.id === t.id ? current : t) ? '待回答 · ' :
+                waitsForApproval(current?.id === t.id ? current : t) ? '待确认 · ' : '进行中 · ') : '';
     };
     button.updateNote(current?.id === t.id ? threadBusy : busy);
     const when = new Date(t.updatedAt * 1000);
@@ -918,6 +956,16 @@ async function loadTurns(thread, earlier, generation, follow = false) {
             for (const item of turn.items || []) renderItem(item, fragment, turn.id);
         }
         if (earlier) el('messages').prepend(fragment); else el('messages').append(fragment);
+        if (!earlier && !archived && thread.status?.type === 'active') {
+            const last = turns[turns.length-1];
+            // Only the most recent unanswered prompt of a still-active turn
+            // may accept a steer. History and finished turns stay read-only.
+            if (last?.status === 'inProgress') {
+                const latest = [...(last.items || [])].reverse().find(i => i.type === 'userMessage' || isAsyncQuestion(i));
+                if (isAsyncQuestion(latest)) showAsyncQuestion(latest,last.id);
+                else if (latest && asyncCard()) removeRequest(asyncCard());
+            }
+        }
         // Polling the newest page must not reset older history pagination.
         if (!follow || replaceHistory) { turnCursor = cursor; el('older').hidden = !cursor; }
         if (earlier) box.scrollTop = initialTop + box.scrollHeight - initialHeight;
@@ -963,7 +1011,8 @@ async function openThread(t, isArchived, recovering = false) {
             updateCurrentNote();
             status(isArchived ? '已归档 · 可查看历史' :
                 unconfirmed.has(thread.id) ? '已恢复连接。请先核对发送结果。' :
-                task?.approvals.size ? '远端正在等待操作确认。' : activeTurn ? replyStatus() : threadBusy ? observingStatus() :
+                hasQuestion() ? observingStatus() : task?.approvals.size ? '远端正在等待操作确认。' :
+                activeTurn ? replyStatus() : threadBusy ? observingStatus() :
                 checked ? '已刷新。请核对最后一条消息，再决定是否重发。' : lastTurnStatus(terminal));
             if (threadBusy && !isArchived && !activeTurn) followThread(thread.id, generation);
         }
@@ -977,8 +1026,10 @@ async function openThread(t, isArchived, recovering = false) {
 }
 function observingStatus() {
     const flags = current?.status?.activeFlags || [];
+    if (asyncCard()) return 'Codex 正在运行，可补充回答。';
+    if (hasQuestion()) return 'Codex 正在等你回答。';
+    if (flags.includes('waitingOnUserInput')) return resumed ? '尚未收到原问题，可再次查看，或在原 Codex 窗口回答。' : 'Codex 有问题等你回答。';
     if (flags.includes('waitingOnApproval')) return '远端正在等待操作确认。';
-    if (flags.includes('waitingOnUserInput')) return '请在原 Codex 窗口补充信息。';
     return '远端正在回复，进度会自动刷新。';
 }
 function stopFollowing() {
@@ -1007,7 +1058,7 @@ function followThread(id, generation) {
             if (!threadBusy) {
                 finishTask(tasks.get(id),last?.status);
                 syncPreferences(thread);
-                el('approvals').replaceChildren();
+                clearRequests();
                 if (resumed && !activeTurn) releaseThread(id);
                 status(lastTurnStatus(last)); controls(); return;
             }
@@ -1097,7 +1148,7 @@ async function sendTurn(fork = false) {
             if (fork) {
                 if (!result.thread?.id || result.thread.id === current.id) throw new Error('未创建新分支，消息没有发送。');
                 if (resumed) releaseThread(current.id);
-                el('approvals').replaceChildren();
+                clearRequests();
                 renderSpeed(true);
             }
             current = result.thread; resumed = true; writerConflict = false; threadBusy = false;
@@ -1173,23 +1224,131 @@ async function sendTurn(fork = false) {
         }
     }
 }
+const resolvedRequests = new Set();
+const requestKey = msg => JSON.stringify([msg.params?.threadId,msg.params?.turnId,msg.id]);
+function retireRequest(msg) {
+    resolvedRequests.add(requestKey(msg));
+    if (resolvedRequests.size > 256) resolvedRequests.delete(resolvedRequests.values().next().value);
+}
+function removeRequest(card) {
+    CodexQuestions.close(card);
+    card.remove();
+}
+// Async agent messages have no server request ID. Steer only the turn that
+// produced this message, never start a new turn to deliver a late answer.
+function showAsyncQuestion(item, turnId) {
+    if (!current || archived || !turnId || !item.id || completed.has(turnId) ||
+        (activeTurn && activeTurn !== turnId) || waitsForInput(current) || waitsForApproval(current)) return;
+    const threadId = current.id, epoch = connectionEpoch, generation = view;
+    const key = JSON.stringify([threadId,turnId,item.id]), previous = asyncCard();
+    if (answeredAsync.has(key) || previous?.asyncKey === key || (!previous && hasQuestion())) return;
+    const questions = CodexQuestions.parse(item.questions?.length ? item.questions :
+        [{title:item.text?.slice(0,16384) || '给正在运行的 Codex 补充信息'}],true);
+    if (!questions) return;
+    if (previous) removeRequest(previous);
+    const task = tasks.get(threadId);
+    if (task?.turnId === turnId) task.asyncItem = item;
+    const sameView = () => generation === view && epoch === connectionEpoch && current?.id === threadId && connected && !closed;
+    const valid = () => sameView() && threadBusy && !completed.has(turnId) && card.isConnected &&
+        (activeTurn || historyHead) === turnId && !waitsForInput(current) && !waitsForApproval(current);
+    const card = CodexQuestions.create(item,questions,async text => {
+        if (!valid() || joining !== null || answeredAsync.has(key)) return;
+        joining = threadId; controls();
+        try {
+            if (!resumed) {
+                await attachThread('thread/resume',{threadId,excludeTurns:true});
+                if (!sameView() || !threadBusy) {
+                    if (epoch === connectionEpoch && !closed && (current?.id !== threadId || !threadBusy)) releaseThread(threadId);
+                    return;
+                }
+                resumed = true;
+            }
+            if (!valid()) return;
+            answeredAsync.add(key);
+            if (answeredAsync.size > 128) answeredAsync.delete(answeredAsync.values().next().value);
+            if (task?.asyncItem?.id === item.id) task.asyncItem = null;
+            removeRequest(card);
+            status('正在补充回答…');
+            await rpc('turn/steer',{threadId,expectedTurnId:turnId,input:[{type:'text',text,text_elements:[]}]});
+            if (sameView() && threadBusy && !hasQuestion()) status('补充回答已发送。');
+        } catch (e) {
+            if (sameView()) status('未能确认补充回答，不会自动重发。' + errorText(e));
+        } finally {
+            if (sameView()) { joining = null; controls(); }
+        }
+    });
+    card.dataset.question = 'async';
+    card.asyncKey = key;
+    el('approvals').append(card);
+    status('Codex 正在运行，可补充回答。');
+    controls();
+}
+function showQuestion(msg, questions) {
+    const {threadId,turnId} = msg.params, epoch = connectionEpoch;
+    if (asyncCard()) {
+        const task = tasks.get(threadId);
+        if (task) task.asyncItem = null;
+        removeRequest(asyncCard());
+    }
+    const card = CodexQuestions.create(msg, questions, async answers => {
+        const task = tasks.get(threadId);
+        if (epoch !== connectionEpoch || closed || !connected || !card.isConnected ||
+            current?.id !== threadId || !(resumed || joining === threadId) ||
+            (turnId && (completed.has(turnId) || (activeTurn && turnId !== activeTurn))) ||
+            resolvedRequests.has(requestKey(msg)) || (task && task.approvals.get(msg.id) !== msg)) return;
+        retireRequest(msg);
+        task?.approvals.delete(msg.id);
+        removeRequest(card);
+        renderTasks(); controls();
+        status('正在提交回答…');
+        try {
+            // A tool question is a server request, not a new chat message.
+            // Keep the original JSON-RPC id (including numeric zero).
+            await transport({id:msg.id,result:{answers}});
+            if (epoch === connectionEpoch && current?.id === threadId && connected && threadBusy && !hasQuestion())
+                status('回答已发送，等待 Codex 继续。');
+        } catch {
+            if (epoch === connectionEpoch && current?.id === threadId && connected)
+                status('回答的发送结果未确认，请核对远端进度。不会自动重发。');
+        }
+    });
+    card.dataset.request = JSON.stringify(msg.id);
+    card.dataset.question = 'blocking';
+    card.request = msg;
+    el('approvals').append(card);
+    el('compose').scrollTop = 0;
+    status('Codex 正在等你回答。');
+    controls();
+    if (openingQuestion?.id === threadId && openingQuestion.view === view) {
+        const open = openingQuestion;
+        openingQuestion = null;
+        if (Date.now() - open.time < 10000 && !el('quotaPanel').open && !el('preview').open)
+            card.openQuestions();
+    }
+}
 function serverRequest(msg) {
     const p = msg.params || {}, method = msg.method;
+    if ((!Number.isSafeInteger(msg.id) && typeof msg.id !== 'string') || resolvedRequests.has(requestKey(msg))) return;
     const task = tasks.get(p.threadId);
     const attached = current && p.threadId === current.id && (resumed || joining === current.id);
-    if (attached && ((p.turnId && completed.has(p.turnId)) ||
-        Array.from(el('approvals').children).some(card => card.dataset.request === String(msg.id)))) return;
+    if (attached && ((p.turnId && (completed.has(p.turnId) || (activeTurn && activeTurn !== p.turnId))) ||
+        Array.from(el('approvals').children).some(card => card.dataset.request === JSON.stringify(msg.id)))) return;
     if (task) {
         if (task.done || (p.turnId && task.turnId !== p.turnId)) return;
         // A history poll is read-only. Only a fresh request on the current
         // connection after explicit rejoining can be answered for a detached turn.
         if (!task.live && !(attached && task.observed && p.turnId === task.turnId)) return;
-        if (task.approvals.get(msg.id) !== msg) {
+        if (task.approvals.has(msg.id) && task.approvals.get(msg.id) !== msg) return;
+        if (!task.approvals.has(msg.id)) {
             task.approvals.set(msg.id,msg); renderTasks();
         }
     }
     if (!attached) return;
-    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+    if (isQuestion(msg)) {
+        const questions = CodexQuestions.parse(p.questions);
+        if (!questions) { status('无法读取完整问题，请在原 Codex 窗口回答。'); return; }
+        showQuestion(msg,questions);
+    } else if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
         const network = p.networkApprovalContext;
         const detail = [network && ('目标主机  ' + (network.host || '未提供') + '\n协议  ' + (network.protocol || '未提供')),
             p.command, p.cwd, p.grantRoot, p.reason, p.additionalPermissions &&
@@ -1198,7 +1357,7 @@ function serverRequest(msg) {
         question.textContent = network ? '允许远端访问以下网络地址？' :
             method.includes('commandExecution') ? '允许远端执行本次命令？' : '允许远端执行本次文件修改？';
         context.textContent = detail || '远端未提供更多说明。';
-        card.append(question, context); card.dataset.request = String(msg.id);
+        card.append(question, context); card.dataset.request = JSON.stringify(msg.id); card.request = msg;
         const choices = Array.isArray(p.availableDecisions) ? p.availableDecisions : ['decline','accept'];
         const epoch = connectionEpoch;
         let answered = false;
@@ -1210,6 +1369,7 @@ function serverRequest(msg) {
                     current?.id !== p.threadId || (!resumed && joining !== p.threadId)) return;
                 if (task && task.approvals.get(msg.id) !== msg) return;
                 answered = true;
+                retireRequest(msg);
                 task?.approvals.delete(msg.id);
                 card.remove();
                 try { await transport({id:msg.id, result:{decision}}); }
@@ -1238,10 +1398,20 @@ function receive(msg) {
     if (msg.method === 'account/updated') { quota.reset(); void quota.read(); return; }
     if (msg.method === 'serverRequest/resolved') {
         for (const task of tasks.values()) {
-            if ((!p.threadId || p.threadId === task.thread.id) && task.approvals.delete(p.requestId)) renderTasks();
+            const msg = task.approvals.get(p.requestId);
+            if (msg && (!p.threadId || p.threadId === task.thread.id)) {
+                retireRequest(msg);
+                task.approvals.delete(p.requestId);
+                renderTasks();
+            }
         }
         if (p.threadId && p.threadId !== current?.id) return;
-        for (const card of el('approvals').children) if (card.dataset.request === String(p.requestId)) card.remove();
+        for (const card of Array.from(el('approvals').children)) {
+            if (card.dataset.request !== JSON.stringify(p.requestId)) continue;
+            if (card.request) retireRequest(card.request);
+            removeRequest(card);
+        }
+        controls();
         return;
     }
     const task = tasks.get(p.threadId);
@@ -1261,12 +1431,20 @@ function receive(msg) {
         flushItems();
         const box = el('transcript'), pinned = atLatest(box);
         renderItem(p.item, el('messages'), p.turnId);
+        if (msg.method === 'item/completed') {
+            if (isAsyncQuestion(p.item)) showAsyncQuestion(p.item,p.turnId);
+            else if (p.item?.type === 'userMessage' && asyncCard()) {
+                if (task?.turnId === p.turnId) task.asyncItem = null;
+                removeRequest(asyncCard());
+            }
+        }
         if (pinned) box.scrollTop = box.scrollHeight;
         updateJump();
         return;
     }
     if (msg.method === 'turn/started') {
         if (completed.has(p.turn.id)) return;
+        if (activeTurn && activeTurn !== p.turn.id) clearRequests();
         if (awaitingTurn) {
             observedTurn = p.turn;
             trackTurn(current,p.turn.id);
@@ -1285,12 +1463,16 @@ function receive(msg) {
         for (const item of p.turn.items || []) renderItem(item, el('messages'), p.turn.id);
         if (pinned) box.scrollTop = box.scrollHeight;
         updateJump();
-        el('approvals').replaceChildren();
+        clearRequests();
         if (task?.turnId === p.turn.id) finishTask(task,p.turn.status);
         if (resumed && !awaitingTurn) releaseThread(p.threadId);
         status(p.turn.status === 'interrupted' ? '已停止生成' : lastTurnStatus(p.turn));
     } else if (msg.method === 'thread/status/changed') {
         current.status = p.status;
+        if ((waitsForInput(current) || waitsForApproval(current)) && asyncCard()) {
+            if (task) task.asyncItem = null;
+            removeRequest(asyncCard());
+        }
         const wasBusy = threadBusy;
         threadBusy = Boolean(activeTurn) || p.status?.type === 'active';
         if (!resumed && !loading && !sending && !archived && threadBusy) {
@@ -1298,7 +1480,7 @@ function receive(msg) {
             if (!wasBusy) followThread(current.id, view);
         }
         if (!archived && !threadBusy && wasBusy && !loading && !sending) {
-            el('approvals').replaceChildren();
+            clearRequests();
             if (resumed) releaseThread(p.threadId);
             void refreshFinishedThread(current);
             status('正在刷新最新回复…');
@@ -1316,6 +1498,7 @@ function beginReconnect(attempt, maxAttempts) {
     // Invalidate every callback from the old socket, including delayed
     // writer retries. Keep the mounted history, viewport and unsent files.
     ++connectionEpoch; ++directory; ++view;
+    resolvedRequests.clear();
     stopFollowing(); clearTimeout(detachedTimer);
     flushItems(); disconnectImages();
     if (awaitingTurn && current) {
@@ -1324,7 +1507,7 @@ function beginReconnect(attempt, maxAttempts) {
     }
     for (const task of tasks.values()) {
         if (task.done) continue;
-        task.approvals.clear(); task.live = false; task.check = true;
+        task.approvals.clear(); task.asyncItem = null; task.live = false; task.check = true;
     }
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(Error('连接已中断')); }
     pending.clear();
@@ -1334,7 +1517,7 @@ function beginReconnect(attempt, maxAttempts) {
     interrupts.clear();
     connected = loading = sending = awaitingTurn = resumed = false;
     quota.reset();
-    el('approvals').replaceChildren();
+    clearRequests();
     for (const id of ['refresh','archived','older','moreThreads']) el(id).disabled = true;
     for (const button of el('threads').children) button.disabled = true;
     el('compat').textContent = '正在重连';
@@ -1422,16 +1605,20 @@ el('historyToggle').onclick = () => showHistory(el('history').hidden);
 el('reviewRequest').onclick = async () => {
     if (!current || el('reviewRequest').disabled || el('reviewRequest').hidden) return;
     const id = current.id, generation = view, epoch = connectionEpoch;
+    if (waitsForInput(current)) openingQuestion = {id,view,time:Date.now()};
     joining = id; controls();
     try {
         await attachThread('thread/resume',{threadId:id,excludeTurns:true});
-        if (generation === view) resumed = true;
+        if (generation === view && epoch === connectionEpoch && !closed) {
+            if (threadBusy) { resumed = true; status(observingStatus()); }
+            else releaseThread(id);
+        }
         else if (epoch === connectionEpoch && current?.id !== id && !closed) await rpc('thread/unsubscribe',{threadId:id});
     } catch (e) {
         if (!closed && generation === view) {
-            el('approvals').replaceChildren();
+            clearRequests();
             tasks.get(id)?.approvals.clear();
-            status('请在原 Codex 窗口处理本次确认 · '+errorText(e));
+            status('无法接入本轮对话，请在原 Codex 窗口处理。'+errorText(e));
         }
     }
     finally { if (generation === view) { joining = null; controls(); } }

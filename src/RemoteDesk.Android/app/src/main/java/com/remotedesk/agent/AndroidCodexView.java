@@ -85,6 +85,8 @@ final class AndroidCodexView {
         web = new WebView(activity);
         web.setSaveEnabled(false);
         WebSettings settings = web.getSettings();
+        // The panel and its renderer must always come from the same APK.
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         settings.setJavaScriptEnabled(true);
         settings.setAllowContentAccess(false);
         settings.setAllowFileAccess(false);
@@ -99,7 +101,7 @@ final class AndroidCodexView {
                 if (url.startsWith(ORIGIN)) {
                     String file = url.substring(ORIGIN.length());
                     String mime = switch (file) { case "index.html" -> "text/html"; case "style.css" -> "text/css";
-                        case "app.js", "wire.js", "images.js", "quota.js", "markdown-it.min.js", "markdown.js",
+                        case "app.js", "wire.js", "images.js", "quota.js", "questions.js", "markdown-it.min.js", "markdown.js",
                                 "prism.min.js", "syntax-worker.js" -> "application/javascript";
                         default -> null; };
                     if (mime != null) try { return new WebResourceResponse(mime, "utf-8", activity.getAssets().open("codex/" + file)); }

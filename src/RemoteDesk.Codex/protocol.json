@@ -13,5 +13,6 @@
   "thread/unsubscribe": ["threadId"],
   "thread/fork": ["threadId", "excludeTurns"],
   "turn/start": ["threadId", "input", "model", "effort", "serviceTierForTurn"],
+  "turn/steer": ["threadId", "expectedTurnId", "input"],
   "turn/interrupt": ["threadId", "turnId"]
 }

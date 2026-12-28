@@ -23,6 +23,7 @@ if not ASSETS.is_dir():
     ASSETS = Path(__file__).resolve().parents[2] / "src/RemoteDesk.Codex"
 FILES = {"index.html": "text/html", "app.js": "application/javascript", "wire.js": "application/javascript",
          "quota.js": "application/javascript",
+         "questions.js": "application/javascript",
          "images.js": "application/javascript", "markdown-it.min.js": "application/javascript",
          "prism.min.js": "application/javascript", "syntax-worker.js": "application/javascript",
          "markdown.js": "application/javascript", "style.css": "text/css"}

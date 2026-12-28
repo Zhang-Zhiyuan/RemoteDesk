@@ -4,7 +4,7 @@
 <title>远端 Codex · RemoteDesk</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css">
 <script src="wire.js" defer></script><script src="images.js" defer></script>
 <script src="markdown-it.min.js" defer></script><script src="markdown.js" defer></script>
-<script src="quota.js" defer></script><script src="app.js" defer></script></head>
+<script src="quota.js" defer></script><script src="questions.js" defer></script><script src="app.js" defer></script></head>
 <body>
 <header><button id="historyToggle" aria-expanded="true" aria-controls="history">历史对话</button><strong>远端 Codex</strong>
 <div class="connection" id="host"><span id="hostName"></span><span id="compat" hidden>兼容连接</span></div>
@@ -31,9 +31,9 @@
 <div class="feedback"><div id="status" role="status">正在连接远端 Codex…</div>
 <button type="button" id="retryRead" hidden>重新加载</button>
 <button type="button" id="jump" hidden>↓ 回到最新</button></div>
-<button type="button" id="fork" hidden>保留原对话，在新分支中发送</button>
 <button type="button" id="reviewRequest" hidden>查看待确认的操作</button>
 <div id="approvals" aria-live="polite"></div>
+<button type="button" id="fork" hidden>保留原对话，在新分支中发送</button>
 <label id="cwdRow">项目目录 <input id="cwd" placeholder="留空使用远端 SSH 登录目录" autocomplete="off" spellcheck="false"></label>
 <input type="file" id="pickImages" accept="image/png,image/jpeg,image/webp" multiple hidden>
 <div id="pendingImages" role="group" aria-label="待发送的图片" hidden></div>
@@ -50,6 +50,13 @@
 </div>
 <div id="speedNote" role="status" hidden></div>
 </form></section></main>
+<dialog id="questions" aria-labelledby="questionsTitle">
+<div class="questionsBar"><h2 id="questionsTitle">回答 Codex</h2>
+<button type="button" id="questionsLater" autofocus>稍后回答</button></div>
+<div id="questionsBody"></div>
+<div class="questionsBar"><span role="status" id="questionsHint"></span>
+<button type="button" class="primary" id="questionsSubmit" disabled>提交回答</button></div>
+</dialog>
 <dialog id="quotaPanel" aria-labelledby="quotaTitle">
 <div class="quotaBar"><h2 id="quotaTitle">远端额度</h2>
 <button id="quotaRefresh" type="button">刷新</button><button id="quotaClose" type="button" autofocus>关闭</button></div>
