@@ -144,6 +144,7 @@ from remotedesk_protocol_probe import (
     write_message,
 )
 import remotedesk_linux_startup as host_startup
+import remotedesk_linux_power as host_power
 import remotedesk_linux_update as fleet_update
 import remotedesk_linux_ssh as ssh_terminal
 from remotedesk_linux_device_panel import DevicePanel, fit_table_columns
@@ -5847,6 +5848,7 @@ class RemoteDeskLinuxApp:
         self._configure_style()
         self.events: "queue.Queue[tuple[str, Any]]" = queue.Queue()
         self.host_process: subprocess.Popen[str] | None = None
+        self.power_guard = None
         self.host_reader_thread: threading.Thread | None = None
         self.host_stop_thread: threading.Thread | None = None
         self.host_generation = 0
@@ -7757,6 +7759,7 @@ class RemoteDeskLinuxApp:
 
         self.host_remember = tk.BooleanVar(value=True)
         self.host_login_start = tk.BooleanVar(value=True)
+        self.host_keep_awake_on_ac = tk.BooleanVar(value=True)
         ttk.Checkbutton(form, text="加密保存设备密钥与被控状态", variable=self.host_remember,
                         command=self._save_host_preferences).grid(row=8, column=0, columnspan=3, sticky=tk.W, pady=6)
         ttk.Checkbutton(form, text="登录桌面后自动启动", variable=self.host_login_start,
@@ -7770,6 +7773,14 @@ class RemoteDeskLinuxApp:
         self._wrapping_label(form, text="仅转发本机回环地址（127.0.0.1 / ::1）的 SSH 服务；先验证设备密钥，再由 SSH 验证账号。关闭此项立即结束 SSH，不停止桌面。",
                              style="PanelSubtitle.TLabel").grid(row=13, column=0, columnspan=3, sticky=tk.EW, pady=6)
         ttk.Button(form, text="检查本机 SSH 服务", command=lambda: self._prepare_host_ssh(retry=True)).grid(row=14, column=0, columnspan=3, sticky=tk.W)
+        self.power_switch = ttk.Checkbutton(form, text="接电时保持在线（允许熄屏）",
+                                            variable=self.host_keep_awake_on_ac, command=self._toggle_host_power)
+        self.power_switch.grid(row=15, column=0, columnspan=3, sticky=tk.W, pady=(10, 2))
+        self.power_status = self._wrapping_label(form, text="启动被控后生效，使用电池时暂停。", style="PanelSubtitle.TLabel")
+        self.power_status.grid(row=16, column=0, columnspan=3, sticky=tk.EW)
+        if host_power.is_wsl():
+            self.power_switch.configure(state=tk.DISABLED)
+            self.power_status.configure(text="WSL 的睡眠由 Windows 管理，请在 Windows 被控端设置。")
 
         buttons = ttk.Frame(tab, style="App.TFrame")
         buttons.pack(fill=tk.X, pady=(10, 6))
@@ -8001,9 +8012,12 @@ class RemoteDeskLinuxApp:
     def _restore_host_preferences(self) -> None:
         try:
             values = self.host_preferences.load()
-            for name in ("password", "port", "receive_dir", "capture", "fps", "size", "machine_name", "remember", "login_start", "ssh_enabled", "ssh_port"):
+            for name in ("password", *host_startup.FIELDS):
+                if name == "armed":
+                    continue
                 if name in values:
                     getattr(self, "host_" + name).set(values[name])
+            self._sync_host_power()
             self.host_armed = bool(values.get("armed"))
             if self.host_armed:
                 self.host_status.config(text="正在恢复上次开启的被控端…")
@@ -8018,14 +8032,37 @@ class RemoteDeskLinuxApp:
         if not hasattr(self, "host_preferences"):
             return
         try:
-            values = {name: getattr(self, "host_" + name).get()
-                      for name in ("port", "receive_dir", "capture", "fps", "size", "machine_name", "remember", "login_start", "ssh_enabled", "ssh_port")}
+            values = {name: getattr(self, "host_" + name).get() for name in host_startup.FIELDS if name != "armed"}
             values["armed"] = bool(self.host_armed)
             self.host_preferences.save(values, self.host_password.get().strip())
             host_startup.set_login_start(bool(values["login_start"] and values["remember"]),
                                          sys.executable, str(Path(__file__).resolve()))
         except Exception:
             self._append_host_log("# 无法保存被控状态或登录启动项，请检查配置目录权限；当前服务不受影响。\n")
+
+    def _toggle_host_power(self):
+        self._sync_host_power()
+        self._save_host_preferences()
+
+    def _stop_host_power(self):
+        guard = getattr(self, "power_guard", None)
+        if guard is not None:
+            self.power_guard = None
+            guard.close()
+
+    def _sync_host_power(self):
+        if not hasattr(self, "power_status") or host_power.is_wsl():
+            return
+        enabled = self.host_keep_awake_on_ac.get()
+        process = self.host_process
+        if not enabled or process is None or process.poll() is not None or self.host_stopping_generation is not None:
+            self._stop_host_power()
+            self.power_status.configure(text="启动被控后生效，使用电池时暂停。" if enabled else "跟随系统睡眠设置。")
+        elif self.power_guard is None:
+            self.power_status.configure(text="正在检查供电状态…")
+            events = self.events
+            self.power_guard = host_power.HostPower(lambda guard, state: put_ui_event(events, "host_power", (guard, state)))
+            self.power_guard.start()
 
     def _resume_host(self) -> None:
         self.host_resume_after_id = None
@@ -8066,6 +8103,7 @@ class RemoteDeskLinuxApp:
         command = [
             sys.executable,
             str(HOST_SCRIPT),
+            "--allow-sleep",  # The GUI owns the request so its toggle works without restarting this worker.
             "--host",
             "0.0.0.0",
             "--port",
@@ -8123,6 +8161,7 @@ class RemoteDeskLinuxApp:
             self.host_restart_attempt = 0
         self._save_host_preferences()
         self.host_running_port = port
+        self._sync_host_power()
         self._sync_relay_registration()
         status_suffix = "（自动启动）" if auto else ""
         self.host_status.config(text=f"被控端正在监听端口 {port}{status_suffix}。")
@@ -8137,6 +8176,7 @@ class RemoteDeskLinuxApp:
         self.host_reader_thread.start()
 
     def stop_host(self) -> None:
+        self._stop_host_power()
         if not getattr(self, "closing", False):
             self.host_armed = False
             self._save_host_preferences()
@@ -8150,6 +8190,7 @@ class RemoteDeskLinuxApp:
             return
         generation = self.host_generation
         self.host_stopping_generation = generation
+        self._sync_host_power()
         self._sync_relay_registration()
         try:
             self.host_status.config(text="正在停止被控端...")
@@ -8203,6 +8244,7 @@ class RemoteDeskLinuxApp:
     def stop_host_at_exit(self) -> None:
         """Synchronous exit-only fallback; never called from Tk callbacks."""
 
+        self._stop_host_power()
         self._stop_relay_registration()
         worker = self.host_stop_thread
         if worker is not None and worker.is_alive():
@@ -10102,6 +10144,10 @@ class RemoteDeskLinuxApp:
                 self.relay_status.config(text=error or f"当前 {len(devices)} 台在线；选择设备后输入目标设备密钥。")
             elif event == "host_log":
                 self._append_host_log(str(value))
+            elif event == "host_power":
+                guard, state = value
+                if guard is self.power_guard:
+                    self.power_status.configure(text=state)
             elif event == "host_exited":
                 if not isinstance(value, tuple) or len(value) != 3:
                     continue
@@ -10114,6 +10160,7 @@ class RemoteDeskLinuxApp:
                     continue
                 self.host_process = None
                 self.host_reader_thread = None
+                self._sync_host_power()
                 self._sync_relay_registration()
                 self.host_status.config(text=f"Host exited with code {code}.")
                 self.start_host_button.config(state=tk.NORMAL)

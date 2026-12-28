@@ -28,7 +28,7 @@ function Convert-LocalDrivePathToWsl([string]$Path) {
 try {
     foreach ($name in @("remotedesk_linux_app.py", "remotedesk_linux_host.py",
         "remotedesk_linux_dependencies.py", "remotedesk_linux_relay.py", "remotedesk_linux_relay_login.py", "remotedesk_protocol_probe.py",
-        "remotedesk_linux_startup.py", "remotedesk_linux_devices.py", "remotedesk_linux_device_panel.py",
+        "remotedesk_linux_startup.py", "remotedesk_linux_power.py", "remotedesk_linux_devices.py", "remotedesk_linux_device_panel.py",
         "remotedesk_linux_control_notice.py", "remotedesk_linux_transfers.py", "remotedesk_linux_ssh.py", "remotedesk_ssh_lan.py", "remotedesk_ssh_endpoint.py",
         "remotedesk_ssh_pair.py", "remotedesk_authorize_key.py", "remotedesk_codex.py", "remotedesk_linux_update.py")) {
         Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/linux/$name") -Destination (Join-Path $staging "app/$name")

@@ -14,12 +14,14 @@ public sealed class ReleaseScriptContractTests
     }
 
     [Fact]
-    public void BothLinuxPackagesIncludeThePersistentStartupModule()
+    public void BothLinuxPackagesIncludeTheHostSettingsModules()
     {
-        Assert.Contains("remotedesk_linux_startup.py",
-            ReadRepositoryFile("scripts", "Build-LinuxSystemPackage.ps1"));
-        Assert.Contains("remotedesk_linux_startup.py",
-            ReadRepositoryFile("scripts", "Publish-RemoteDesk.ps1"));
+        foreach (string script in new[] { "Build-LinuxSystemPackage.ps1", "Publish-RemoteDesk.ps1" })
+        {
+            string code = ReadRepositoryFile("scripts", script);
+            Assert.Contains("remotedesk_linux_startup.py", code);
+            Assert.Contains("remotedesk_linux_power.py", code);
+        }
     }
 
     [Fact]

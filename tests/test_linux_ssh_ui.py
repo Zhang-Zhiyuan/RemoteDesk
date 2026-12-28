@@ -75,6 +75,26 @@ class SshUiTests(unittest.TestCase):
         self.ui.relay_password.set("owned-device-key")
         return target
 
+    def test_power_setting_follows_host_and_stays_off_when_disabled(self):
+        ui = self.ui
+        self.assertTrue(ui.host_keep_awake_on_ac.get())
+        with mock.patch.object(app.host_power, "is_wsl", return_value=False), \
+                mock.patch.object(app.host_power, "HostPower") as guard:
+            ui._sync_host_power()
+            guard.assert_not_called()
+            ui.host_process = mock.Mock()
+            ui.host_process.poll.return_value = None
+            ui._sync_host_power()
+            ui._sync_host_power()
+            guard.return_value.start.assert_called_once()
+            ui.host_keep_awake_on_ac.set(False)
+            ui._toggle_host_power()
+            guard.return_value.close.assert_called_once()
+            ui._save_host_preferences.assert_called_once()
+            ui._sync_host_power()
+            guard.return_value.start.assert_called_once()
+            ui.host_process = None
+
     def test_pure_ssh_controls_disable_desktop_and_old_server_disables_ssh(self):
         self.target(["ssh"])
         self.assertEqual("disabled", str(self.ui.relay_connect_button.cget("state")))

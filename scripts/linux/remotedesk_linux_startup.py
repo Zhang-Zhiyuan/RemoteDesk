@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 MARKER = "X-RemoteDesk-Managed=host-startup-v1"
 AAD = b"RemoteDesk/Linux/HostPassword/v1"
 FIELDS = ("port", "receive_dir", "capture", "fps", "size", "machine_name", "remember", "armed", "login_start",
-          "ssh_enabled", "ssh_port")
+          "ssh_enabled", "ssh_port", "keep_awake_on_ac")
 
 
 def config_home() -> Path:
@@ -81,7 +81,7 @@ class HostPreferences:
         if not isinstance(data, dict) or data.get("version") != 1:
             raise ValueError("无法识别保存的被控设置。")
         values = {key: data[key] for key in FIELDS if key in data}
-        for key in ("remember", "armed", "login_start", "ssh_enabled"):
+        for key in ("remember", "armed", "login_start", "ssh_enabled", "keep_awake_on_ac"):
             if key in values and type(values[key]) is not bool:
                 raise ValueError("保存的被控状态无效。")
         values["password"] = ""
@@ -92,6 +92,7 @@ class HostPreferences:
             values["password"] = AESGCM(key).decrypt(payload[:12], payload[12:], AAD).decode("utf-8")
         values["armed"] = bool(values.get("armed") and values["password"])
         values.setdefault("ssh_enabled", True)
+        values.setdefault("keep_awake_on_ac", True)
         return values
 
     def save(self, values: dict, password: str) -> None:
@@ -100,6 +101,7 @@ class HostPreferences:
         data["version"] = 1
         data["armed"] = bool(data.get("remember") and data.get("armed") and password)
         data["ssh_enabled"] = bool(data.get("ssh_enabled", True))
+        data["keep_awake_on_ac"] = bool(data.get("keep_awake_on_ac", True))
         data["encrypted_password"] = ""
         if data.get("remember") and password:
             try:

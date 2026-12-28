@@ -308,6 +308,15 @@ class LinuxRelayTlsTests(unittest.IsolatedAsyncioTestCase):
                               namingUnavailableReason=client.NAMING_UNAVAILABLE,
                               directAddresses=["192.0.2.3"], directPort=self.host.local_port)], devices)
 
+    async def test_resume_renews_idle_registration_even_if_addresses_match(self):
+        with mock.patch.object(client, "_time_suspended", return_value=3.0) as suspended:
+            await self.start_host()
+            original = self.relay.hosts[ID]
+            suspended.return_value = 43.0
+            self.assertTrue(self.host.request_address_refresh())
+            await self.wait_for(lambda: ID in self.relay.hosts and self.relay.hosts[ID] is not original)
+            await self.wait_for(self.host.online.is_set)
+
     async def test_address_refresh_does_not_interrupt_active_encrypted_relay_transport(self):
         with mock.patch.object(client, "local_direct_addresses", return_value=["192.0.2.3"]) as addresses:
             await self.start_host()
@@ -326,6 +335,24 @@ class LinuxRelayTlsTests(unittest.IsolatedAsyncioTestCase):
                         viewer.sendall(b"same-session")
                         return viewer.recv(12)
                     self.assertEqual(b"same-session", await asyncio.to_thread(exchange))
+            finally:
+                viewer.close()
+
+    async def test_resume_keeps_working_desktop_bridge(self):
+        with mock.patch.object(client, "_time_suspended", return_value=1.0) as suspended:
+            await self.start_host()
+            original = self.relay.hosts[ID]
+            viewer = await asyncio.to_thread(client.connect_viewer, self.options)
+            try:
+                await self.wait_for(lambda: bool(self.host.desktop_tasks))
+                suspended.return_value = 100.0
+                self.assertTrue(self.host.request_address_refresh())
+                await self.wait_for(lambda: suspended.call_count > 1)
+                def exchange():
+                    viewer.sendall(b"awake")
+                    return viewer.recv(5)
+                self.assertEqual(b"awake", await asyncio.to_thread(exchange))
+                self.assertIs(original, self.relay.hosts[ID])
             finally:
                 viewer.close()
 

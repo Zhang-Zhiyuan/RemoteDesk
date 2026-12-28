@@ -5628,7 +5628,13 @@ def serve(args: argparse.Namespace) -> int:
         server.settimeout(0.5)
         log(f"RemoteDesk Linux host listening on {args.host}:{args.port}")
         deadline = time.monotonic() + args.serve_seconds if args.serve_seconds > 0 else None
+        power_guard = None
         try:
+            if getattr(args, "keep_awake_on_ac", False):
+                import remotedesk_linux_power as power
+                if not power.is_wsl():
+                    power_guard = power.HostPower(lambda _, status: log("接电时保持在线：" + status))
+                    power_guard.start()
             while not stop_event.is_set():
                 if deadline is not None and time.monotonic() >= deadline:
                     break
@@ -5684,6 +5690,8 @@ def serve(args: argparse.Namespace) -> int:
             pass
         finally:
             stop_event.set()
+            if power_guard is not None:
+                power_guard.close()
             for client in client_gate.stop_and_drain():
                 close_client_socket(client)
             with client_threads_lock:
@@ -5735,6 +5743,8 @@ def main() -> int:
     parser.add_argument("--serve-seconds", type=float, default=0.0)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--no-discovery", action="store_true")
+    parser.add_argument("--allow-sleep", dest="keep_awake_on_ac", action="store_false",
+                        help="Follow the system's idle sleep policy even on external power.")
     parser.add_argument("--discovery-host", default="0.0.0.0")
     parser.add_argument("--discovery-port", type=int, default=56566)
     args = parser.parse_args()

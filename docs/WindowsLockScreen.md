@@ -8,7 +8,13 @@
 - 无密码账户：点击“登录”，也可以在登录按钮有焦点时按回车。
 - 密码 / PIN 账户：选择对应的“登录选项”，在 Windows 输入框填写。不要把 RemoteDesk 的连接口令当成 Windows 密码。
 
-RemoteDesk 不设置、修改或保存 Windows 登录密码，也不关闭锁屏或 UAC。远程 Win+L 会调用系统锁屏接口；断线时释放本连接按下的键。只在已认证的远程会话期间申请保持显示和系统工作，断线即释放，不修改电源计划。
+RemoteDesk 不设置、修改或保存 Windows 登录密码，也不关闭锁屏或 UAC。远程 Win+L 会调用系统锁屏接口。断线时释放本连接按下的键和本次会话的显示保持请求。
+
+### 锁屏后保持在线
+
+从 1.0.115 起，Windows「被控端 → 连接 → 电源」和 Linux「本机被控」默认勾选「接电时保持在线」。各台电脑单独保存。启动被控、接通电源后，RemoteDesk 会请求阻止空闲自动睡眠，仍允许熄屏、锁屏。停止被控、退出程序、拔掉电源或取消勾选会释放等待连接的请求，不改系统电源计划。正在进行的 Windows 远控会话单独申请保持系统和显示。关闭到托盘时被控端仍在运行。
+
+Linux 优先请求 GNOME 阻止自动挂起，其他环境使用 systemd 的空闲抑制。部分桌面可能有独立的挂起策略，具体看开关下的状态。单独运行 Linux 被控程序可以传 `--allow-sleep` 关闭。WSL 由 Windows 宿主管理。
 
 熄屏不等于整机睡眠。系统仍在运行时，连接会申请唤醒并保持显示；本机按电源键、合盖或显式选择睡眠，不保证能被这个请求阻止。S3 睡眠 / S4 休眠期间程序不能继续接收普通远控连接，需要另行配置硬件唤醒；当前版本没有通过公网中继唤醒已睡眠电脑的功能。参见 [Windows 睡眠状态](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/system-sleeping-states) 和 [电源保持请求](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest)。
 

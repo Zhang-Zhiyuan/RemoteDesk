@@ -1046,6 +1046,15 @@ def connect_viewer(options, stop_event=None):
     return client
 
 
+def _time_suspended():
+    # CLOCK_BOOTTIME counts suspended time, CLOCK_MONOTONIC does not.
+    # A wall-clock correction must never cause a reconnection.
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 class RelayHostConnector:
     def __init__(self, options, local_port, machine_name="Linux", status=lambda value: None,
                  *, ssh_enabled=False, ssh_port=22, device_key="", desktop_enabled=True, update_offer=None):
@@ -1172,6 +1181,7 @@ class RelayHostConnector:
                 self._status("中转注册已停止。")
 
     async def _control(self):
+        suspended = _time_suspended()
         reader, writer = await connect_tls(self.options)
         heartbeat = None
         pending = set()
@@ -1195,10 +1205,15 @@ class RelayHostConnector:
                           else " · 服务器需更新才能显示 IP"))
 
             async def beat():
+                nonlocal suspended
                 while True:
                     with contextlib.suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(self.address_refresh.wait(), 10)
                     self.address_refresh.clear()
+                    previous, suspended = suspended, _time_suspended()
+                    if (previous is not None and suspended is not None and suspended - previous > 2
+                            and not self.desktop_tasks and not self.ssh_tasks):
+                        raise ConnectionError("主机已唤醒，重新注册中继")
                     await write_json(writer, dict(version=1, type="heartbeat", **self._address_report()))
 
             heartbeat = asyncio.create_task(beat())

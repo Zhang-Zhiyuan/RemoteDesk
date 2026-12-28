@@ -3,9 +3,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace RemoteDesk;
 
-// Scoped to an authenticated viewer, never to the listening service's lifetime.
-// A handle-based request survives async thread changes and is released on
-// disconnect/process exit. No power-plan, lock, UAC or display-driver changes.
+// The listener and each authenticated viewer own independent requests.
+// Closing one handle cannot remove another owner's display or system request.
 internal sealed class WindowsRemoteSessionPowerRequest : IDisposable
 {
     private SafeFileHandle? _handle;
@@ -14,9 +13,20 @@ internal sealed class WindowsRemoteSessionPowerRequest : IDisposable
     private WindowsRemoteSessionPowerRequest(SafeFileHandle? handle, bool system = false, bool display = false)
     { _handle = handle; _system = system; _display = display; }
 
-    internal static WindowsRemoteSessionPowerRequest TryAcquire(Action<string>? log = null)
+    internal static WindowsRemoteSessionPowerRequest TryAcquire(Action<string>? log = null) =>
+        Acquire("RemoteDesk 正在进行远程桌面会话", keepDisplay: true, log);
+
+    internal static IDisposable? TryKeepHostAwake()
     {
-        nint reason = Marshal.StringToHGlobalUni("RemoteDesk 正在进行远程桌面会话");
+        var request = Acquire("RemoteDesk 被控端正在接电等待连接", keepDisplay: false, null);
+        if (request._system) return request;
+        request.Dispose();
+        return null;
+    }
+
+    private static WindowsRemoteSessionPowerRequest Acquire(string description, bool keepDisplay, Action<string>? log)
+    {
+        nint reason = Marshal.StringToHGlobalUni(description);
         SafeFileHandle? handle = null;
         try
         {
@@ -29,7 +39,7 @@ internal sealed class WindowsRemoteSessionPowerRequest : IDisposable
                 return new(null);
             }
             bool system = PowerSetRequest(handle, 1); // PowerRequestSystemRequired.
-            bool display = PowerSetRequest(handle, 0); // PowerRequestDisplayRequired.
+            bool display = keepDisplay && PowerSetRequest(handle, 0); // PowerRequestDisplayRequired.
             // Wake an already-idle display as well; this pulse leaves no
             // continuous request tied to a thread-pool thread.
             if (system && display) SetThreadExecutionState(0x3);

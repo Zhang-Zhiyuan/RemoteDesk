@@ -67,6 +67,9 @@ public sealed partial class MainForm : Form
     private TextBox _hostPasswordBox = null!;
     private CheckBox _startWithWindowsBox = null!;
     private CheckBox _autoStartHostBox = null!;
+    private CheckBox _keepAwakeOnAcBox = null!;
+    private readonly WindowsHostPower _hostPower = new(WindowsRemoteSessionPowerRequest.TryKeepHostAwake);
+    private HostPowerState? _hostPowerState;
     private CheckBox _minimizeToTrayBox = null!;
     private CheckBox _allowRemoteStartBox = null!;
     private ComboBox _captureTargetBox = null!;
@@ -402,6 +405,7 @@ public sealed partial class MainForm : Form
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing) _hostPower.Dispose();
         if (disposing && _layoutPreview)
         {
             _isClosing = true;
@@ -558,6 +562,14 @@ public sealed partial class MainForm : Form
             return;
         }
         base.WndProc(ref message);
+        const int wmPowerBroadcast = 0x0218, powerChanged = 0x000A, resumeAutomatic = 0x0012;
+        if (message.Msg == wmPowerBroadcast && !_isClosing && !_layoutPreview && _responsiveLayoutReady &&
+            message.WParam.ToInt64() is powerChanged or resumeAutomatic)
+        {
+            bool resumed = message.WParam.ToInt64() == resumeAutomatic;
+            RefreshHostPower(resumed);
+            if (resumed) _relayHostConnector.NotifySystemResumed();
+        }
         bool workAreaChanged = message.Msg == WmSettingChange &&
             message.WParam.ToInt64() == SpiSetWorkArea;
         if (!_responsiveLayoutReady || _isClosing ||
@@ -887,6 +899,13 @@ public sealed partial class MainForm : Form
             AutoSize = true,
             Checked = true
         };
+        _keepAwakeOnAcBox = new CheckBox
+        {
+            Name = "keepAwakeOnAc", Text = "接电时保持在线（允许熄屏）",
+            AutoSize = true, Checked = true
+        };
+        SetToolTip(_keepAwakeOnAcBox, "被控端运行且接通电源时，阻止空闲自动睡眠。仍可锁屏、熄屏或手动睡眠。\n" +
+            "拔掉电源、停止被控或退出后释放此请求。合盖和系统策略仍然生效。");
         _allowRemoteStartBox = new CheckBox
         {
             Text = "允许相同设备密钥远程启动被控端",
@@ -955,8 +974,9 @@ public sealed partial class MainForm : Form
         AddSettingRow(networkSettings, 2, "设备密钥", _hostPasswordBox);
         AddSettingRow(networkSettings, 3, "开机自启", _startWithWindowsBox);
         AddSettingRow(networkSettings, 4, "被控自启", _autoStartHostBox);
-        AddSettingRow(networkSettings, 5, "托盘驻留", _minimizeToTrayBox);
-        AddSettingRow(networkSettings, 6, "远程启动", _allowRemoteStartBox);
+        AddSettingRow(networkSettings, 5, "电源", _keepAwakeOnAcBox);
+        AddSettingRow(networkSettings, 6, "托盘驻留", _minimizeToTrayBox);
+        AddSettingRow(networkSettings, 7, "远程启动", _allowRemoteStartBox);
         networkSettings.ResumeLayout(false);
 
         var captureSettings = CreateSection(
@@ -2438,6 +2458,13 @@ public sealed partial class MainForm : Form
                 SaveSettingsFromUi();
             }
         };
+        _keepAwakeOnAcBox.CheckedChanged += (_, _) =>
+        {
+            if (_applyingSettings || _isClosing || _layoutPreview) return;
+            RefreshHostPower();
+            _settings.Host.KeepAwakeOnAc = _keepAwakeOnAcBox.Checked;
+            TrySaveSettings();
+        };
         _allowRemoteStartBox.CheckedChanged += (_, _) =>
         {
             if (!_applyingSettings)
@@ -2537,6 +2564,8 @@ public sealed partial class MainForm : Form
         };
         _relayRefreshTimer.Tick += async (_, _) =>
         {
+            // Fallback for missed power notifications or a rejected request.
+            RefreshHostPower();
             if (ShouldPollRelayDirectory(
                     Visible,
                     WindowState == FormWindowState.Minimized,
@@ -2562,6 +2591,7 @@ public sealed partial class MainForm : Form
         _hostServer.Log += AppendHostLog;
         _hostServer.RunningChanged += running => OnUi(() =>
         {
+            RefreshHostPower();
             if (!running)
             {
                 _ = ApplyRelayHostRegistrationAsync();
@@ -3461,6 +3491,7 @@ public sealed partial class MainForm : Form
         }
 
         _isClosing = true;
+        _hostPower.Dispose();
         CaptureViewerTelemetrySnapshot(_viewerWindow);
         CancelViewerReconnectIntent();
         StartExitWatchdog();
@@ -6668,6 +6699,26 @@ public sealed partial class MainForm : Form
     private static string MakeDeviceListKey(string address, int port, string? deviceId) =>
         RemoteDeviceIdentity.Normalize(deviceId) is string id ? "id:" + id : "ep:" + MakeDeviceKey(address, port);
 
+    private void RefreshHostPower(bool resumed = false)
+    {
+        if (_isClosing || _layoutPreview || _keepAwakeOnAcBox is not { IsDisposed: false }) return;
+        var state = _hostPower.Update(_keepAwakeOnAcBox.Checked, _hostServer.IsRunning,
+            SystemInformation.PowerStatus.PowerLineStatus, resumed);
+        if (state == _hostPowerState) return;
+        _hostPowerState = state;
+        _keepAwakeOnAcBox.Text = "接电时保持在线" + (state switch
+        {
+            HostPowerState.Battery => "（使用电池，已暂停）",
+            HostPowerState.Unknown => "（电源未知，已暂停）",
+            HostPowerState.Unavailable => "（系统未接受请求）",
+            HostPowerState.Stopped => "（启动被控后生效）",
+            HostPowerState.Active => "（已生效，允许熄屏）",
+            _ => ""
+        });
+        if (state == HostPowerState.Unavailable)
+            AppendHostLog("Windows 未接受防止自动睡眠的请求，将自动重试。");
+    }
+
     private void RefreshLocalIps()
     {
         IReadOnlyList<string> addresses = RelayAddressReport.LocalAddresses();
@@ -6722,6 +6773,8 @@ public sealed partial class MainForm : Form
             _jpegQualityLabel.Text = $"JPEG {_jpegQualityTrack.Value}";
             _adaptiveQualityBox.Checked = _settings.Host.AdaptiveQuality;
             _autoStartHostBox.Checked = _settings.Host.AutoStart;
+            _keepAwakeOnAcBox.Checked = _settings.Host.KeepAwakeOnAc;
+            RefreshHostPower();
             _allowRemoteStartBox.Checked = _settings.Host.AllowRemoteStart;
             StartupRegistrationStatus startupStatus = StartupService.GetStatus();
             ApplyStartupRegistrationStatus(startupStatus);

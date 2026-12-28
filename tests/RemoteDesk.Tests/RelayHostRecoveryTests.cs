@@ -59,6 +59,20 @@ public sealed class RelayHostRecoveryTests
     }
 
     [Fact]
+    public async Task ResumeReRegistersEvenWhenAddressDidNotChange()
+    {
+        await using var relay = new RelayStub();
+        using var connector = new RelayHostConnector(addressProvider: () => ["192.0.2.1"]);
+        await connector.StartAsync(relay.Options, 56565, relay.Token);
+        Assert.Equal(1, await relay.Registered.Reader.ReadAsync(relay.Token));
+        connector.NotifySystemResumed();
+        Assert.Equal(2, await relay.Registered.Reader.ReadAsync(relay.Token));
+        await connector.StopAsync();
+        connector.NotifySystemResumed();
+        Assert.False(connector.IsRunning);
+    }
+
+    [Fact]
     public async Task ChangedAddressRepreparesAnIdleRegistration()
     {
         await using var relay = new RelayStub();

@@ -21,6 +21,7 @@ internal sealed class RelayHostConnector : IDisposable
 
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly SemaphoreSlim _addressRefresh = new(0, 1);
+    private readonly SemaphoreSlim _resume = new(0, 1);
     private readonly Func<IReadOnlyList<string>> _addressProvider;
     private readonly Func<RelayConnectionOptions, CancellationToken, Task>? _prepareConnection;
     private readonly Func<RelaySshHostOptions> _sshOptionsProvider;
@@ -81,6 +82,15 @@ internal sealed class RelayHostConnector : IDisposable
     }
 
     public bool IsRunning => _runTask is { IsCompleted: false };
+
+    internal void NotifySystemResumed()
+    {
+        if (_disposed || !IsRunning) return;
+        // Wake either the retry delay or the idle registration's heartbeat.
+        // Repeated resume notifications need only one fresh connection.
+        try { _resume.Release(); } catch (SemaphoreFullException) { }
+        try { _addressRefresh.Release(); } catch (SemaphoreFullException) { }
+    }
 
     public bool RequestAddressRefresh()
     {
@@ -151,6 +161,7 @@ internal sealed class RelayHostConnector : IDisposable
         int failedAttempts = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
+            _resume.Wait(0); // This attempt already creates a fresh control connection.
             try
             {
                 // Reconnection used to bypass the desktop's route optimizer,
@@ -205,8 +216,8 @@ internal sealed class RelayHostConnector : IDisposable
                     $"中继离线：{ex.Message}，{delay.TotalSeconds:0} 秒后重试");
                 try
                 {
-                    await Task.Delay(delay, cancellationToken)
-                        .ConfigureAwait(false);
+                    if (await _resume.WaitAsync(delay, cancellationToken).ConfigureAwait(false))
+                        failedAttempts = 0;
                 }
                 catch (OperationCanceledException)
                     when (cancellationToken.IsCancellationRequested)
@@ -581,6 +592,10 @@ internal sealed class RelayHostConnector : IDisposable
         {
             await _addressRefresh.WaitAsync(HeartbeatInterval, cancellationToken)
                 .ConfigureAwait(false);
+            // The address can be unchanged while the server has retired our TCP
+            // session. Leave live SSH and desktop bridges on their existing path.
+            if (_resume.Wait(0) && !HasActiveBridges)
+                throw new IOException("系统已唤醒，重新连接中继");
             localHostPort = Volatile.Read(ref _localHostPort);
             IReadOnlyList<string> currentAddresses = RelayAddressReport.Normalize(_addressProvider());
             if (_prepareConnection is not null && ShouldRefreshNetwork(registeredAddresses,

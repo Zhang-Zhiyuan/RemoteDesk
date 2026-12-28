@@ -1271,6 +1271,7 @@ function New-LinuxSelfContainedRuntime {
     Copy-Item -LiteralPath (Join-Path $Root 'scripts/linux/remotedesk_linux_relay_login.py') -Destination (Join-Path $Staging 'app/remotedesk_linux_relay_login.py') -Force
     Copy-Item -LiteralPath (Join-Path $Root 'scripts/relay/read_remotedesk_relay_config.py') -Destination (Join-Path $Staging 'app/read_remotedesk_relay_config.py') -Force
     Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_linux_startup.py") -Destination (Join-Path $Staging "app\remotedesk_linux_startup.py") -Force
+    Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_linux_power.py") -Destination (Join-Path $Staging "app\remotedesk_linux_power.py") -Force
     Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_linux_devices.py") -Destination (Join-Path $Staging "app\remotedesk_linux_devices.py") -Force
     Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_linux_device_panel.py") -Destination (Join-Path $Staging "app\remotedesk_linux_device_panel.py") -Force
     Copy-Item -LiteralPath (Join-Path $Root "scripts\linux\remotedesk_linux_control_notice.py") -Destination (Join-Path $Staging "app\remotedesk_linux_control_notice.py") -Force

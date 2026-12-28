@@ -42,6 +42,8 @@ internal sealed class HostSettings
 
     public bool AutoStart { get; set; } = true;
 
+    public bool KeepAwakeOnAc { get; set; } = true;
+
     public bool AllowRemoteStart { get; set; }
 
     public bool AllowSsh { get; set; } = true;
