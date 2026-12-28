@@ -15,7 +15,7 @@ internal static class WindowsSshPairing
     internal sealed record Reply(string Status, string? Username = null, int? Port = null);
     internal delegate Task<Reply> Commit(CancellationToken token);
     internal delegate Task<Commit?> Review(Request request, CancellationToken token);
-    private sealed record Offer(string DeviceId, string Computer, string PublicKey, string Nonce);
+    private sealed record Offer(string DeviceId, string Computer, string PublicKey, string Nonce, bool WaitForClose = false);
     private const int MaxPacket = 24576;
 
     internal static string CodeFor(WindowsSshPublicKey key, string nonce) =>
@@ -99,6 +99,15 @@ internal static class WindowsSshPairing
             throw new InvalidDataException("配对确认无效。");
         token.ThrowIfCancellationRequested();
         await SendAsync(stream, session, mutex, await commit(token), token);
+        // A relay may terminate both directions on the first EOF. Let viewers
+        // that opt in close after reading the final result. This is bounded
+        // and never affects approval or replays a completed commit.
+        if (offer.WaitForClose)
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            try { _ = await stream.ReadAsync(new byte[1], token); }
+            catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException) { }
+        }
     }
 
     private static Task SendAsync<T>(NetworkStream stream, SecureSession session, SemaphoreSlim mutex, T value, CancellationToken token)

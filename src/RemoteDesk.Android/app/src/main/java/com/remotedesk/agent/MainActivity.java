@@ -315,8 +315,14 @@ public final class MainActivity extends Activity {
         directSsh.setText(R.string.direct_ssh_action);
         AndroidUiTheme.styleButton(this, directSsh, AndroidUiTheme.ButtonRole.SECONDARY);
         directSsh.setOnClickListener(view -> {
-            RemoteEndpoint device = parseRemoteEndpoint(viewerAddressEdit.getText().toString(), 56565);
-            AndroidDirectSshDialog.show(this, device == null ? "" : device.host);
+            String address = viewerAddressEdit.getText().toString();
+            RemoteEndpoint device = parseRemoteEndpoint(address, RemoteDeskProtocol.HOST_PORT);
+            if (device == null && !address.trim().isEmpty()) {
+                viewerAddressEdit.setError("请检查远端地址和端口");
+                return;
+            }
+            AndroidDirectSshDialog.show(this, device, AndroidLanDevice.explicitPort(address),
+                viewerPasswordEdit.getText().toString().trim(), filledDirectNode == null ? "" : filledDirectNode.deviceId);
         });
         addColumnView(directForm, AndroidUiTheme.actionRow(this, viewerButton, directSsh));
         historyPanel = new AndroidConnectionHistoryPanel(this, this::openHistoryViewer,
@@ -1149,6 +1155,33 @@ public final class MainActivity extends Activity {
         prefs.edit().putBoolean("notification.requested", true).apply();
         requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, requestCode);
         return true;
+    }
+
+    void openWindowsPairing(AndroidDirectSshTarget endpoint, boolean autoPort, String deviceId, String key) {
+        if (rejectSelfDevice(deviceId)) return;
+        int generation = ++viewerLaunchEpoch;
+        if (!autoPort) {
+            AndroidSshTerminalActivity.launchDirectWindows(this, endpoint, deviceId, key);
+            return;
+        }
+        String address = viewerAddressEdit.getText().toString();
+        String enteredKey = viewerPasswordEdit.getText().toString();
+        lanPanel.resolve(endpoint.host, devices -> {
+            if (!activityResumed || viewerLaunchEpoch != generation ||
+                    !address.contentEquals(viewerAddressEdit.getText()) ||
+                    !enteredKey.contentEquals(viewerPasswordEdit.getText())) return;
+            if (devices.isEmpty()) {
+                AndroidSshTerminalActivity.launchDirectWindows(this, endpoint, deviceId, key);
+                return;
+            }
+            lanPanel.showChoices(devices, device -> {
+                if (!activityResumed || viewerLaunchEpoch != generation || rejectSelfDevice(device.deviceId)) return;
+                // Discovery is a port hint, not permission to change the selected device.
+                String expected = deviceId.isEmpty() ? device.deviceId : deviceId;
+                AndroidSshTerminalActivity.launchDirectWindows(this,
+                    new AndroidDirectSshTarget(endpoint.host, device.port), expected, key);
+            });
+        });
     }
 
     private void openViewer() {

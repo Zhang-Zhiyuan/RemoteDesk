@@ -1,5 +1,15 @@
 <resources>
     <string name="ssh_password_hint">SSH 密码（不保存）</string>
+    <string name="ssh_pair_windows">用设备密钥连接 Windows</string>
+    <string name="ssh_pair_use">使用这台手机的授权</string>
+    <string name="ssh_pair_unix">配对这台手机（Linux / WSL）</string>
+    <string name="ssh_pair_unix_ready">已配对 · %1$s。取消勾选可更换登录账号。</string>
+    <string name="ssh_pair_verifying">正在验证手机公钥登录…</string>
+    <string name="ssh_pair_unix_confirm">账号　%1$s\n目标　%2$s\n\n首次用该账号登录成功后，将手机公钥登记到此 Linux / WSL 账号的 ~/.ssh/authorized_keys，随后重新连接验证。需要 Python 3。\n\n此授权会保留，允许手机直接登录该账号。更改设备密钥不会撤销 SSH 授权。撤销时请从该文件移除对应公钥。</string>
+    <string name="ssh_pair_first">首次连接请在被控电脑核对配对码并允许。手机会生成专用登录密钥，终端和 Codex 共用，无需填写 Windows 账号或密码。</string>
+    <string name="ssh_pair_ready">已配对 Windows · %1$s。终端和 Codex 均可直接使用。</string>
+    <string name="ssh_pair_code">配对码　%1$s\n\n请在被控电脑上核对相同的配对码并允许，约一分钟内有效。授权会保留，可在电脑的「被控端 → SSH 登录」撤销。</string>
+    <string name="ssh_pair_expired">配对超时，请确认目标电脑已解锁且没有远控桌面会话。</string>
     <string name="ssh_key_hint">私钥口令</string>
     <string name="ssh_login_system">使用目标电脑的系统用户名。Windows Hello PIN 不能用于 SSH 登录。</string>
     <string name="ssh_login_windows">在目标电脑「被控端 → SSH 登录」查看 Windows 用户名并授权公钥。Windows Hello PIN 不能用于 SSH。</string>

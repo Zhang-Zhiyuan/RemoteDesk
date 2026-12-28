@@ -145,6 +145,25 @@ public sealed class WindowsSshPairingTests
     }
 
     [Fact]
+    public async Task MobileViewerCanReadFinalResultBeforeRelayCloses()
+    {
+        using var link = await Link.OpenAsync();
+        await link.AuthenticateAsync();
+        var reviewer = new Reviewer();
+        var serving = link.ServeAsync(reviewer.Review);
+        await link.SendAsync(new { DeviceId, Computer = "Android-QA", PublicKey = PublicKey.Text, Nonce, WaitForClose = true });
+        var first = await Protocol.ReadMessageAsync(link.Client, link.ClientSession, link.Token);
+        Assert.Equal("reviewed", JsonSerializer.Deserialize<WindowsSshPairing.Reply>(first.PayloadSpan)?.Status);
+        await link.SendAsync(Nonce);
+        var last = await Protocol.ReadMessageAsync(link.Client, link.ClientSession, link.Token);
+        Assert.Equal(reviewer.Result, JsonSerializer.Deserialize<WindowsSshPairing.Reply>(last.PayloadSpan));
+        Assert.False(serving.IsCompleted);
+        link.DisconnectClient();
+        await serving;
+        Assert.Equal(1, reviewer.Commits);
+    }
+
+    [Fact]
     public async Task WrongDeviceKeyCannotAuthenticateForPairing()
     {
         using var link = await Link.OpenAsync();

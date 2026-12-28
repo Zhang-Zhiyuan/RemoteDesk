@@ -21,6 +21,7 @@ import javax.crypto.spec.SecretKeySpec;
 final class RemoteDeskTransport {
     private static final byte[] MAGIC = ascii("RDK1");
     private static final byte[] AUTH_MARKER = ascii("AUTH");
+    private static final byte[] PAIR_MARKER = ascii("PAIR");
     private static final byte[] SESSION_INFO = ascii("RemoteDesk session v1");
     private static final byte[] CLIENT_TO_SERVER_INFO = ascii("client->server");
     private static final byte[] SERVER_TO_CLIENT_INFO = ascii("server->client");
@@ -119,14 +120,27 @@ final class RemoteDeskTransport {
 
     static SecureSession authenticateClient(InputStream input, OutputStream output, String password)
         throws IOException, GeneralSecurityException {
+        return authenticateClient(input, output, password, false);
+    }
+
+    static SecureSession authenticateSshPairing(InputStream input, OutputStream output, String password)
+        throws IOException, GeneralSecurityException {
+        return authenticateClient(input, output, password, true);
+    }
+
+    private static SecureSession authenticateClient(InputStream input, OutputStream output, String password, boolean pairing)
+        throws IOException, GeneralSecurityException {
         byte[] magic = readExact(input, MAGIC.length);
         if (!Arrays.equals(MAGIC, magic)) {
             throw new IOException("RemoteDesk host magic is invalid.");
         }
 
         byte[] nonce = readExact(input, NONCE_LENGTH);
+        // Windows binds both the proof and session keys to the PAIR marker.
+        // Never fall back to desktop AUTH if a peer does not support pairing.
+        if (pairing) nonce = join(PAIR_MARKER, nonce);
         byte[] proof = computePasswordProof(password, nonce);
-        output.write(AUTH_MARKER);
+        output.write(pairing ? PAIR_MARKER : AUTH_MARKER);
         output.write(proof);
         output.flush();
 
@@ -224,9 +238,19 @@ final class RemoteDeskTransport {
 
     static ProtocolMessage readMessage(InputStream input, SecureSession session,
         AndroidMessageReceiveProgress progress) throws IOException, GeneralSecurityException {
+        return readMessage(input, session, progress, MAX_ENCRYPTED_BYTES);
+    }
+
+    static ProtocolMessage readPairingMessage(InputStream input, SecureSession session)
+        throws IOException, GeneralSecurityException {
+        return readMessage(input, session, null, 24576);
+    }
+
+    private static ProtocolMessage readMessage(InputStream input, SecureSession session,
+        AndroidMessageReceiveProgress progress, int limit) throws IOException, GeneralSecurityException {
         byte[] header = readExact(input, ENCRYPTED_HEADER_LENGTH, () -> { }, null, true);
         int encryptedLength = readInt32LittleEndian(header, 0);
-        if (encryptedLength < HEADER_LENGTH + AES_TAG_LENGTH || encryptedLength > MAX_ENCRYPTED_BYTES) {
+        if (encryptedLength < HEADER_LENGTH + AES_TAG_LENGTH || encryptedLength > limit) {
             throw new IOException("RemoteDesk encrypted message length is invalid.");
         }
 

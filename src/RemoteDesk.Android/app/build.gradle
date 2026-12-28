@@ -47,8 +47,8 @@ android {
         minSdk 26
         targetSdk 36
         buildConfigField "boolean", "ALLOW_LOOPBACK_FIXTURES", "false"
-        versionCode 113
-        versionName "1.0.110"
+        versionCode 114
+        versionName "1.0.111"
     }
 
     compileOptions {
@@ -97,6 +97,7 @@ dependencies {
 
 def relayLoginAssets = tasks.register("prepareRelayLoginAssets", Copy) {
     from(rootProject.file("../../scripts/relay/read_remotedesk_relay_config.py"))
+    from(rootProject.file("../../scripts/linux/remotedesk_authorize_key.py"))
     from(rootProject.file("../RemoteDesk.Codex")) { into("codex") }
     into(layout.buildDirectory.dir("generated/relayLoginAssets"))
 }
