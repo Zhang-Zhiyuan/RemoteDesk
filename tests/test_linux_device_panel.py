@@ -22,6 +22,8 @@ import remotedesk_linux_devices as model
 class DevicePanelUiTests(unittest.TestCase):
     def setUp(self):
         from remotedesk_linux_app import RemoteDeskLinuxApp
+        # Release any earlier Tk fixtures before the storage executor starts.
+        gc.collect()
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = tk.Tk(); self.root.geometry("900x400"); self.addCleanup(self.close_tk_fixture)
         self.app = SimpleNamespace(root=self.root, viewer=None, viewer_host=tk.StringVar(), viewer_port=tk.StringVar(),

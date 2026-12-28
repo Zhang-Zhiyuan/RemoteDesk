@@ -1,4 +1,5 @@
 """Actual dependency diagnostics and consent UI on an explicitly owned Xvfb."""
+import gc
 import os
 from pathlib import Path
 import sys
@@ -16,9 +17,16 @@ class LinuxDependencyDialogTests(unittest.TestCase):
         import tkinter as tk
         self.root = tk.Tk()
         self.root.withdraw()
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self.close_tk_fixture)
         self.message = "当前 Ubuntu 22.04 / Python 3.10，软件源依赖不匹配。\n" + (
             "APT 诊断详情：" + "/long-path/" * 20 + "中文😀\n") * 40
+
+    def close_tk_fixture(self):
+        self.root.destroy()
+        self.root = None
+        # Later suites start background workers. The Tcl interpreter must
+        # be finalized here on its creator thread, even for cyclic widgets.
+        gc.collect()
 
     def exercise(self, question, action, resize=None):
         observed = []

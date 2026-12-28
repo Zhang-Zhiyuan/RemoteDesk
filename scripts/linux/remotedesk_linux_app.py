@@ -62,6 +62,11 @@ if __name__ == "__main__" and sys.platform.startswith("linux") and sys.argv[1:] 
     dependency_status = prepare_runtime("app")
     if dependency_status:
         raise SystemExit(dependency_status)
+    # Dependency prompts own a temporary Tk interpreter. Collect any cycles
+    # left by destroyed widgets here, before storage/network workers start.
+    if "tkinter" in sys.modules:
+        import gc
+        gc.collect()
 
 try:
     import tkinter as tk
