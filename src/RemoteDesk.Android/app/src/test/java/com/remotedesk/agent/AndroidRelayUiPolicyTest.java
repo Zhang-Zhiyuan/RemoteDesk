@@ -55,6 +55,69 @@ public class AndroidRelayUiPolicyTest {
             target.json().toString(), "PC", 1234, id);
     }
 
+    @Test public void switchingFromRelayToDirectDoesNotLoseTheSshDeviceKey() throws Exception {
+        var history = new AndroidConnectionHistory();
+        var relay = saved(history, A, "relay-key");
+        history.rename(relay.id, "中继");
+        var direct = history.remember("", "pc", 56565, "", "direct-key", "", "PC", 2, A);
+        history = AndroidConnectionHistory.decode(history.encode());
+        var saved = history.findSshDevice(options(A), null);
+        assertNotNull(saved);
+        assertEquals(relay.id, saved.id);
+        assertEquals("relay-key", saved.password);
+        assertEquals("中继", saved.remark);
+        assertTrue(history.updateSshDeviceKey(options(A), null, saved, "repaired"));
+        assertEquals("direct-key", history.find(direct.id).password);
+        assertTrue(history.remove(direct.id));
+        assertEquals("repaired", history.findRelay(options(A)).password);
+    }
+
+    @Test public void alternatingRoutesStillMergesDirectIpChangesAndKeepsFixedPort() throws Exception {
+        var history = new AndroidConnectionHistory();
+        var first = history.remember("", "pc", 44556, "", "direct-key", "", "PC", 1, A);
+        history.autoPort(first.id, false);
+        history.rename(first.id, "实验室");
+        var relay = saved(history, A, "relay-key");
+        assertNotEquals(first.id, relay.id);
+        var moved = history.remember("", "new-pc", 44556, "", "new-key", "", "PC", 3, A);
+        var again = saved(history, A, "relay-updated");
+        history = AndroidConnectionHistory.decode(history.encode());
+        assertEquals(2, history.entries().size());
+        assertEquals(relay.id, again.id);
+        assertEquals(first.id, moved.id);
+        assertEquals("实验室", history.find(first.id).remark);
+        assertEquals("new-pc", history.find(first.id).host);
+        assertFalse(history.find(first.id).autoPort);
+        assertEquals("relay-updated", history.findRelay(options(A)).password);
+    }
+
+    @Test public void aDesktopIdentityDoesNotMergeDifferentRelayLoginsOrDestinations() throws Exception {
+        var history = new AndroidConnectionHistory();
+        var original = saved(history, A, "first");
+        var target = options(A);
+        var other = new AndroidRelay.Options("other.test", target.port, target.accessToken, "CD".repeat(32), A, true);
+        history.remember("", other.serverAddress, other.port, A, "other", other.json().toString(), "PC", 2, A);
+        history.remember("", target.serverAddress, target.port, B, "second", options(B).json().toString(), "PC", 3, A);
+        history = AndroidConnectionHistory.decode(history.encode());
+        assertEquals(3, history.entries().size());
+        assertEquals("first", history.find(original.id).password);
+        assertEquals("second", history.findRelay(options(B)).password);
+        assertEquals("other", history.findRelay(other).password);
+    }
+
+    @Test public void pendingViewerCannotUndoACorrectionOrMoveAShortcutAcrossRoutes() throws Exception {
+        var history = new AndroidConnectionHistory();
+        var relay = saved(history, A, "old");
+        assertTrue(history.updateSshDeviceKey(options(A), null, relay, "new"));
+        assertNull(history.remember(relay.id, relay.host, relay.port, A, "old",
+            relay.relayConfiguration, "PC", 2, A));
+        assertNull(history.remember(relay.id, "pc", 1234, "", "new", "", "PC", 3, A));
+        assertEquals("new", history.findRelay(options(A)).password);
+        assertEquals(1, history.entries().size());
+        assertEquals(relay.id, history.remember(relay.id, relay.host, relay.port, A, "new",
+            relay.relayConfiguration, "PC", 4, A).id);
+    }
+
     @Test public void sshKeyCorrectionPreservesOrderRemarkAndOtherDevicesAcrossRestart() throws Exception {
         AndroidConnectionHistory history = new AndroidConnectionHistory();
         var original = saved(history, A, "old");

@@ -73,6 +73,11 @@ final class AndroidLanDiscoveryPanel extends LinearLayout implements AutoCloseab
         });
     }
 
+    String advertisedId(String host, int port) {
+        return SystemClock.elapsedRealtime() - refreshedAt < REFRESH_MILLIS
+            ? AndroidLanDevice.advertisedId(nearby, host, port) : "";
+    }
+
     void locate(AndroidConnectionHistory.Node node, Consumer<List<AndroidLanDevice>> completed) {
         List<AndroidLanDevice> current = AndroidLanDevice.candidates(node, nearby);
         if (SystemClock.elapsedRealtime() - refreshedAt < REFRESH_MILLIS && !current.isEmpty()) {

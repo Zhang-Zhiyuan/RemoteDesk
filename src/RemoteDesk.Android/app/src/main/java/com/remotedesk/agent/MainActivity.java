@@ -894,17 +894,17 @@ public final class MainActivity extends Activity {
     }
 
     private void openRelayViewer(AndroidRelay.Options target, String name, boolean editKey) {
-        String remembered = "";
-        try {
-            AndroidConnectionHistory.Node node = AndroidConnectionHistoryStore.load(this).findRelay(target);
-            if (node != null) remembered = node.password;
-        } catch (Exception ignored) { /* Ask explicitly if a saved credential cannot be read. */ }
-        if (!editKey && !remembered.isEmpty()) { launchRelayViewer(target, remembered); return; }
+        AndroidConnectionHistory.Node saved = null;
+        try { saved = AndroidConnectionHistoryStore.load(this).findRelay(target); }
+        catch (Exception ignored) { /* Ask explicitly if a saved credential cannot be read. */ }
+        // Keep the shortcut ID so a late desktop login cannot undo a newer SSH key or a deletion.
+        if (!editKey && saved != null) { openHistoryViewer(saved); return; }
         EditText key = new EditText(this);
         key.setSingleLine(true); key.setSaveEnabled(false);
         key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        key.setHint("远端设备密钥"); key.setText(remembered);
+        key.setHint("远端设备密钥");
+        if (saved != null) key.setText(saved.password);
         AndroidUiTheme.styleInput(this, key);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL); content.setPadding(dp(20), dp(8), dp(20), dp(8));
@@ -954,13 +954,14 @@ public final class MainActivity extends Activity {
                 return;
             }
         }
-        if (node.relay() || !node.autoPort) { launchHistoryViewer(node, null); return; }
         int generation = ++viewerLaunchEpoch;
+        if (node.relay() || !node.autoPort) { launchHistoryViewer(node, null); return; }
         updateStatusPanel("正在查找 " + node.title() + " 的地址和端口…");
         lanPanel.locate(node, options -> {
             if (!activityResumed || viewerLaunchEpoch != generation) return;
             if (options.isEmpty()) { launchHistoryViewer(node, null); return; }
             lanPanel.showChoices(options, device -> {
+                if (viewerLaunchEpoch != generation || rejectChangedDevice(node.deviceId, device.deviceId)) return;
                 if (node.host.equals(device.host) && node.port == device.port) launchHistoryViewer(node, null);
                 else confirmHistoryAddress(node, device);
             });
@@ -968,6 +969,8 @@ public final class MainActivity extends Activity {
     }
 
     private void launchHistoryViewer(AndroidConnectionHistory.Node node, AndroidLanDevice replacement) {
+        if (!node.relay() && rejectChangedDevice(node.deviceId, replacement == null
+                ? lanPanel.advertisedId(node.host, node.port) : replacement.deviceId)) return;
         if (rejectSelfDevice(replacement != null ? replacement.deviceId :
                 node.relay() ? node.relayDeviceId : node.deviceId)) return;
         // Pass only an opaque local ID, not a credential or relay access token.
@@ -1006,7 +1009,7 @@ public final class MainActivity extends Activity {
             }
         List<AndroidConnectionHistory.Node> matches = new ArrayList<>();
         for (AndroidConnectionHistory.Node node : recentConnections)
-            if (!node.relay() && device.advertised && !node.name.isEmpty() && node.name.equalsIgnoreCase(device.name)) matches.add(node);
+            if (device.nameMatches(node)) matches.add(node);
         if (matches.size() == 1) { confirmHistoryAddress(matches.get(0), device); return; }
         EditText password = new EditText(this);
         password.setSingleLine(true); password.setSaveEnabled(false);
@@ -1024,6 +1027,7 @@ public final class MainActivity extends Activity {
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String value = password.getText().toString().trim();
             if (value.isEmpty()) { password.setError("请输入设备密钥"); return; }
+            filledDirectNode = null;
             viewerAddressEdit.setText(device.address()); viewerPasswordEdit.setText(value);
             dialog.dismiss(); launchDirectViewer(device.host, device.port, value);
         }));
@@ -1161,6 +1165,7 @@ public final class MainActivity extends Activity {
         if (rejectSelfDevice(deviceId)) return;
         int generation = ++viewerLaunchEpoch;
         if (!autoPort) {
+            if (rejectChangedDevice(deviceId, lanPanel.advertisedId(endpoint.host, endpoint.port))) return;
             AndroidSshTerminalActivity.launchDirectWindows(this, endpoint, deviceId, key);
             return;
         }
@@ -1175,7 +1180,8 @@ public final class MainActivity extends Activity {
                 return;
             }
             lanPanel.showChoices(devices, device -> {
-                if (!activityResumed || viewerLaunchEpoch != generation || rejectSelfDevice(device.deviceId)) return;
+                if (!activityResumed || viewerLaunchEpoch != generation || rejectSelfDevice(device.deviceId)
+                        || rejectChangedDevice(deviceId, device.deviceId)) return;
                 // Discovery is a port hint, not permission to change the selected device.
                 String expected = deviceId.isEmpty() ? device.deviceId : deviceId;
                 AndroidSshTerminalActivity.launchDirectWindows(this,
@@ -1216,6 +1222,8 @@ public final class MainActivity extends Activity {
                     // path (e.g. a firewall allows TCP but blocks UDP).
                     launchDirectViewer(endpoint.host, endpoint.port, connectionPassword);
                 } else lanPanel.showChoices(options, device -> {
+                    if (viewerLaunchEpoch != generation || (filledDirectNode != null &&
+                            rejectChangedDevice(filledDirectNode.deviceId, device.deviceId))) return;
                     viewerAddressEdit.setText(AndroidLanDevice.formatAddress(endpoint.host, device.port));
                     launchDirectViewer(endpoint.host, device.port, connectionPassword);
                 });
@@ -1226,6 +1234,8 @@ public final class MainActivity extends Activity {
     }
 
     private void launchDirectViewer(String host, int port, String password) {
+        if (filledDirectNode != null && filledDirectNode.password.equals(password)
+                && rejectChangedDevice(filledDirectNode.deviceId, lanPanel.advertisedId(host, port))) return;
         try {
             AndroidPasswordStore.saveViewer(this, password);
         } catch (Exception ex) {
@@ -1238,6 +1248,14 @@ public final class MainActivity extends Activity {
             .putExtra(RemoteDeskViewerActivity.EXTRA_HOST, host)
             .putExtra(RemoteDeskViewerActivity.EXTRA_PORT, port);
         startActivity(intent);
+    }
+
+    private boolean rejectChangedDevice(String expected, String advertised) {
+        if (!AndroidConnectionHistory.identityConflicts(expected, advertised)) return false;
+        String message = "此地址的设备已变化，未使用原设备密钥。请从附近设备重新选择。";
+        updateStatusPanel(message);
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        return true;
     }
 
     private boolean rejectSelfDevice(String deviceId) {

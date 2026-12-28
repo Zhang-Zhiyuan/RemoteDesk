@@ -59,13 +59,20 @@ final class AndroidConnectionHistory {
                 && previous.port == port && host.equals(normalizeHost(previous.serverAddress));
         }
         boolean sameCredential(Node other) {
-            return other != null && id.equals(other.id) && key().equals(other.key())
+            return other != null && id.equals(other.id) && sameEndpoint(other)
                 && deviceId.equals(other.deviceId) && relayConfiguration.equals(other.relayConfiguration)
                 && password.equals(other.password);
         }
+        boolean sameEndpoint(Node other) {
+            return port == other.port && host.equals(other.host) && relayDeviceId.equals(other.relayDeviceId);
+        }
+        // The direct and relay tabs have separate shortcuts and credentials.
+        // Only direct connections can follow a desktop identity to another address.
+        boolean sameRoute(Node other) {
+            return (!relay() && !other.relay()) || sameEndpoint(other);
+        }
         String address() { return (host.contains(":") ? "[" + host + "]" : host) + ":" + port; }
         String title() { return !remark.isEmpty() ? remark : !name.isEmpty() ? name : address(); }
-        String key() { return host + "\n" + port + "\n" + relayDeviceId; }
         Node withRemark(String value) {
             return new Node(id, host, port, relayDeviceId, password, relayConfiguration, name, value, connectedAt, deviceId, autoPort);
         }
@@ -112,14 +119,17 @@ final class AndroidConnectionHistory {
     }
     Node remember(String previousId, String host, int port, String relayDeviceId, String password,
                   String relayConfiguration, String name, long now, String deviceId) {
-        // A node deleted while its viewer connects must not reappear on reconnect.
-        if (!previousId.isEmpty() && find(previousId) == null) return null;
         Node fresh = new Node(UUID.randomUUID().toString(), host, port, relayDeviceId,
             password, relayConfiguration, name, "", now, deviceId);
         Node existing = previousId.isEmpty() ? null : find(previousId);
+        // A pending viewer cannot recreate a deletion or redirect a different shortcut.
+        if (!previousId.isEmpty() && (existing == null || !existing.sameRoute(fresh))) return null;
+        // A viewer launched from a saved relay shortcut always uses its stored key.
+        // A concurrent SSH login may already have corrected that key.
+        if (existing != null && existing.relay() && !existing.password.equals(password)) return null;
         if (existing != null && identityConflicts(existing.deviceId, fresh.deviceId)) existing = null;
         if (existing == null && !fresh.deviceId.isEmpty()) for (Node candidate : nodes) {
-            if (fresh.deviceId.equals(candidate.deviceId)) { existing = candidate; break; }
+            if (fresh.deviceId.equals(candidate.deviceId) && fresh.sameRoute(candidate)) { existing = candidate; break; }
         }
         if (existing == null) for (Node candidate : nodes) {
             if (sameMachine(candidate, fresh)) { existing = candidate; break; }
@@ -187,7 +197,7 @@ final class AndroidConnectionHistory {
                 Node node = new Node(in.readUTF(), in.readUTF(), in.readInt(), in.readUTF(),
                     in.readUTF(), in.readUTF(), in.readUTF(), in.readUTF(), in.readLong(), version == 2 ? in.readUTF() : "", version == 1 || in.readBoolean());
                 for (Node existing : result.nodes) {
-                    if (existing.id.equals(node.id) || (existing.key().equals(node.key()) && !identityConflicts(existing.deviceId, node.deviceId)))
+                    if (existing.id.equals(node.id) || (existing.sameEndpoint(node) && !identityConflicts(existing.deviceId, node.deviceId)))
                         throw new IOException("Duplicate history entry");
                 }
                 result.nodes.add(node);
@@ -209,8 +219,9 @@ final class AndroidConnectionHistory {
     }
 
     private static boolean sameMachine(Node first, Node second) {
-        return !identityConflicts(first.deviceId, second.deviceId) &&
-            ((!first.deviceId.isEmpty() && first.deviceId.equals(second.deviceId)) || first.key().equals(second.key()));
+        if (!first.sameRoute(second)) return false;
+        return !first.deviceId.isEmpty() && !second.deviceId.isEmpty()
+            ? first.deviceId.equals(second.deviceId) : first.sameEndpoint(second);
     }
 
     static String normalizeHost(String value) {

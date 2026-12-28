@@ -92,6 +92,44 @@ public class AndroidDeviceIdentityTest {
         assertThrows(IOException.class, () -> RemoteDeskTransport.decodeControl(Arrays.copyOf(response, response.length + 1)));
         assertThrows(IOException.class, () -> RemoteDeskTransport.encodeDeviceIdentity("00000000-0000-0000-0000-000000000000"));
     }
+    @Test public void reusedIpChoosesMatchingDeviceNotMostRecentCredential() {
+        var history = new AndroidConnectionHistory();
+        var original = history.remember("", "pc", 56565, "", "first", "", "PC", 1, ID);
+        String other = UUID.randomUUID().toString();
+        var current = new AndroidLanDevice("pc", 56565, "PC", "Windows", true, true, other);
+        assertNull(AndroidLanDevice.exact(history.entries(), current));
+        assertFalse(current.nameMatches(original));
+        var latest = history.remember("", "pc", 56565, "", "second", "", "PC", 2, other);
+        assertSame(latest, AndroidLanDevice.exact(history.entries(), current));
+        var returned = new AndroidLanDevice("pc", 56565, "PC", "Windows", true, true, ID);
+        assertSame(original, AndroidLanDevice.exact(history.entries(), returned));
+        assertNull(AndroidLanDevice.exact(history.entries(), new AndroidLanDevice("pc", 56565, "PC", "", true, false)));
+    }
+
+    @Test public void movedDeviceCannotSilentlyBorrowAnUnidentifiedShortcutAtItsNewAddress() {
+        var history = new AndroidConnectionHistory();
+        history.remember("", "old", 56565, "", "first", "", "PC", 1, ID);
+        history.remember("", "new", 56565, "", "legacy", "", "PC", 2);
+        var moved = new AndroidLanDevice("new", 56565, "PC", "Windows", true, true, ID);
+        assertNull(AndroidLanDevice.exact(history.entries(), moved));
+    }
+
+    @Test public void aKnownMoveBeatsAnAddressConflictAndUnrelatedNamesDoNotRedirect() {
+        var node = new AndroidConnectionHistory().remember("", "pc", 1234, "", "first", "", "PC", 1, ID);
+        String other = UUID.randomUUID().toString();
+        var changed = new AndroidLanDevice("pc", 1234, "PC", "Windows", true, true, other);
+        var otherPort = new AndroidLanDevice("pc", 4567, "PC", "Windows", true, true, other);
+        var namesake = new AndroidLanDevice("different", 1234, "PC", "Windows", true, true, other);
+        var moved = new AndroidLanDevice("new", 2345, "PC", "Windows", true, true, ID);
+        var nearby = Arrays.asList(changed, otherPort, namesake, moved);
+        assertEquals(Arrays.asList(moved), AndroidLanDevice.candidates(node, nearby));
+        assertTrue(AndroidLanDevice.candidates(node, Arrays.asList(otherPort, namesake)).isEmpty());
+        assertEquals(other, AndroidLanDevice.advertisedId(nearby, "pc", 1234));
+        assertEquals("", AndroidLanDevice.advertisedId(nearby, "pc", 8111));
+        assertTrue(AndroidConnectionHistory.identityConflicts(node.deviceId,
+            AndroidLanDevice.candidates(node, Arrays.asList(changed)).get(0).deviceId));
+    }
+
     @Test public void directoryFoldsIdentityAliasesButNotMatchingNames() {
         AndroidLanDevice first = new AndroidLanDevice("one", 56565, "PC", "Windows", false, true, ID);
         AndroidLanDevice ready = new AndroidLanDevice("two", 45678, "PC", "Windows", true, true, ID);

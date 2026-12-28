@@ -61,9 +61,30 @@ final class AndroidLanDevice {
     }
 
     static AndroidConnectionHistory.Node exact(List<AndroidConnectionHistory.Node> nodes, AndroidLanDevice device) {
-        for (AndroidConnectionHistory.Node node : nodes)
-            if (!node.relay() && node.host.equals(device.host) && node.port == device.port) return node;
-        return null;
+        AndroidConnectionHistory.Node fallback = null;
+        for (AndroidConnectionHistory.Node node : nodes) {
+            if (node.relay()) continue;
+            boolean exactAddress = node.host.equals(device.host) && node.port == device.port;
+            // A known device at a new address needs confirmation, even when
+            // the new address has an older shortcut with no device ID.
+            if (!device.deviceId.isEmpty() && device.deviceId.equals(node.deviceId)) return exactAddress ? node : null;
+            if (!exactAddress) continue;
+            if (AndroidConnectionHistory.identityConflicts(node.deviceId, device.deviceId)) continue;
+            if (fallback != null) return null; // An unidentified advertisement cannot pick between two accounts.
+            fallback = node;
+        }
+        return fallback;
+    }
+
+    boolean nameMatches(AndroidConnectionHistory.Node node) {
+        return advertised && !node.relay() && !node.name.isEmpty() && node.name.equalsIgnoreCase(name)
+            && !AndroidConnectionHistory.identityConflicts(node.deviceId, deviceId);
+    }
+
+    static String advertisedId(List<AndroidLanDevice> devices, String host, int port) {
+        for (AndroidLanDevice device : devices)
+            if (device.port == port && device.host.equals(host) && !device.deviceId.isEmpty()) return device.deviceId;
+        return "";
     }
 
     static List<AndroidLanDevice> candidates(AndroidConnectionHistory.Node node, List<AndroidLanDevice> discovered) {
@@ -75,13 +96,13 @@ final class AndroidLanDevice {
             if (!node.deviceId.isEmpty() && node.deviceId.equals(device.deviceId)) sameIdentity.add(device);
             if (node.host.equals(device.host)) {
                 if (node.port == device.port) exact.add(device);
-                else sameAddress.add(device);
-            } else if (device.advertised && !node.name.isEmpty() && node.name.equalsIgnoreCase(device.name)) {
+                else if (!AndroidConnectionHistory.identityConflicts(node.deviceId, device.deviceId)) sameAddress.add(device);
+            } else if (device.nameMatches(node)) {
                 sameName.add(device);
             }
         }
-        // The saved endpoint always wins. Names are not unique; the UI must ask
-        // before changing an address, even when there is only one name match.
+        // Prefer a matching ID after a move. Keep a conflicting exact endpoint
+        // visible to the caller so it can stop instead of dialing the old address blindly.
         return !sameIdentity.isEmpty() ? sameIdentity : !exact.isEmpty() ? exact : !sameAddress.isEmpty() ? sameAddress : sameName;
     }
 
