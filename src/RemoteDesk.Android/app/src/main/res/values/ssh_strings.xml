@@ -27,6 +27,14 @@
     <string name="ssh_user_required">请填写目标系统的有效用户名，最多 128 个字符。</string>
     <string name="ssh_password_required">请填写目标账号密码，或选择已授权的 SSH 私钥。</string>
     <string name="ssh_secret_too_long">密码或私钥口令最多 4096 个字符。</string>
+    <string name="ssh_channel_connected">SSH 已连接 · 独立通道，不接管桌面</string>
+    <string name="ssh_device_key">设备密钥</string>
+    <string name="ssh_device_key_saved">已保存设备密钥（留空沿用）</string>
+    <string name="ssh_update_key">登录成功后更新历史设备密钥（桌面、SSH 和 Codex 共用）</string>
+    <string name="ssh_update_parent_key">登录成功后更新 Windows 主机的历史设备密钥（与 WSL 共用）</string>
+    <string name="ssh_key_update_skipped">已连接，历史记录或中继登录已变化，未覆盖设备密钥。</string>
+    <string name="ssh_key_update_failed">已连接，设备密钥保存失败，仅本次连接生效。</string>
+    <string name="ssh_key_update_done">已更新历史设备密钥</string>
     <string name="ssh_device_key_required">请填写目标设备的 RemoteDesk 设备密钥。</string>
     <string name="ssh_device_key_retry">请重新输入目标设备密钥</string>
     <string name="ssh_public_key_selected">选中的是公钥。请选择对应私钥，例如 id_ed25519，不要选择 .pub 文件。</string>

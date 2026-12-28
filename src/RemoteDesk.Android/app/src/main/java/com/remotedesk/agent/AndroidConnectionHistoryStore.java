@@ -20,6 +20,15 @@ final class AndroidConnectionHistoryStore {
             AndroidPasswordStore.saveHistory(context, history.encode());
     }
 
+    static synchronized boolean updateSshDeviceKey(Context context, AndroidRelay.Options target, String parent,
+            AndroidConnectionHistory.Node before, String replacement) throws Exception {
+        AndroidConnectionHistory history = load(context);
+        if (!AndroidRelaySettings.sameSshLogin(target, AndroidRelaySettings.load(context))
+                || !history.updateSshDeviceKey(target, parent, before, replacement)) return false;
+        AndroidPasswordStore.saveHistory(context, history.encode());
+        return true;
+    }
+
     static synchronized void add(Context context, String host, int port, String password, String remark, boolean autoPort) throws Exception {
         AndroidConnectionHistory history = load(context);
         AndroidConnectionHistory.Node node = history.remember("", host, port, "", password, "", "", System.currentTimeMillis());

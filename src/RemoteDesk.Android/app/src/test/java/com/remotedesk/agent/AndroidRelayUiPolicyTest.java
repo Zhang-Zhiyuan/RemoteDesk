@@ -49,6 +49,77 @@ public class AndroidRelayUiPolicyTest {
             "CD".repeat(32), A, true)));
     }
 
+    private static AndroidConnectionHistory.Node saved(AndroidConnectionHistory history, String id, String key) throws Exception {
+        AndroidRelay.Options target = options(id);
+        return history.remember("", target.serverAddress, target.port, id, key,
+            target.json().toString(), "PC", 1234, id);
+    }
+
+    @Test public void sshKeyCorrectionPreservesOrderRemarkAndOtherDevicesAcrossRestart() throws Exception {
+        AndroidConnectionHistory history = new AndroidConnectionHistory();
+        var original = saved(history, A, "old");
+        var other = saved(history, B, "other");
+        history.rename(original.id, "新备注");
+        history.autoPort(original.id, false);
+        assertTrue(history.updateSshDeviceKey(options(A), null, original, "corrected"));
+        var restored = AndroidConnectionHistory.decode(history.encode());
+        assertEquals(2, restored.entries().size());
+        assertEquals(other.id, restored.entries().get(0).id);
+        assertEquals("other", restored.findRelay(options(B)).password);
+        var updated = restored.findSshDevice(options(A), null);
+        assertEquals(original.id, updated.id);
+        assertEquals(original.deviceId, updated.deviceId);
+        assertEquals("corrected", updated.password);
+        assertEquals("新备注", updated.remark);
+        assertFalse(updated.autoPort);
+        assertEquals(original.connectedAt, updated.connectedAt);
+    }
+
+    @Test public void staleLoginCannotRestoreOrReplaceChangedOrRecreatedDevices() throws Exception {
+        AndroidConnectionHistory history = new AndroidConnectionHistory();
+        var before = saved(history, A, "old");
+        assertFalse(history.updateSshDeviceKey(options(A), null, before, "   "));
+        assertFalse(history.updateSshDeviceKey(options(A), null, before, "a".repeat(4097)));
+        saved(history, A, "new");
+        assertFalse(history.updateSshDeviceKey(options(A), null, before, "stale"));
+        assertEquals("new", history.find(before.id).password);
+        assertTrue(history.remove(before.id));
+        assertFalse(history.updateSshDeviceKey(options(A), null, before, "stale"));
+        assertTrue(history.entries().isEmpty());
+        saved(history, A, "old");
+        assertFalse(history.updateSshDeviceKey(options(A), null, before, "stale"));
+    }
+
+    @Test public void wslParentIsUpdatedOnlyIfItIsStillTheEntryThatSuppliedTheKey() throws Exception {
+        AndroidConnectionHistory history = new AndroidConnectionHistory();
+        var parent = saved(history, A, "shared");
+        assertNull(history.findSshDevice(options(B), null));
+        assertSame(parent, history.findSshDevice(options(B), A));
+        assertFalse(history.updateSshDeviceKey(options(B), null, parent, "other"));
+        assertTrue(history.updateSshDeviceKey(options(B), A, parent, "changed"));
+        assertEquals("changed", history.findRelay(options(A)).password);
+        var snapshot = history.findSshDevice(options(B), A);
+        var child = saved(history, B, "independent");
+        assertSame(child, history.findSshDevice(options(B), A));
+        assertFalse(history.updateSshDeviceKey(options(B), A, snapshot, "stale"));
+        assertEquals("independent", history.findRelay(options(B)).password);
+        assertEquals("changed", history.findRelay(options(A)).password);
+    }
+
+    @Test public void inconsistentRelayMetadataCannotSupplyOrReceiveCredentials() throws Exception {
+        AndroidConnectionHistory history = new AndroidConnectionHistory();
+        var target = options(A);
+        for (var mismatched : new AndroidRelay.Options[] {options(B),
+                new AndroidRelay.Options("other.test", target.port, target.accessToken, target.tlsCertificateSha256, A, true),
+                new AndroidRelay.Options(target.serverAddress, 443, target.accessToken, target.tlsCertificateSha256, A, true)}) {
+            var node = history.remember("", target.serverAddress, target.port, A, "old",
+                mismatched.json().toString(), "PC", 1);
+            assertNull(history.findRelay(target));
+            assertThrows(AndroidRelayUiPolicy.LoginRequired.class, () -> AndroidRelayUiPolicy.historyTarget(node, target));
+            assertFalse(history.updateSshDeviceKey(target, null, node, "new"));
+        }
+    }
+
     @Test public void unreadableShortcutIsNotAReasonToUseTheLocalDeviceKey() {
         AndroidConnectionHistory history = new AndroidConnectionHistory();
         history.remember("", "relay.test", 56567, A, "owned-device-key", "invalid-old-config", "PC", 1);

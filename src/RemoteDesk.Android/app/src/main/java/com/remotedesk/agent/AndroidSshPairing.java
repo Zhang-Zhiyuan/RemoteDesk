@@ -127,7 +127,11 @@ final class AndroidSshPairing {
             dial.checkOpen();
             InputStream input = socket.getInputStream();
             OutputStream output = socket.getOutputStream();
-            var session = RemoteDeskTransport.authenticateSshPairing(input, output, deviceKey);
+            RemoteDeskTransport.SecureSession session;
+            try { session = RemoteDeskTransport.authenticateSshPairing(input, output, deviceKey); }
+            catch (SecurityException rejected) {
+                throw new AndroidSshProtocol.DeviceKeyRejected("设备密钥验证失败，请核对密钥并确认目标支持 Windows 配对。");
+            }
             socket.setSoTimeout(75000);
             String computer = "Android-" + Build.MODEL.replaceAll("[^a-zA-Z0-9_.-]", "-");
             Profile profile = exchange(input, output, session, relay == null ? deviceId : relay.deviceId,

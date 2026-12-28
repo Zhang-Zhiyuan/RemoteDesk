@@ -43,9 +43,15 @@ final class AndroidPasswordStore {
         return value;
     }
 
-    static void saveHistory(Context context, String value) throws Exception {
-        if (!preferences(context).edit().putString("viewer-history.keystore.v1", encrypt(value)).commit())
+    static synchronized void saveHistory(Context context, String value) throws Exception {
+        SharedPreferences prefs = preferences(context);
+        String key = "viewer-history.keystore.v1";
+        String previous = prefs.getString(key, null);
+        if (!prefs.edit().putString(key, encrypt(value)).commit()) {
+            // Failed commits still change the in-memory map. Keep the prior encrypted history.
+            prefs.edit().putString(key, previous).apply();
             throw new java.io.IOException("无法保存历史连接");
+        }
     }
 
     static String loadRelay(Context context) throws Exception {

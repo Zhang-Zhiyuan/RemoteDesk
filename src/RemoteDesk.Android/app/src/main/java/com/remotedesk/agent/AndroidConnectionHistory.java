@@ -51,6 +51,18 @@ final class AndroidConnectionHistory {
         }
 
         boolean relay() { return !relayDeviceId.isEmpty(); }
+        boolean matchesRelay(AndroidRelay.Options saved) throws Exception {
+            if (!relay() || saved == null || port != saved.port || !host.equals(normalizeHost(saved.serverAddress)))
+                return false;
+            AndroidRelay.Options previous = AndroidRelay.Options.parse(relayConfiguration);
+            return previous.deviceId.equals(relayDeviceId) && previous.tlsCertificateSha256.equals(saved.tlsCertificateSha256)
+                && previous.port == port && host.equals(normalizeHost(previous.serverAddress));
+        }
+        boolean sameCredential(Node other) {
+            return other != null && id.equals(other.id) && key().equals(other.key())
+                && deviceId.equals(other.deviceId) && relayConfiguration.equals(other.relayConfiguration)
+                && password.equals(other.password);
+        }
         String address() { return (host.contains(":") ? "[" + host + "]" : host) + ":" + port; }
         String title() { return !remark.isEmpty() ? remark : !name.isEmpty() ? name : address(); }
         String key() { return host + "\n" + port + "\n" + relayDeviceId; }
@@ -68,14 +80,30 @@ final class AndroidConnectionHistory {
 
     Node findRelay(AndroidRelay.Options target) {
         for (Node node : nodes) {
-            if (!node.relay() || !node.host.equals(normalizeHost(target.serverAddress)) ||
-                    node.port != target.port || !node.relayDeviceId.equals(target.deviceId)) continue;
+            if (!node.relayDeviceId.equals(target.deviceId)) continue;
             try {
-                AndroidRelay.Options previous = AndroidRelay.Options.parse(node.relayConfiguration);
-                if (previous.tlsCertificateSha256.equals(target.tlsCertificateSha256)) return node;
+                if (node.matchesRelay(target)) return node;
             } catch (Exception ignored) { /* Invalid old shortcuts cannot supply another device's key. */ }
         }
         return null;
+    }
+
+    Node findSshDevice(AndroidRelay.Options target, String parent) {
+        Node node = findRelay(target);
+        return node == null && parent != null && !parent.equals(target.deviceId)
+            ? findRelay(target.target(parent)) : node;
+    }
+
+    // An SSH login may finish after the user deleted a device, changed its key
+    // or opened a different route. Only update the exact entry shown at login.
+    boolean updateSshDeviceKey(AndroidRelay.Options target, String parent, Node before, String replacement) {
+        Node current = findSshDevice(target, parent);
+        if (current == null || !current.sameCredential(before) || replacement == null
+                || replacement.trim().isEmpty() || replacement.length() > 4096) return false;
+        nodes.set(nodes.indexOf(current), new Node(current.id, current.host, current.port, current.relayDeviceId,
+            replacement, current.relayConfiguration, current.name, current.remark, current.connectedAt,
+            current.deviceId, current.autoPort));
+        return true;
     }
 
     Node remember(String previousId, String host, int port, String relayDeviceId, String password,

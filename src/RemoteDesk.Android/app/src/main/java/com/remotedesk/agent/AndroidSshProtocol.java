@@ -19,7 +19,8 @@ final class AndroidSshProtocol {
     private AndroidSshProtocol() { }
 
     static final class DeviceKeyRejected extends IOException {
-        DeviceKeyRejected() { super("设备密钥验证失败，请核对所选设备并输入当前密钥。"); }
+        DeviceKeyRejected() { this("设备密钥验证失败，请核对所选设备并输入当前密钥。"); }
+        DeviceKeyRejected(String reason) { super(reason); }
     }
 
     static boolean available(JSONObject directory, JSONObject device) {

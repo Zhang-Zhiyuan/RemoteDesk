@@ -8,11 +8,7 @@ final class AndroidRelayUiPolicy {
     interface Save { void write(AndroidRelay.Options options) throws Exception; }
 
     static AndroidRelay.Options historyTarget(AndroidConnectionHistory.Node node, AndroidRelay.Options saved) throws Exception {
-        if (saved == null || !node.host.equals(AndroidConnectionHistory.normalizeHost(saved.serverAddress)) || node.port != saved.port)
-            throw new LoginRequired();
-        AndroidRelay.Options previous = AndroidRelay.Options.parse(node.relayConfiguration);
-        if (!previous.deviceId.equals(node.relayDeviceId) || !previous.tlsCertificateSha256.equals(saved.tlsCertificateSha256))
-            throw new LoginRequired();
+        if (!node.matchesRelay(saved)) throw new LoginRequired();
         return saved.target(node.relayDeviceId); // Never reconnect with a logged-out historical access token.
     }
 

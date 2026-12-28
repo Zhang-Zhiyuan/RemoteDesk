@@ -33,6 +33,7 @@ final class AndroidSshConnection implements AutoCloseable {
         void deviceKeyRejected(String text);
         void pairingRejected(String text);
         void status(String text);
+        void connected();
         void output(byte[] bytes) throws Exception; // Backpressure: caller acknowledges parsing before returning.
         void ended(String text, boolean transientFailure);
     }
@@ -271,7 +272,7 @@ final class AndroidSshConnection implements AutoCloseable {
             OutputStream terminalInput = channel.getOutputStream();
             channel.connect(15000);
             checkOpen();
-            listener.status("SSH 已连接 · 独立通道，不接管桌面");
+            listener.connected();
             writer = AndroidRelay.thread("SshInput", () -> writeInput(terminalInput));
             writer.start();
             byte[] buffer = new byte[8192];
