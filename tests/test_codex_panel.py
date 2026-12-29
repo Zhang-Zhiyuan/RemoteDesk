@@ -14,7 +14,7 @@ import time
 import unittest
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/linux"))
@@ -222,8 +222,9 @@ class CodexPanelTests(unittest.TestCase):
         urls = Queue()
         command = [sys.executable, "-u", "-c", inspect.getsource(echo_server) + "\necho_server()"]
         worker = threading.Thread(target=codex.serve, args=(command, "系统账号", lambda url: urls.put(url) or True), daemon=True)
-        worker.start()
-        endpoint = urlsplit(urls.get(timeout=10))
+        with patch("socket.getfqdn", return_value="unused.invalid") as lookup:
+            worker.start()
+            endpoint = urlsplit(urls.get(timeout=10))
         self.assertEqual("127.0.0.1", endpoint.hostname)
         self.assertFalse(endpoint.query)
         origin = "http://" + endpoint.netloc
@@ -264,6 +265,7 @@ class CodexPanelTests(unittest.TestCase):
             post("close", {})
             worker.join(7)
             self.assertFalse(worker.is_alive())
+        lookup.assert_not_called()
 
     def test_remote_launchers_and_session_handoff(self):
         for system in ("linux", "windows", "auto"):

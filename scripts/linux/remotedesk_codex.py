@@ -16,6 +16,7 @@ import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 
 ASSETS = Path(__file__).resolve().with_name("codex")
@@ -496,8 +497,16 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200)
 
 
+class _PanelServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally does a synchronous reverse lookup before
+        # opening the panel. The browser uses this numeric loopback address.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def serve(command, label, opener=webbrowser.open, *, system="auto"):
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with _PanelServer(("127.0.0.1", 0), Handler) as server:
         server.authority = f"127.0.0.1:{server.server_port}"
         server.replacing = threading.Lock()
         panel = server.panel = Panel(command, label, system=system)
