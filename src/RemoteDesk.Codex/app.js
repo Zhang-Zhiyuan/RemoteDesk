@@ -956,6 +956,17 @@ async function loadTurns(thread, earlier, generation, follow = false) {
             for (const item of turn.items || []) renderItem(item, fragment, turn.id);
         }
         if (earlier) el('messages').prepend(fragment); else el('messages').append(fragment);
+        // History may report completion before the server resolves the request.
+        // A newer turn can already be running in the same conversation.
+        if (!earlier) for (const card of Array.from(el('approvals').children)) {
+            const request = card.request;
+            if (!completed.has(request?.params?.turnId || card.asyncTurnId)) continue;
+            if (request) {
+                retireRequest(request);
+                tasks.get(thread.id)?.approvals.delete(request.id);
+            }
+            removeRequest(card);
+        }
         if (!earlier && !archived && thread.status?.type === 'active') {
             const last = turns[turns.length-1];
             // Only the most recent unanswered prompt of a still-active turn
@@ -973,6 +984,12 @@ async function loadTurns(thread, earlier, generation, follow = false) {
         updateJump();
         if (!earlier) return turns[turns.length - 1];
     } finally { if (!follow && generation === view) el('older').disabled = closed; }
+}
+// A live request can arrive between an idle thread/read and a newer turn
+// page. History alone can retain inProgress after a client has exited.
+function hasLiveRequest(turn) {
+    return turn?.status === 'inProgress' && Boolean(turn.id) &&
+        Array.from(el('approvals').children).some(card => card.request?.params?.turnId === turn.id);
 }
 function lastTurnStatus(turn) {
     if (turn?.status === 'failed') {
@@ -1002,10 +1019,15 @@ async function openThread(t, isArchived, recovering = false) {
         const last = await loadTurns(thread, false, generation, same && rows.size > 0);
         if (!closed && generation === view && !activeTurn) {
             readFailed = false;
+            if (hasLiveRequest(last)) threadBusy = true;
             const checked = !recovering && unconfirmed.delete(thread.id);
             if (checked && !threadBusy) releaseThread(thread.id);
             const task = tasks.get(thread.id);
             if (task) restoreTask(task,last);
+            if (!threadBusy) {
+                clearRequests();
+                if (resumed) releaseThread(thread.id);
+            }
             const terminal = task?.done && task.turnId === last?.id && last.status === 'inProgress'
                 ? {status:task.done} : last;
             updateCurrentNote();
@@ -1029,7 +1051,7 @@ function observingStatus() {
     if (asyncCard()) return 'Codex 正在运行，可补充回答。';
     if (hasQuestion()) return 'Codex 正在等你回答。';
     if (flags.includes('waitingOnUserInput')) return resumed ? '尚未收到原问题，可再次查看，或在原 Codex 窗口回答。' : 'Codex 有问题等你回答。';
-    if (flags.includes('waitingOnApproval')) return '远端正在等待操作确认。';
+    if (flags.includes('waitingOnApproval') || el('approvals').children.length) return '远端正在等待操作确认。';
     return '远端正在回复，进度会自动刷新。';
 }
 function stopFollowing() {
@@ -1048,7 +1070,7 @@ function followThread(id, generation) {
             const last = await loadTurns(thread, false, generation, true);
             if (!observing()) return;
             current.status = thread.status;
-            threadBusy = thread.status?.type === 'active';
+            threadBusy = Boolean(activeTurn) || thread.status?.type === 'active' || hasLiveRequest(last);
             const task = tasks.get(id);
             if (task && !task.live) {
                 task.thread = current;
@@ -1279,6 +1301,7 @@ function showAsyncQuestion(item, turnId) {
     });
     card.dataset.question = 'async';
     card.asyncKey = key;
+    card.asyncTurnId = turnId;
     el('approvals').append(card);
     status('Codex 正在运行，可补充回答。');
     controls();

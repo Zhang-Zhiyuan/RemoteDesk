@@ -24,6 +24,8 @@ final class SshUiProbe {
         DpiUiProbe.current = owner;
         // Synthetic fixture screenshot only; production keeps FLAG_SECURE.
         UI.post(() -> owner.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE));
+        // The renderer fault and terminal fixture suites require a preloaded xterm.
+        UI.post(owner::prepareTerminal);
         UI.postDelayed(SshUiProbe::snapshot, 400);
     }
     static void command(Intent command) throws Exception {

@@ -481,6 +481,38 @@ class RealTkAdaptiveLayoutTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(640, ui.frame_label.winfo_width())
 
+    def test_drag_release_outside_image_balances_only_the_pressed_button(self):
+        ui = self.ui
+        ui.viewer_window = ui.viewer = ui.window_icon = ui.last_photo = None
+        ui.native_presenter_active = False
+        ui.text_input = app.tk.StringVar(self.root)
+        ui.viewer_pressed_keys = app.ViewerPressedKeyState()
+        ui.last_motion_sent = 0
+        ui.last_frame_status_update = float("inf")
+        with mock.patch.object(app, "apply_adaptive_window_geometry"):
+            ui._open_viewer_window("owned-layout.invalid", 56565)
+        ui.viewer_window.geometry("800x600")
+        self.root.update()
+        ui._show_native_frame(360, 720, 0, "fixture")
+        ui.viewer = mock.Mock(remote_capabilities=app.CAPABILITY_INPUT_CONTROL)
+        label = ui.frame_label
+        x, y = label.winfo_width() // 2, label.winfo_height() // 2
+        self.assertIsNone(ui._pointer_event_to_remote(SimpleNamespace(x=0, y=y)))
+        label.event_generate("<ButtonPress-1>", x=x, y=y)
+        label.event_generate("<Motion>", x=x + 20, y=y)
+        label.event_generate("<ButtonRelease-3>", x=0, y=y)
+        self.assertEqual(1, ui.viewer_pressed_keys.mouse_button_count)
+        label.event_generate("<ButtonRelease-1>", x=0, y=y)
+        self.assertEqual(0, ui.viewer_pressed_keys.mouse_button_count)
+        label.event_generate("<ButtonPress-1>", x=0, y=y)
+        label.event_generate("<ButtonRelease-1>", x=x, y=y)
+        sent = ui.viewer.send_input.call_args_list
+        self.assertEqual([app.INPUT_MOUSE_DOWN, app.INPUT_MOUSE_MOVE, app.INPUT_MOUSE_UP],
+                         [call.args[0] for call in sent])
+        self.assertEqual(app.MOUSE_LEFT, sent[-1].kwargs["button"])
+        for axis in ("x", "y"):
+            self.assertEqual(sent[1].kwargs[axis], sent[-1].kwargs[axis])
+
     def test_viewer_overflow_menu_preserves_actions_and_disabled_state(self):
         self.root.tk.call("tk", "scaling", 192 / 72)
         self.ui._configure_style()

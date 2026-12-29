@@ -27,7 +27,7 @@ internal sealed partial class RemoteViewerWindow
              (_additionalScreenButton, async () => await OpenAdditionalScreenAsync()),
              (_displayScaleButton, () => BeginInvoke((Action)ShowDisplayOptions)),
              (_fullScreenButton, ToggleFullScreen)],
-            [[_displayScaleButton], [_fullScreenButton], [_switchCaptureTargetButton], [_androidBackButton]],
+            [[_androidBackButton], [_androidHomeButton], [_displayScaleButton], [_fullScreenButton], [_switchCaptureTargetButton]],
             ReleaseAllRemoteInputs);
         FontChanged += (_, _) => QueueStatusFooterLayout(refreshMetrics: true);
         _statusBar.FontChanged += (_, _) => QueueStatusFooterLayout(refreshMetrics: true);

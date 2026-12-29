@@ -430,6 +430,70 @@ public sealed class RemoteViewerClientTransferTaskTests
         await peer.WaitControlAsync(RemoteControlKind.FileTransferRequestClipboardFiles);
     }
 
+    [Fact]
+    public async Task ViewOnlyAppliesToIndependentScreenConnectionsInBothDirections()
+    {
+        const RemoteDeviceCapabilities screens = Modern | RemoteDeviceCapabilities.IndependentScreenSessions;
+        await using var primary = await Peer.StartAsync(screens);
+        await primary.SendAsync(RemoteMessageCodec.EncodeScreenAttachmentOffer(new string('A', 64)));
+        await primary.WaitUntilAsync(() => primary.Client.CanOpenAdditionalScreen);
+        primary.Client.SetLocalInputPaused(true);
+        await using var secondary = await Peer.StartAsync(screens, primary.Client.CreateAdditionalScreenClient("DISPLAY2"));
+        Assert.True(secondary.Client.IsLocalInputPaused);
+        Assert.False(await secondary.Client.SendClipboardTextToRemoteAsync("paused"));
+        Assert.Equal(0, secondary.Client.SendTextInput("paused").SentCodePoints);
+
+        secondary.Client.SetLocalInputPaused(false);
+        Assert.False(primary.Client.IsLocalInputPaused);
+        var key = RemoteInputCommand.KeyDown(65);
+        var mouse = RemoteInputCommand.MouseDown(RemoteMouseButton.Left, 30, 40);
+        await primary.Client.SendInputAsync(key);
+        await secondary.Client.SendInputAsync(mouse);
+        await primary.WaitUntilAsync(() => primary.Inputs.Contains(key));
+        await secondary.WaitUntilAsync(() => secondary.Inputs.Contains(mouse));
+        primary.Client.SetLocalInputPaused(true);
+        await primary.WaitUntilAsync(() => primary.Inputs.Count == 2);
+        await secondary.WaitUntilAsync(() => secondary.Inputs.Count == 2);
+        Assert.Equal(key with { Kind = RemoteInputKind.KeyUp }, primary.Inputs.Last());
+        Assert.Equal(mouse with { Kind = RemoteInputKind.MouseUp }, secondary.Inputs.Last());
+        Assert.DoesNotContain(secondary.Controls, control => control.Kind == RemoteControlKind.ClipboardSetText);
+        Assert.DoesNotContain(secondary.Inputs, input => input.Kind == RemoteInputKind.TextInput);
+
+        using var third = primary.Client.CreateAdditionalScreenClient("DISPLAY3");
+        Assert.True(third.IsLocalInputPaused);
+        primary.Client.SetLocalInputPaused(false);
+        Assert.False(third.IsLocalInputPaused);
+        await primary.AssertInputStillWorksAsync();
+        await secondary.AssertInputStillWorksAsync();
+    }
+
+    [Fact]
+    public async Task ClosedAndPreviousGenerationScreensCannotResumeTheController()
+    {
+        const RemoteDeviceCapabilities screens = Modern | RemoteDeviceCapabilities.IndependentScreenSessions;
+        await using var primary = await Peer.StartAsync(screens);
+        await primary.SendAsync(RemoteMessageCodec.EncodeScreenAttachmentOffer(new string('A', 64)));
+        await primary.WaitUntilAsync(() => primary.Client.CanOpenAdditionalScreen);
+        using var old = primary.Client.CreateAdditionalScreenClient("DISPLAY2");
+        var closed = primary.Client.CreateAdditionalScreenClient("DISPLAY3");
+        int notifications = 0;
+        closed.LocalInputPausedChanged += _ => notifications++;
+        closed.Dispose();
+        old.SetLocalInputPaused(true);
+        Assert.True(primary.Client.IsLocalInputPaused);
+        Assert.Equal(0, notifications);
+
+        await primary.ReconnectAsync(screens);
+        old.SetLocalInputPaused(false);
+        Assert.True(primary.Client.IsLocalInputPaused);
+        await primary.SendAsync(RemoteMessageCodec.EncodeScreenAttachmentOffer(new string('B', 64)));
+        await primary.WaitUntilAsync(() => primary.Client.CanOpenAdditionalScreen);
+        using var replacement = primary.Client.CreateAdditionalScreenClient("DISPLAY2");
+        Assert.True(replacement.IsLocalInputPaused);
+        replacement.SetLocalInputPaused(false);
+        await primary.AssertInputStillWorksAsync();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -818,17 +882,17 @@ public sealed class RemoteViewerClientTransferTaskTests
         public SemaphoreSlim ClientWriteGate => (SemaphoreSlim)typeof(RemoteViewerClient)
             .GetField("_writeLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Client)!;
 
-        private Peer()
+        private Peer(RemoteViewerClient? attachedClient)
         {
             Directory.CreateDirectory(DirectoryPath);
-            Client = new RemoteViewerClient(true, () => DirectoryPath,
+            Client = attachedClient ?? new RemoteViewerClient(true, () => DirectoryPath,
                 _ => { Interlocked.Increment(ref _clipboardCommitCount); return Task.CompletedTask; });
             Client.DeviceInfoReceived += _ => _deviceReady.TrySetResult(true);
         }
 
-        public static async Task<Peer> StartAsync(RemoteDeviceCapabilities capabilities)
+        public static async Task<Peer> StartAsync(RemoteDeviceCapabilities capabilities, RemoteViewerClient? attachedClient = null)
         {
-            var peer = new Peer();
+            var peer = new Peer(attachedClient);
             peer._listener.Start();
             peer._host = peer.RunHostAsync(capabilities);
             await peer.Client.ConnectAsync("127.0.0.1", ((IPEndPoint)peer._listener.LocalEndpoint).Port,
@@ -864,6 +928,12 @@ public sealed class RemoteViewerClientTransferTaskTests
                 Assert.True(auth.IsAuthenticated);
                 using SecureSession session = auth.Session!;
                 _stream = stream; _session = session;
+                if (auth.IsScreenAttachment)
+                {
+                    var join = await Protocol.ReadMessageAsync(stream, session, Token);
+                    Assert.Equal(RemoteControlKind.ScreenAttachmentJoin, RemoteMessageCodec.DecodeControl(join.PayloadMemory).Kind);
+                    await SendAsync(RemoteMessageCodec.EncodeScreenAttachmentAccepted());
+                }
                 await SendAsync(RemoteMessageCodec.EncodeDeviceInfo(new RemoteDeviceDescriptor("task-test", RemoteDevicePlatforms.Windows, capabilities)));
                 while (!Token.IsCancellationRequested)
                 {

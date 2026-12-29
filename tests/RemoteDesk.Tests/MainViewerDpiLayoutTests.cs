@@ -54,6 +54,49 @@ public sealed class MainViewerDpiLayoutTests
     });
 
     [Fact]
+    public void NarrowAndroidViewerPrioritizesBackAndHomeAcrossPlatformChanges() => OnSta(() =>
+    {
+        using var client = new RemoteViewerClient();
+        using var viewer = new RemoteViewerWindow(client, "Synthetic phone", true, false, false, false, false, true);
+        var overflow = Get<ViewerActionOverflow>(viewer, "_statusActionOverflow");
+        var parked = Get<Panel>(overflow, "_overflowOwner");
+        var actions = Get<FlowLayoutPanel>(viewer, "_fileTransferActionsPanel");
+        var back = Get<Button>(viewer, "_androidBackButton");
+        var home = Get<Button>(viewer, "_androidHomeButton");
+        // Use the actual toolbar configuration without showing the viewer or installing input hooks.
+        var footer = actions.Parent!;
+        footer.Controls.Remove(actions);
+        viewer.Controls.Remove(parked);
+        try
+        {
+            static int Width(Button b) => b.GetPreferredSize(Size.Empty).Width + b.Margin.Horizontal;
+            int available = Width(back) + Width(home) + Width(overflow.MoreButton) + actions.Padding.Horizontal;
+            foreach (string platform in new[] { RemoteDevicePlatforms.Android, RemoteDevicePlatforms.Windows, RemoteDevicePlatforms.Android })
+            {
+                viewer.SetRemotePlatform(platform);
+                overflow.Apply(available, viewer.Font);
+                if (platform == RemoteDevicePlatforms.Android)
+                {
+                    Assert.Same(actions, back.Parent);
+                    Assert.Same(actions, home.Parent);
+                    Assert.Contains(viewer.DisplayScaleButtonForEntityTests, overflow.OverflowButtons);
+                }
+                else
+                {
+                    Assert.False(back.Visible);
+                    Assert.False(home.Visible);
+                    Assert.Same(actions, viewer.DisplayScaleButtonForEntityTests.Parent);
+                }
+            }
+        }
+        finally
+        {
+            viewer.Controls.Add(parked);
+            footer.Controls.Add(actions);
+        }
+    });
+
+    [Fact]
     public void SavedDeviceActionsWrapInsteadOfClippingAtLargeDpi() => OnSta(() =>
     {
         string? identity = RemoteDeviceIdentity.LocalId;

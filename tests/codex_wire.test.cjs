@@ -1356,6 +1356,108 @@ test('observing an IDE question stays read-only until an explicit join receives 
     assert.equal(p.run("calls.some(([m])=>m==='turn/start')"),false);
 });
 
+test('refreshing an idle conversation dismisses outstanding requests and releases the joined thread',async t => {
+    const p = questionPanel();
+    t.after(() => p.run('stopFollowing()'));
+    p.ctx.readThread = id => ({thread:{id,status:{type:'active',activeFlags:['waitingOnApproval']}}});
+    await p.run("openThread({id:'a'},false)");
+    await p.element('reviewRequest').onclick();
+    p.run("receive({id:70,method:'item/fileChange/requestApproval',params:{threadId:'a'}})");
+    const allow = p.cards.children[0].children[3].onclick;
+    p.ask(71);
+    p.cards.children[1].openQuestions();
+    p.typeAnswer(0,'obsolete');
+    const submit = p.submit.onclick;
+    p.ctx.readThread = id => ({thread:{id,status:{type:'idle'}}});
+    await p.run('openThread(current,false)');
+    await allow();
+    await submit();
+    assert.deepEqual(p.responses,[]);
+    assert.equal(p.dialog.open,false);
+    assert.equal(p.cards.children.length,0);
+    assert.equal(p.run("calls.filter(([m])=>m==='thread/unsubscribe').length"),1);
+});
+
+test('refresh retires the old approval but keeps the active turn approval',async t => {
+    const p = questionPanel();
+    t.after(() => p.run('stopFollowing()'));
+    p.ctx.readThread = id => ({thread:{id,status:{type:'active',activeFlags:['waitingOnApproval']}}});
+    await p.run("openThread({id:'a'},false)");
+    await p.element('reviewRequest').onclick();
+    p.run(`
+        const request = (id,turnId) => receive({id,method:'item/commandExecution/requestApproval',params:{threadId:'a',turnId}});
+        request(70,'old');
+        request(71,'latest');
+        turnPage = async () => ({data:[{id:'latest',status:'inProgress'},{id:'old',status:'completed'}]});
+    `);
+    const allow = p.cards.children[0].children[3].onclick;
+    await p.run('openThread(current,false)');
+    await allow();
+    assert.deepEqual(p.responses,[]);
+    assert.equal(p.cards.children.length,1);
+    await p.cards.children[0].children[2].onclick();
+    assert.deepEqual(p.responses,[{id:71,result:{decision:'decline'}}]);
+});
+
+for (const mode of ['refresh','poll']) {
+    test(mode + ' preserves a new live approval arriving after an idle status read', async () => {
+        const p = questionPanel();
+        let poll;
+        p.ctx.setTimeout = callback => { poll = callback; return 1; };
+        p.ctx.clearTimeout = () => { poll = null; };
+        p.ctx.readThread = id => ({thread:{id,status:{type:'active',activeFlags:['waitingOnApproval']}}});
+        await p.run("openThread({id:'a'},false)");
+        await p.element('reviewRequest').onclick();
+        p.type('next message');
+        p.ctx.readThread = id => ({thread:{id,status:{type:'idle'}}});
+        p.run(`
+            receive({id:70,method:'item/fileChange/requestApproval',params:{threadId:'a',turnId:'old'}});
+            turnPage = async () => {
+                receive({id:71,method:'item/commandExecution/requestApproval',params:{threadId:'a',turnId:'next'}});
+                return {data:[{id:'next',status:'inProgress'},{id:'old',status:'completed'}]};
+            };
+        `);
+        if (mode === 'refresh') await p.run('openThread(current,false)');
+        else await poll();
+        assert.equal(p.cards.children.length,1);
+        assert.equal(p.cards.children[0].request.id,71);
+        assert.equal(p.element('send').disabled,true);
+        assert.equal(p.run("calls.some(([m])=>m==='thread/unsubscribe')"),false);
+        await p.cards.children[0].children[2].onclick();
+        assert.deepEqual(p.responses,[{id:71,result:{decision:'decline'}}]);
+        // Stale inProgress history alone must not block a draft.
+        p.run("turnPage = async () => ({data:[{id:'next',status:'inProgress'}]})");
+        await poll();
+        assert.equal(p.element('send').disabled,false);
+        assert.equal(p.element('prompt').value,'next message');
+        assert.equal(p.run("calls.filter(([m])=>m==='thread/unsubscribe').length"),1);
+    });
+}
+
+test('polling a newer turn closes the async question from an interrupted turn',async t => {
+    const p = questionPanel();
+    t.after(() => p.run('stopFollowing()'));
+    p.ctx.readThread = id => ({thread:{id,status:{type:'active'}}});
+    await p.run(`
+        renderItem = () => {};
+        turnPage = async () => ({data:[{id:'old',status:'inProgress',items:[
+            {id:'q',type:'agentMessage',delivery:'async',text:'颜色？'}
+        ]}]});
+        openThread({id:'a'},false)
+    `);
+    p.open();
+    p.typeAnswer(0,'蓝色');
+    const submit = p.submit.onclick;
+    await p.run(`
+        turnPage = async () => ({data:[{id:'new',status:'inProgress'},{id:'old',status:'interrupted'}]});
+        loadTurns(current,false,view,true)
+    `);
+    assert.equal(p.dialog.open,false);
+    assert.equal(p.cards.children.length,0);
+    await submit();
+    assert.equal(p.run("calls.some(([m])=>m==='turn/steer'||m==='thread/resume')"),false);
+});
+
 test('questions arriving before the turn acknowledgement survive switching and are never resubmitted on a lost reply',async () => {
     const p = questionPanel();
     p.ctx.early = () => p.ask('early');

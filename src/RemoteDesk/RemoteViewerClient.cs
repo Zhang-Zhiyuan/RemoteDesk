@@ -451,6 +451,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
         TimeSpan? connectTimeout = null)
     {
         _allowLocalConnectionsForTesting = allowLocalConnectionsForTesting;
+        _inputScreens = [this];
         _returnedClipboardFileRequestIdleTimeout =
             returnedClipboardFileRequestIdleTimeout is { } configuredTimeout && configuredTimeout > TimeSpan.Zero
                 ? configuredTimeout
@@ -474,7 +475,19 @@ internal sealed partial class RemoteViewerClient : IDisposable
     }
 
 
-    private RemoteScreenAttachment? _screenAttachment;
+    private RemoteViewerClient(RemoteViewerClient controller, RemoteScreenAttachment attachment)
+        : this(controller._allowLocalConnectionsForTesting)
+    {
+        _screenAttachment = attachment;
+        _inputScreens = controller._inputScreens;
+        lock (_inputScreens)
+        {
+            _localInputPaused = controller._localInputPaused;
+            _inputScreens.Add(this);
+        }
+    }
+
+    private readonly RemoteScreenAttachment? _screenAttachment;
     private string? _screenSessionToken;
     internal event Action? ScreenAttachmentAvailable;
     internal bool CanOpenAdditionalScreen => IsConnected &&
@@ -496,8 +509,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
         {
             if (!CanOpenAdditionalScreen || _screenSessionToken is not { } token)
                 throw new InvalidOperationException("当前连接不支持多屏分窗，请更新被控端并重新连接。");
-            return new RemoteViewerClient(_allowLocalConnectionsForTesting)
-                { _screenAttachment = new RemoteScreenAttachment(token, target) };
+            return new RemoteViewerClient(this, new RemoteScreenAttachment(token, target));
         }
     }
 
@@ -2707,6 +2719,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
     public void Dispose()
     {
+        lock (_inputScreens) _inputScreens.Remove(this);
         bool disconnected = false;
         try
         {
@@ -4833,6 +4846,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
     private long BeginInputConnectionGeneration()
     {
+        // The controller is reused on reconnect. An old screen still closing
+        // must not be able to resume input on its replacement's connection.
+        if (_screenAttachment is null)
+            lock (_inputScreens) _inputScreens.RemoveWhere(screen => screen != this);
         TaskCompletionSource<bool>[] staleFlushWaiters;
         long generation;
         lock (_inputLock)

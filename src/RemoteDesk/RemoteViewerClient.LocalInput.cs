@@ -2,6 +2,9 @@ namespace RemoteDesk;
 
 internal sealed partial class RemoteViewerClient
 {
+    // Independent windows have separate transports, queues and held inputs.
+    // Only the user's pause preference is shared across the current screens.
+    private readonly HashSet<RemoteViewerClient> _inputScreens;
     private int _localInputPaused;
     private long _localInputIntentRevision;
     // Only commands admitted to the encrypted writer are held. Queue-only downs are
@@ -15,9 +18,23 @@ internal sealed partial class RemoteViewerClient
 
     public void SetLocalInputPaused(bool paused)
     {
+        RemoteViewerClient[] screens;
+        lock (_inputScreens)
+        {
+            if (!_inputScreens.Contains(this) || IsLocalInputPaused == paused) return;
+            screens = _inputScreens.ToArray();
+            foreach (var screen in screens) screen.ApplyLocalInputPause(paused);
+        }
+        // UI subscribers can query or close other windows. Notify only after
+        // every queue has transitioned and all input locks have been released.
+        foreach (var screen in screens)
+            if (screen.IsLocalInputPaused == paused) screen.LocalInputPausedChanged?.Invoke(paused);
+    }
+
+    private void ApplyLocalInputPause(bool paused)
+    {
         lock (_inputLock)
         {
-            if ((_localInputPaused != 0) == paused) return;
             Volatile.Write(ref _localInputPaused, paused ? 1 : 0);
             Interlocked.Increment(ref _localInputIntentRevision);
             if (paused)
@@ -53,7 +70,6 @@ internal sealed partial class RemoteViewerClient
             }
         }
         ReleaseInputLoop();
-        LocalInputPausedChanged?.Invoke(paused);
     }
 
     private static bool IsLocalInputRelease(RemoteInputCommand command) =>

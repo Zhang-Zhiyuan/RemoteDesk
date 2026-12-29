@@ -51,6 +51,14 @@ final class AndroidSshConnection implements AutoCloseable {
     private final ArrayBlockingQueue<byte[]> input = new ArrayBlockingQueue<>(16);
     private volatile Session session;
     private volatile Channel channel;
+    // The reader may be blocked waiting for a hidden WebView to acknowledge
+    // a chunk. JSch's transport thread still observes EOF independently.
+    boolean outputEnded() {
+        Channel stream = channel;
+        Session transport = session;
+        return stream != null && (stream.isEOF() || stream.isClosed() ||
+            (transport != null && !transport.isConnected()));
+    }
     private volatile Thread writer;
     private volatile int columns = 80, rows = 24;
     private volatile boolean resizePending = true;

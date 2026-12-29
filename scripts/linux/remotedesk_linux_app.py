@@ -1633,6 +1633,11 @@ class ViewerPressedKeyState:
             self._pressed_mouse_button_set.remove(button)
             self._pressed_mouse_buttons.remove(button)
 
+    def mouse_release_position(self, button: int) -> tuple[int, int] | None:
+        if button not in self._pressed_mouse_button_set:
+            return None
+        return self._last_pointer_x, self._last_pointer_y
+
     def mouse_buttons_in_release_order(self) -> tuple[tuple[int, int, int], ...]:
         return tuple(
             (
@@ -10056,6 +10061,14 @@ class RemoteDeskLinuxApp:
             self._set_viewer_status("Remote does not advertise input control.")
             return False
         remote_point = self._pointer_event_to_remote(event)
+        if kind == INPUT_MOUSE_UP:
+            # Tk delivers a grabbed drag's release even in the margins or
+            # outside the window. Balance only a down queued by this viewer.
+            last_point = self.viewer_pressed_keys.mouse_release_position(button)
+            if last_point is None:
+                return False
+            if remote_point is None:
+                remote_point = last_point
         if remote_point is None:
             return False
         x, y = remote_point
