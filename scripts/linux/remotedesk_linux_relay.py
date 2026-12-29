@@ -987,8 +987,11 @@ async def bridge(first, second):
     finally:
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(close_writer(first[1], abort=True), close_writer(second[1], abort=True))
+        # A cancelled read/drain may need its transport to close before it can
+        # finish. Revoke both endpoints immediately, then finish all cleanup.
+        await asyncio.gather(asyncio.gather(*tasks, return_exceptions=True),
+                             close_writer(first[1], abort=True),
+                             close_writer(second[1], abort=True))
 
 
 def connect_viewer(options, stop_event=None):

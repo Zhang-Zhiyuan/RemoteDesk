@@ -182,6 +182,34 @@ class LinuxRelayCloseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LinuxRelayBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_revocation_does_not_wait_for_a_stalled_copy_to_release_the_peer(self):
+        reading, release = asyncio.Event(), asyncio.Event()
+        async def stalled_read(_size):
+            reading.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await release.wait()
+
+        left, right = mock.Mock(), mock.Mock()
+        closed = [asyncio.Event(), asyncio.Event()]
+        for writer, event in zip((left, right), closed):
+            writer.transport.abort.side_effect = event.set
+            writer.wait_closed = mock.AsyncMock()
+        first = mock.Mock(read=stalled_read)
+        task = asyncio.create_task(client.bridge((first, left), (asyncio.StreamReader(), right)))
+        try:
+            await asyncio.wait_for(reading.wait(), 1)
+            task.cancel()
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in closed)), 1)
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            if not reading.is_set():
+                task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+
     async def test_stalled_peer_stops_read_ahead_and_closes_both_directions(self):
         first, second = asyncio.StreamReader(), asyncio.StreamReader()
         left, right = mock.Mock(), mock.Mock()
