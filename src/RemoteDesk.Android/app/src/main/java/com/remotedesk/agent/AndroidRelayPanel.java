@@ -485,7 +485,8 @@ final class AndroidRelayPanel extends LinearLayout {
         busy = false;
         directoryRequest = null;
         if (pendingOperation != null) {
-            pendingOperation.close();
+            // The directory worker may itself be blocked on this TLS socket.
+            pendingOperation.close(work -> AndroidRelay.thread("DirectoryClose", work).start());
             pendingOperation = null;
         }
     }

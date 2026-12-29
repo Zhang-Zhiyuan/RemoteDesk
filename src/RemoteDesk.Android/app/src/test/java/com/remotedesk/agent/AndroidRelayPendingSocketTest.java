@@ -6,6 +6,21 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public final class AndroidRelayPendingSocketTest {
+    @Test public void leavingPageCancelsImmediatelyButClosesCapturedSocketOffUi() {
+        AndroidRelayPendingSocket request = new AndroidRelayPendingSocket();
+        Socket pending = new Socket(), late = new Socket();
+        request.accept(pending);
+        java.util.ArrayDeque<Runnable> cleanup = new java.util.ArrayDeque<>();
+        request.close(cleanup::add);
+        request.close(cleanup::add);
+        request.accept(late);
+        assertTrue(late.isClosed());
+        assertFalse(pending.isClosed());
+        cleanup.remove().run();
+        assertTrue(pending.isClosed());
+        assertTrue(cleanup.isEmpty());
+    }
+
     @Test public void lateDirectoryCleanupCannotOrphanQueuedAdministratorLogin() {
         AndroidRelayPendingSocket directory = new AndroidRelayPendingSocket();
         AndroidRelayPendingSocket login = new AndroidRelayPendingSocket();

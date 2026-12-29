@@ -123,8 +123,6 @@ public final class RemoteDeskViewerActivity extends Activity {
             refreshInteraction();
         }
     };
-    private volatile Socket socket;
-    private volatile RemoteDeskTransport.SecureSession session;
     private volatile ViewerConnectionOwner connectionOwner;
     private static final int PICK_TRANSFER_FILE = 701;
     private static final int PICK_ACCOUNT_PACKAGE = 702;
@@ -981,7 +979,8 @@ public final class RemoteDeskViewerActivity extends Activity {
         experimentalUpscaling = !experimentalUpscaling;
         ViewerConnectionOwner owner = connectionOwner;
         if (owner != null) owner.h264FirstFramePresented.set(false);
-        if (h264Decoder != null) h264Decoder.resetCandidateFailuresForRendererChange();
+        AndroidH264SurfaceDecoder decoder = h264Decoder;
+        if (decoder != null) decoder.resetCandidateFailuresForRendererChange();
         if (experimentalUpscaling) replaceExperimentalUpscaler();
         else {
             removeExperimentalUpscaler();
@@ -1273,8 +1272,6 @@ public final class RemoteDeskViewerActivity extends Activity {
         running.set(false);
         unregisterDefaultNetworkCallback();
         frameMailbox.close();
-        closeQuietly(pendingConnectionSocket);
-        pendingConnectionSocket = null;
         closeSocketFromUi();
         removeExperimentalUpscaler();
         clearDisplayedFrame();
@@ -1410,9 +1407,6 @@ public final class RemoteDeskViewerActivity extends Activity {
                 automaticVideoCodecs,
                 System.nanoTime());
             publishConnectionOwner(owner);
-            if (pendingConnectionSocket == connectedSocket) {
-                pendingConnectionSocket = null;
-            }
             attachCurrentDecoderSurface();
             ViewerConnectionOwner activeOwner = owner;
             owner.inputExecutor.execute(() -> runInputSender(activeOwner));
@@ -1460,7 +1454,7 @@ public final class RemoteDeskViewerActivity extends Activity {
             if (owner != null) {
                 closeConnectionOwner(owner);
             } else {
-                closeQuietly(connectedSocket);
+                AndroidRelay.close(connectedSocket);
             }
             if (pendingConnectionSocket == connectedSocket) {
                 pendingConnectionSocket = null;
@@ -1542,9 +1536,9 @@ public final class RemoteDeskViewerActivity extends Activity {
         if (owner != null) {
             // Closing the owner socket wakes blocked authenticated reads and
             // writes. The connection loop remains the sole teardown owner.
-            closeQuietly(owner.socket);
+            AndroidRelay.close(owner.socket);
         }
-        closeQuietly(pendingConnectionSocket);
+        AndroidRelay.close(pendingConnectionSocket);
     }
 
     private void signalReconnectWait() {
@@ -1773,7 +1767,7 @@ public final class RemoteDeskViewerActivity extends Activity {
         if (!isCurrentConnectionOwner(owner)) return;
         AndroidSessionLog.error("Viewer video receipt failed.", error);
         // Unblock the current read and let normal connection cleanup/retry run.
-        closeQuietly(owner.socket);
+        AndroidRelay.close(owner.socket);
     }
 
     private void offerJpegFrame(
@@ -2763,39 +2757,28 @@ public final class RemoteDeskViewerActivity extends Activity {
         });
     }
 
-    private synchronized void publishConnectionOwner(ViewerConnectionOwner owner) {
+    private synchronized void publishConnectionOwner(ViewerConnectionOwner owner) throws IOException {
+        if (!running.get()) throw new IOException("连接已取消。");
         connectionOwner = owner;
-        socket = owner.socket;
-        session = owner.session;
+        pendingConnectionSocket = null;
         h264Decoder = owner.decoder;
         resetViewerPresentation(owner);
     }
 
     private synchronized boolean isCurrentConnectionOwner(ViewerConnectionOwner owner) {
-        return connectionOwner == owner &&
-            socket == owner.socket &&
-            !owner.closed.get();
+        return owner != null && connectionOwner == owner && !owner.closed.get();
     }
 
     private void closeConnectionOwner(ViewerConnectionOwner owner) {
-        if (!signalConnectionOwnerClose(owner)) {
-            if (getMainLooper().getThread() != Thread.currentThread()) {
-                awaitOwnerTeardown(owner);
-            }
-            return;
-        }
-        if (getMainLooper().getThread() == Thread.currentThread()) {
-            scheduleOwnerTeardown(owner);
-        } else {
-            teardownConnectionOwner(owner);
-        }
+        boolean onUi = getMainLooper().getThread() == Thread.currentThread();
+        boolean started = AndroidViewerClosePolicy.close(owner, onUi ? this::scheduleTeardown : Runnable::run);
+        if (!started && !onUi) awaitOwnerTeardown(owner);
     }
 
     private boolean signalConnectionOwnerClose(ViewerConnectionOwner owner) {
         if (!owner.closed.compareAndSet(false, true)) {
             return false;
         }
-        closeQuietly(owner.socket);
         runOnUiThread(() -> {
             if (owner.fileDialog != null) owner.fileDialog.dismiss();
             if (filePickerOwner == owner && !isFinishing() && !isDestroyed()) {
@@ -2819,14 +2802,9 @@ public final class RemoteDeskViewerActivity extends Activity {
             cancelFuture(owner.pingFuture);
             cancelFuture(owner.watchdogFuture);
 
-            // Break all TCP reads and any writer blocked behind the per-owner
-            // lock before waiting for the UDP workers. This also prevents a
-            // dead route from delaying the next connection generation.
             synchronized (this) {
                 if (connectionOwner == owner) {
                     connectionOwner = null;
-                    socket = null;
-                    session = null;
                     if (h264Decoder == owner.decoder) {
                         h264Decoder = null;
                     }
@@ -2838,8 +2816,10 @@ public final class RemoteDeskViewerActivity extends Activity {
             owner.controlExecutor.shutdownNow();
             owner.clipboardExecutor.shutdownNow();
             owner.privacyExecutor.shutdownNow();
-            if (owner.fileBatch != null) owner.fileBatch.cancel();
-            if (owner.fileSender != null) owner.fileSender.cancel();
+            AndroidFileUploadQueue<android.net.Uri> batch = owner.fileBatch;
+            AndroidFileSender sender = owner.fileSender;
+            if (batch != null) batch.cancel();
+            if (sender != null) sender.cancel();
             owner.fileExecutor.shutdownNow();
             owner.heartbeatExecutor.shutdownNow();
             if (owner.decoder != null) {
@@ -2870,6 +2850,7 @@ public final class RemoteDeskViewerActivity extends Activity {
 
     private void resetViewerPresentation(ViewerConnectionOwner owner) {
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             ViewerConnectionOwner current = connectionOwner;
             if (current == null || current == owner) {
                 releaseViewerGesture();
@@ -2899,16 +2880,6 @@ public final class RemoteDeskViewerActivity extends Activity {
     private static void cancelFuture(ScheduledFuture<?> future) {
         if (future != null) {
             future.cancel(true);
-        }
-    }
-
-    private static void closeQuietly(Socket socket) {
-        if (socket == null) {
-            return;
-        }
-        try {
-            socket.close();
-        } catch (IOException ignored) {
         }
     }
 
@@ -3135,54 +3106,33 @@ public final class RemoteDeskViewerActivity extends Activity {
         return value == null ? "" : value.trim();
     }
 
-    private void closeSocket() {
-        ViewerConnectionOwner owner = connectionOwner;
-        if (owner != null) {
-            closeConnectionOwner(owner);
-            return;
-        }
-        Socket currentSocket = socket;
-        socket = null;
-        session = null;
-        closeQuietly(currentSocket);
-    }
-
     private void closeSocketFromUi() {
-        ViewerConnectionOwner owner = connectionOwner;
-        if (owner == null) {
-            closeSocket();
-            return;
+        // Capture the dial or the published owner atomically. The connection
+        // worker can be blocked in a handshake, so never queue closure there.
+        Socket pending;
+        ViewerConnectionOwner owner;
+        synchronized (this) {
+            pending = pendingConnectionSocket;
+            pendingConnectionSocket = null;
+            owner = connectionOwner;
         }
-        AndroidViewerClosePolicy.closeFromUi(
-            new AndroidViewerClosePolicy.Owner() {
-                @Override
-                public boolean signalClose() {
-                    return signalConnectionOwnerClose(owner);
-                }
-
-                @Override
-                public void teardown() {
-                    teardownConnectionOwner(owner);
-                }
-            },
-            work -> scheduleOwnerTeardown(owner));
+        AndroidRelay.closeAsync(pending, this::scheduleTeardown);
+        if (owner != null) closeConnectionOwner(owner);
     }
 
-    private boolean scheduleOwnerTeardown(ViewerConnectionOwner owner) {
-        Runnable work = () -> teardownConnectionOwner(owner);
+    private void scheduleTeardown(Runnable work) {
         try {
             ownerTeardownExecutor.execute(work);
-            return true;
-        } catch (RuntimeException ex) {
-            Thread fallback = new Thread(
-                work,
-                "RemoteDesk-Viewer-Owner-Teardown");
-            fallback.start();
-            return true;
+        } catch (java.util.concurrent.RejectedExecutionException ex) {
+            AndroidRelay.thread("ViewerTeardown", work).start();
         }
     }
 
-    private final class ViewerConnectionOwner {
+    private final class ViewerConnectionOwner implements AndroidViewerClosePolicy.Owner {
+        @Override public boolean signalClose() { return signalConnectionOwnerClose(this); }
+        @Override public Socket socket() { return socket; }
+        @Override public void teardown() { teardownConnectionOwner(this); }
+
         boolean identityRequested;
         String remoteMachineName = "";
         String remotePlatform = "";

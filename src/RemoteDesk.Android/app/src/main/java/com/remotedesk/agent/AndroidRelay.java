@@ -540,7 +540,16 @@ final class AndroidRelay {
     }
 
     private static String bounded(String text, int length) { return text.substring(0, Math.min(text.length(), length)); }
-    static void close(Socket socket) { if (socket != null) try { socket.close(); } catch (IOException ignored) { } }
+    static void close(Socket socket) {
+        if (socket == null) return;
+        try { socket.close(); }
+        catch (IOException ignored) { }
+        catch (RuntimeException error) { AndroidSessionLog.error("Socket cleanup failed.", error); }
+    }
+
+    static void closeAsync(Socket socket, java.util.concurrent.Executor executor) {
+        if (socket != null) executor.execute(() -> close(socket));
+    }
 
     static final class RegistrationBackoff {
         private static final long[] DELAYS_MS = {1000, 2000, 5000, 10000, 20000};
@@ -734,7 +743,10 @@ final class AndroidRelay {
             if (!stopped.compareAndSet(false, true)) return;
             timers.shutdownNow();
             worker.interrupt();
-            for (Socket socket : sockets) AndroidRelay.close(socket);
+            // Service shutdown and re-registration run on the main thread.
+            if (!sockets.isEmpty()) thread("RelayHostClose", () -> {
+                for (Socket socket : sockets) AndroidRelay.close(socket);
+            }).start();
             report("中转注册已停止。");
         }
     }

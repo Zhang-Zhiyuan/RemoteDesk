@@ -4,48 +4,41 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import java.net.Socket;
+import java.util.ArrayDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Test;
 
 public final class AndroidViewerClosePolicyTest {
     @Test
-    public void uiCloseSignalsAndSchedulesWithoutRunningHeavyTeardownInline()
-        throws Exception {
+    public void uiCloseDefersEvenSocketShutdownAndWakesReaderBeforeTeardown() {
         AtomicBoolean closed = new AtomicBoolean();
         AtomicBoolean teardownRan = new AtomicBoolean();
-        CountDownLatch release = new CountDownLatch(1);
-        Runnable[] scheduled = new Runnable[1];
+        Socket transport = new Socket();
+        ArrayDeque<Runnable> scheduled = new ArrayDeque<>();
         AndroidViewerClosePolicy.Owner owner = new AndroidViewerClosePolicy.Owner() {
             @Override
             public boolean signalClose() {
                 return closed.compareAndSet(false, true);
             }
 
+            @Override public Socket socket() { return transport; }
+
             @Override
             public void teardown() {
-                try {
-                    release.await(5, TimeUnit.SECONDS);
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                }
+                assertTrue(transport.isClosed());
                 teardownRan.set(true);
             }
         };
 
-        long startedAt = System.nanoTime();
-        assertTrue(AndroidViewerClosePolicy.closeFromUi(owner, work -> {
-            scheduled[0] = work;
-            return true;
-        }));
-
-        assertTrue(TimeUnit.NANOSECONDS.toMillis(
-            System.nanoTime() - startedAt) < 100L);
+        assertTrue(AndroidViewerClosePolicy.close(owner, scheduled::add));
+        assertFalse(AndroidViewerClosePolicy.close(owner, scheduled::add));
         assertTrue(closed.get());
+        assertFalse(transport.isClosed());
         assertFalse(teardownRan.get());
-        assertEquals(1, scheduled.length);
-        release.countDown();
+        assertEquals(1, scheduled.size());
+        scheduled.remove().run();
+        assertTrue(teardownRan.get());
     }
 
     @Test
@@ -58,15 +51,28 @@ public final class AndroidViewerClosePolicyTest {
                 return closed.compareAndSet(false, true);
             }
 
+            @Override public Socket socket() { throw new AssertionError("already closed"); }
+
             @Override
             public void teardown() {
             }
         };
 
-        assertFalse(AndroidViewerClosePolicy.closeFromUi(owner, work -> {
-            scheduled[0]++;
-            return true;
-        }));
+        assertFalse(AndroidViewerClosePolicy.close(owner, work -> scheduled[0]++));
         assertEquals(0, scheduled[0]);
+    }
+
+    @Test public void failedTransportShutdownStillReleasesWorkers() {
+        AtomicBoolean released = new AtomicBoolean();
+        Socket broken = new Socket() {
+            @Override public void close() { throw new IllegalStateException("transport gone"); }
+        };
+        AndroidViewerClosePolicy.Owner owner = new AndroidViewerClosePolicy.Owner() {
+            @Override public boolean signalClose() { return true; }
+            @Override public Socket socket() { return broken; }
+            @Override public void teardown() { released.set(true); }
+        };
+        assertTrue(AndroidViewerClosePolicy.close(owner, Runnable::run));
+        assertTrue(released.get());
     }
 }

@@ -20,13 +20,15 @@ final class AndroidRelayPendingSocket implements Consumer<Socket>, AutoCloseable
         AndroidRelay.close(dispose);
     }
 
-    @Override public void close() {
+    @Override public void close() { close(Runnable::run); }
+
+    void close(java.util.concurrent.Executor executor) {
         Socket dispose;
         synchronized (this) {
             closed = true;
             dispose = current;
             current = null;
         }
-        AndroidRelay.close(dispose);
+        AndroidRelay.closeAsync(dispose, executor);
     }
 }
