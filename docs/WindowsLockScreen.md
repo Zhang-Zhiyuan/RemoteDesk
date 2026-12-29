@@ -14,7 +14,9 @@ RemoteDesk 不设置、修改或保存 Windows 登录密码，也不关闭锁屏
 
 从 1.0.115 起，Windows「被控端 → 连接 → 电源」和 Linux「本机被控」默认勾选「接电时保持在线」。各台电脑单独保存。启动被控、接通电源后，RemoteDesk 会请求阻止空闲自动睡眠，仍允许熄屏、锁屏。停止被控、退出程序、拔掉电源或取消勾选会释放等待连接的请求，不改系统电源计划。正在进行的 Windows 远控会话单独申请保持系统和显示。关闭到托盘时被控端仍在运行。
 
-Linux 优先请求 GNOME 阻止自动挂起，其他环境使用 systemd 的空闲抑制。部分桌面可能有独立的挂起策略，具体看开关下的状态。单独运行 Linux 被控程序可以传 `--allow-sleep` 关闭。WSL 由 Windows 宿主管理。
+Linux 优先请求 GNOME 阻止自动挂起。其他环境会检查 systemd-logind 的空闲动作。仅当该动作是睡眠或休眠时才申请空闲抑制，避免干扰自动锁屏。若系统设置为空闲时不执行操作，桌面环境仍可能有自己的挂起策略。可查看开关下的状态。单独运行 Linux 被控程序可以传 `--allow-sleep` 关闭。WSL 由 Windows 宿主管理。
+
+如果电脑已手动睡眠，恢复后会重新注册空闲中继连接。有远控或 SSH 会话时先保留连接，若中继没有回复心跳，最后一条会话结束后会重试注册。
 
 熄屏不等于整机睡眠。系统仍在运行时，连接会申请唤醒并保持显示；本机按电源键、合盖或显式选择睡眠，不保证能被这个请求阻止。S3 睡眠 / S4 休眠期间程序不能继续接收普通远控连接，需要另行配置硬件唤醒；当前版本没有通过公网中继唤醒已睡眠电脑的功能。参见 [Windows 睡眠状态](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/system-sleeping-states) 和 [电源保持请求](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest)。
 

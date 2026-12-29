@@ -1185,6 +1185,13 @@ class RelayHostConnector:
         reader, writer = await connect_tls(self.options)
         heartbeat = None
         pending = set()
+        resume_pending = False
+
+        def bridge_ended(task):
+            pending.discard(task)
+            if resume_pending and not pending:
+                self.address_refresh.set()
+
         # Replacements can arrive while the previous connection is closing.
         # Keep the control loop responsive and retain the negotiated limit.
         ssh_slots = asyncio.Semaphore(SSH_SESSION_LIMIT)
@@ -1205,14 +1212,18 @@ class RelayHostConnector:
                           else " · 服务器需更新才能显示 IP"))
 
             async def beat():
-                nonlocal suspended
+                nonlocal suspended, resume_pending
                 while True:
                     with contextlib.suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(self.address_refresh.wait(), 10)
                     self.address_refresh.clear()
                     previous, suspended = suspended, _time_suspended()
-                    if (previous is not None and suspended is not None and suspended - previous > 2
-                            and not self.desktop_tasks and not self.ssh_tasks):
+                    if previous is not None and suspended is not None and suspended - previous > 2:
+                        resume_pending = True
+                    # A pre-sleep bridge may take time to notice the lost link.
+                    # Keep its registration until the bridge exits or the relay
+                    # confirms the existing connection with a fresh heartbeat.
+                    if resume_pending and not pending:
                         raise ConnectionError("主机已唤醒，重新注册中继")
                     await write_json(writer, dict(version=1, type="heartbeat", **self._address_report()))
 
@@ -1232,6 +1243,7 @@ class RelayHostConnector:
                 # A registration immediately followed by EOF is still a failure.
                 # Reset only after the control connection survives a heartbeat.
                 if kind == "heartbeat":
+                    resume_pending = False
                     self._retry_index = 0
                 if self.update_offer and isinstance(message.get("update"), dict):
                     self.update_offer(message["update"])
@@ -1250,7 +1262,7 @@ class RelayHostConnector:
                 task = asyncio.create_task(self._ssh_when_available(ssh_slots, session_id, generation)
                                            if ssh else self._data(session_id))
                 pending.add(task)
-                task.add_done_callback(pending.discard)
+                task.add_done_callback(bridge_ended)
                 service_tasks = self.ssh_tasks if ssh else self.desktop_tasks
                 service_tasks.add(task)
                 task.add_done_callback(service_tasks.discard)

@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 
 
 def is_wsl() -> bool:
@@ -17,28 +18,57 @@ def is_wsl() -> bool:
 def on_external_power(root: Path = Path("/sys/class/power_supply")) -> bool | None:
     """Ignore peripheral batteries. No supplies on a normal desktop means fixed power."""
     try:
-        has_input = has_battery = False
-        for source in root.iterdir():
+        sources = list(root.iterdir())
+    except OSError:
+        return None
+    has_input = has_battery = charging = uncertain = False
+    for source in sources:
+        try:
             scope = source / "scope"
             if scope.exists() and scope.read_text().strip() == "Device":
                 continue
             kind = (source / "type").read_text().strip()
             if kind in ("Battery", "UPS"):
                 has_battery = True
+                status = source / "status"
+                if status.exists() and status.read_text().strip() == "Charging":
+                    charging = True
                 continue
             online = source / "online"
             if online.exists():
                 state = online.read_text().strip()
                 if state in ("1", "2"):
                     return True
-                if state != "0":
-                    return None
-                has_input = True
-        if has_input:
-            return False
-        return None if has_battery else True
-    except (OSError, UnicodeError):
+                if state == "0":
+                    has_input = True
+                else:
+                    uncertain = True
+        except (OSError, UnicodeError):
+            # A hot-unplugged or unreadable peripheral must not hide another
+            # supply that positively reports external power.
+            uncertain = True
+    if has_input:
+        return False if not uncertain else None
+    if charging:
+        return True
+    return None if has_battery or uncertain else True
+
+
+def _idle_action() -> str | None:
+    # Ask logind which policy is actually active, including distribution
+    # defaults and drop-ins. A generic idle lock can also inhibit auto-lock.
+    try:
+        result = subprocess.run(
+            ["busctl", "--system", "get-property", "org.freedesktop.login1",
+             "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "IdleAction"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=True, text=True)
+        output = result.stdout.strip()
+        return output[3:-1] if output.startswith('s "') and output.endswith('"') else None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
+
+
+_SLEEP_ACTIONS = {"suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate", "sleep"}
 
 
 def inhibitor_commands():
@@ -70,6 +100,8 @@ class HostPower:
 
     def __init__(self, notify):
         self._notify = notify
+        self._policy_note = None
+        self._check_after = 0.0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="RemoteDeskHostPower", daemon=True)
 
@@ -79,8 +111,23 @@ class HostPower:
     def close(self):
         self._stop.set()
 
+    def _can_inhibit_idle(self):
+        action = _idle_action()
+        self._check_after = time.monotonic() + 60
+        if action in _SLEEP_ACTIONS:
+            return True
+        self._policy_note = {
+            "ignore": "系统未设置空闲睡眠，桌面仍按自身电源策略运行",
+            "lock": "系统空闲时仅锁屏，保留自动锁屏",
+            None: "无法确认系统空闲策略，未阻止睡眠，将自动重试",
+        }.get(action, "系统空闲动作不是睡眠，保留原设置")
+        return False
+
     def _acquire(self):
+        self._policy_note = None
         for command in inhibitor_commands():
+            if "--what=idle" in command and not self._can_inhibit_idle():
+                continue
             if self._stop.is_set():
                 break
             try:
@@ -101,7 +148,11 @@ class HostPower:
                 if process is not None and (not ac or process.poll() is not None):
                     _release(process)
                     process = None
-                if ac and process is None:
+                if (process is not None and "--what=idle" in process.args
+                        and time.monotonic() >= self._check_after and not self._can_inhibit_idle()):
+                    _release(process)
+                    process = None
+                elif ac and process is None:
                     process = self._acquire()
                 if self._stop.is_set():
                     break
@@ -113,7 +164,7 @@ class HostPower:
                 elif not ac:
                     state = "正在使用电池，已暂停"
                 else:
-                    state = "系统未接受防睡眠请求，将自动重试"
+                    state = self._policy_note or "系统未接受防睡眠请求，将自动重试"
                 if previous != state:
                     self._notify(self, state)
                     previous = state

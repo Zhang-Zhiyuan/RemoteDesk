@@ -22,6 +22,7 @@ internal sealed class RelayHostConnector : IDisposable
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly SemaphoreSlim _addressRefresh = new(0, 1);
     private readonly SemaphoreSlim _resume = new(0, 1);
+    private volatile bool _resumePendingAck;
     private readonly Func<IReadOnlyList<string>> _addressProvider;
     private readonly Func<RelayConnectionOptions, CancellationToken, Task>? _prepareConnection;
     private readonly Func<RelaySshHostOptions> _sshOptionsProvider;
@@ -162,6 +163,7 @@ internal sealed class RelayHostConnector : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             _resume.Wait(0); // This attempt already creates a fresh control connection.
+            _resumePendingAck = false;
             try
             {
                 // Reconnection used to bypass the desktop's route optimizer,
@@ -320,13 +322,15 @@ internal sealed class RelayHostConnector : IDisposable
                     using JsonDocument message = await pendingRead.ConfigureAwait(false);
                     pendingRead = null;
                     JsonElement root = message.RootElement;
-                    NotifyUpdate(options, root, connectionToken);
                     string? type = root.TryGetProperty(
                             "type",
                             out JsonElement typeValue) &&
                         typeValue.ValueKind == JsonValueKind.String
                             ? typeValue.GetString()
                             : null;
+                    if (type is "heartbeat" or "heartbeat-ack")
+                        _resumePendingAck = false;
+                    NotifyUpdate(options, root, connectionToken);
                     if (type is not ("open" or "open-ssh"))
                     {
                         continue;
@@ -409,6 +413,7 @@ internal sealed class RelayHostConnector : IDisposable
             {
                 var tuple = ((RelayHostConnector Owner, Guid Id))state!;
                 tuple.Owner._dataBridges.TryRemove(tuple.Id, out _);
+                tuple.Owner.CheckDeferredResume();
                 if (completed.IsFaulted)
                 {
                     _ = completed.Exception;
@@ -464,6 +469,7 @@ internal sealed class RelayHostConnector : IDisposable
         _ = state.Task.ContinueWith(completed =>
         {
             _sshBridges.TryRemove(id, out _);
+            CheckDeferredResume();
             state.Cancellation.Dispose();
             if (completed.IsFaulted) _ = completed.Exception;
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -581,6 +587,12 @@ internal sealed class RelayHostConnector : IDisposable
         }
     }
 
+    private void CheckDeferredResume()
+    {
+        if (!_resumePendingAck || HasActiveBridges) return;
+        try { _addressRefresh.Release(); } catch (SemaphoreFullException) { }
+    }
+
     private async Task RunHeartbeatAsync(
         Stream stream,
         SemaphoreSlim writeLock,
@@ -593,8 +605,10 @@ internal sealed class RelayHostConnector : IDisposable
             await _addressRefresh.WaitAsync(HeartbeatInterval, cancellationToken)
                 .ConfigureAwait(false);
             // The address can be unchanged while the server has retired our TCP
-            // session. Leave live SSH and desktop bridges on their existing path.
-            if (_resume.Wait(0) && !HasActiveBridges)
+            // session. Keep live bridges, but retry as soon as the last one
+            // closes unless the relay acknowledged our wake-up heartbeat.
+            if (_resume.Wait(0)) _resumePendingAck = true;
+            if (_resumePendingAck && !HasActiveBridges)
                 throw new IOException("系统已唤醒，重新连接中继");
             localHostPort = Volatile.Read(ref _localHostPort);
             IReadOnlyList<string> currentAddresses = RelayAddressReport.Normalize(_addressProvider());

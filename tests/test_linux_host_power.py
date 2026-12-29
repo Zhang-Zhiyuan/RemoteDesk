@@ -41,6 +41,48 @@ class LinuxHostPowerTests(unittest.TestCase):
         self.assertIsNone(power.on_external_power(self.root))
         self.assertIsNone(power.on_external_power(self.root / "missing"))
 
+    def test_unknown_or_disappearing_supply_does_not_mask_ac_in_either_order(self):
+        broken = self.source("usb", "USB", online="bad")
+        plugged = self.source("ac", "Mains", online="1")
+        for bad in (broken, self.root / "missing"):
+            for order in ([bad, plugged], [plugged, bad]):
+                with mock.patch.object(Path, "iterdir", return_value=iter(order)):
+                    self.assertTrue(power.on_external_power(self.root))
+
+    def test_only_charging_system_battery_can_substitute_for_missing_ac_indicator(self):
+        self.source("mouse", "Battery", scope="Device", status="Charging")
+        battery = self.source("bat", "Battery", status="Full")
+        self.assertIsNone(power.on_external_power(self.root))
+        (battery / "status").write_text("Charging")
+        self.assertTrue(power.on_external_power(self.root))
+        self.source("mains", "Mains", online="0")
+        self.assertFalse(power.on_external_power(self.root))
+
+    def test_idle_guard_never_interferes_with_lock_or_unknown_policy(self):
+        guard = power.HostPower(mock.Mock())
+        with mock.patch.object(power, "inhibitor_commands", return_value=[["systemd-inhibit", "--what=idle"]]), \
+                mock.patch.object(subprocess, "Popen") as spawn:
+            for value in ("lock", "ignore", "poweroff", None):
+                with mock.patch.object(power, "_idle_action", return_value=value):
+                    self.assertIsNone(guard._acquire())
+                    self.assertTrue(guard._policy_note)
+            spawn.assert_not_called()
+
+    def test_active_system_policy_change_releases_idle_lock(self):
+        guard = power.HostPower(mock.Mock())
+        helper = mock.Mock(args=["systemd-inhibit", "--what=idle"])
+        helper.poll.return_value = None
+        with mock.patch.object(power, "on_external_power", return_value=True), \
+                mock.patch.object(power, "inhibitor_commands", return_value=[helper.args]), \
+                mock.patch.object(power, "_idle_action", side_effect=["suspend", "lock"]), \
+                mock.patch.object(power.time, "monotonic", side_effect=[1, 65, 65]), \
+                mock.patch.object(subprocess, "Popen", return_value=helper) as spawn, \
+                mock.patch.object(guard._stop, "wait", side_effect=[False, False, True]):
+            guard._run()
+        spawn.assert_called_once()
+        helper.stdin.close.assert_called_once()
+        self.assertIn("锁屏", guard._policy_note)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Unix settings")
     def test_old_install_defaults_to_on_and_per_host_opt_out_survives(self):
         store = startup.HostPreferences(self.root / "settings")
@@ -59,7 +101,7 @@ class LinuxHostPowerTests(unittest.TestCase):
         self.assertNotIn("--what=sleep", logind)
 
     def test_stop_and_loss_of_ac_release_exactly_once(self):
-        pending = mock.Mock(args=["--what=idle"])
+        pending = mock.Mock(args=["--inhibit", "suspend"])
         pending.poll.return_value = None
         events = []
         guard = power.HostPower(lambda _, message: events.append(message))

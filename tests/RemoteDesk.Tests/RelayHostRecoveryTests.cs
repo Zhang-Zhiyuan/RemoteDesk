@@ -73,6 +73,51 @@ public sealed class RelayHostRecoveryTests
     }
 
     [Fact]
+    public async Task ResumeRetriesWhenUnacknowledgedBridgeCloses() =>
+        await VerifyResumeWithBridgeAsync(acknowledge: false);
+
+    [Fact]
+    public async Task ResumeKeepsResponsiveRegistrationAfterBridgeCloses() =>
+        await VerifyResumeWithBridgeAsync(acknowledge: true);
+
+    private static async Task VerifyResumeWithBridgeAsync(bool acknowledge)
+    {
+        using var desktop = new TcpListener(IPAddress.Loopback, 0);
+        desktop.Start();
+        await using var relay = new RelayStub { OpenDesktop = true, Acknowledge = acknowledge };
+        using var connector = new RelayHostConnector(addressProvider: () => ["192.0.2.1"]);
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        connector.UpdateOffered += (_, _, _) => received.TrySetResult();
+        await connector.StartAsync(relay.Options, ((IPEndPoint)desktop.LocalEndpoint).Port, relay.Token);
+        Assert.Equal(1, await relay.Registered.Reader.ReadAsync(relay.Token));
+        using (var peer = await desktop.AcceptTcpClientAsync(relay.Token))
+        {
+            var stream = peer.GetStream();
+            byte[] echo = new byte[1];
+            await stream.ReadExactlyAsync(echo, relay.Token);
+            connector.NotifySystemResumed();
+            Assert.Equal(1, await relay.Heartbeats.Reader.ReadAsync(relay.Token));
+            if (acknowledge) await received.Task.WaitAsync(relay.Token);
+            // The old desktop must still carry traffic after the resume event.
+            await stream.WriteAsync(new byte[] { 42 }, relay.Token);
+            await stream.ReadExactlyAsync(echo, relay.Token);
+            Assert.Equal(42, echo[0]);
+        }
+        if (acknowledge)
+        {
+            while (connector.HasActiveBridges) await Task.Delay(10, relay.Token);
+            Assert.True(connector.RequestAddressRefresh());
+            Assert.Equal(1, await relay.Heartbeats.Reader.ReadAsync(relay.Token));
+        }
+        else
+        {
+            // No manual refresh or 10-second periodic heartbeat should be needed.
+            Assert.Equal(2, await relay.Registered.Reader.ReadAsync(relay.Token).AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+    }
+
+    [Fact]
     public async Task ChangedAddressRepreparesAnIdleRegistration()
     {
         await using var relay = new RelayStub();
@@ -113,6 +158,9 @@ public sealed class RelayHostRecoveryTests
         private readonly bool _dropFirst;
         private int _registrations;
         internal Channel<int> Registered { get; } = Channel.CreateUnbounded<int>();
+        internal Channel<int> Heartbeats { get; } = Channel.CreateUnbounded<int>();
+        internal bool OpenDesktop { get; init; }
+        internal bool Acknowledge { get; init; } = true;
         internal CancellationToken Token => _stop.Token;
         internal RelayConnectionOptions Options { get; }
 
@@ -151,15 +199,31 @@ public sealed class RelayHostRecoveryTests
                         ServerCertificate = _certificate, EnabledSslProtocols = SslProtocols.Tls12
                     }, Token);
                     using (var hello = await RelayTls.ReadJsonAsync(tls, Token))
-                        Assert.Equal("host-control", hello.RootElement.GetProperty("role").GetString());
+                    {
+                        string? role = hello.RootElement.GetProperty("role").GetString();
+                        if (role == "host-data" && OpenDesktop)
+                        {
+                            await RelayTls.WriteJsonAsync(tls, new { ok = true }, Token);
+                            byte[] buffer = new byte[1];
+                            await tls.WriteAsync(buffer, Token);
+                            while (await tls.ReadAsync(buffer, Token) > 0)
+                                await tls.WriteAsync(buffer, Token);
+                            return;
+                        }
+                        Assert.Equal("host-control", role);
+                    }
                     int registration = Interlocked.Increment(ref _registrations);
                     await RelayTls.WriteJsonAsync(tls, new { ok = true, heartbeatAck = true }, Token);
                     Registered.Writer.TryWrite(registration);
                     if (_dropFirst && registration == 1) return;
+                    if (OpenDesktop && registration == 1)
+                        await RelayTls.WriteJsonAsync(tls, new { type = "open", sessionId = Guid.NewGuid() }, Token);
                     while (!Token.IsCancellationRequested)
                     {
                         using var heartbeat = await RelayTls.ReadJsonAsync(tls, Token);
-                        await RelayTls.WriteJsonAsync(tls, new { ok = true, type = "heartbeat-ack" }, Token);
+                        Heartbeats.Writer.TryWrite(registration);
+                        if (Acknowledge)
+                            await RelayTls.WriteJsonAsync(tls, new { type = "heartbeat", update = new { } }, Token);
                     }
                 }
                 catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or ObjectDisposedException) { }

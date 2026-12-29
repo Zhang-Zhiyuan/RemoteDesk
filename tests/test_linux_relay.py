@@ -317,6 +317,33 @@ class LinuxRelayTlsTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: ID in self.relay.hosts and self.relay.hosts[ID] is not original)
             await self.wait_for(self.host.online.is_set)
 
+    async def test_resume_with_stale_desktop_renews_after_last_bridge_exits(self):
+        heartbeat = asyncio.Event()
+        send = self.relay._write_host
+
+        async def lose_ack(host, value):
+            if value.get("type") == "heartbeat":
+                heartbeat.set()
+                return
+            await send(host, value)
+
+        with mock.patch.object(client, "_time_suspended", return_value=1.0) as suspended, \
+                mock.patch.object(self.relay, "_write_host", side_effect=lose_ack):
+            await self.start_host()
+            original = self.relay.hosts[ID]
+            viewer = await asyncio.to_thread(client.connect_viewer, self.options)
+            try:
+                await self.wait_for(lambda: bool(self.host.desktop_tasks))
+                suspended.return_value = 101.0
+                heartbeat.clear()
+                self.assertTrue(self.host.request_address_refresh())
+                await asyncio.wait_for(heartbeat.wait(), 3)
+                self.assertIs(original, self.relay.hosts[ID])
+            finally:
+                viewer.close()
+            await self.wait_for(lambda: ID in self.relay.hosts and self.relay.hosts[ID] is not original)
+            await self.wait_for(self.host.online.is_set)
+
     async def test_address_refresh_does_not_interrupt_active_encrypted_relay_transport(self):
         with mock.patch.object(client, "local_direct_addresses", return_value=["192.0.2.3"]) as addresses:
             await self.start_host()
