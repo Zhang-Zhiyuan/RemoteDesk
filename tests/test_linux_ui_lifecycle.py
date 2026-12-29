@@ -1,6 +1,7 @@
 """Tk modal dialogs and event dispatch on an explicitly owned display."""
 import gc
 import os
+from dataclasses import replace
 from pathlib import Path
 import queue
 import sys
@@ -10,6 +11,125 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/linux"))
 import remotedesk_linux_app as app
+
+
+class RelayViewerCloseTests(unittest.TestCase):
+    def setUp(self):
+        ui = self.ui = app.RemoteDeskLinuxApp.__new__(app.RemoteDeskLinuxApp)
+        ui.closing = False
+        ui.events = queue.Queue()
+        ui.root = mock.Mock()
+        self.timers = []
+        ui.root.after.side_effect = lambda delay, callback: (
+            self.timers.append(callback) if callback != ui._poll_events else None)
+        ui.viewer = mock.Mock()
+        ui.viewer_generation = 7
+        ui.viewer_reconnect_policy = app.ViewerReconnectPolicy()
+        ui.viewer_reconnect_policy.begin()
+        ui.viewer_reconnect_target = ("relay.test", 56567, "fixture")
+        ui.viewer_reconnect_after_id = ui.viewer_reconnect_stable_after_id = None
+        ui.viewer_pressed_keys = mock.Mock()
+        ui.frame_label = None
+        ui._release_pressed_viewer_keys = mock.Mock(return_value=0)
+        ui._set_viewer_status = mock.Mock()
+        ui._close_viewer_window = mock.Mock()
+        ui._set_viewer_file_action_state = mock.Mock()
+        ui.connect_button, ui.disconnect_button = mock.Mock(), mock.Mock()
+        ui.relay_options = app.relay.RelayOptions("relay.test", 56567, "fixture", "ab" * 32, "local")
+        ui.viewer_relay_options = replace(ui.relay_options, device_id="peer")
+        ui.relay_device_id = "local"
+        ui.relay_refresh_generation = 3
+        ui.relay_setup_busy = ui.relay_refreshing = False
+        ui.relay_list, ui.relay_status = mock.Mock(), mock.Mock()
+        ui.relay_devices = {"peer": dict(deviceId="peer", busy=True, services=["desktop", "ssh"],
+                                         sshTunneling=True)}
+
+    def run_refresh(self, busy=False, error=None):
+        with mock.patch.object(app.relay, "list_devices", side_effect=error,
+                               return_value=[dict(deviceId="peer", busy=busy)]) as directory, \
+                mock.patch.object(app.threading, "Thread") as thread:
+            self.timers.pop(0)()
+            thread.return_value.start.assert_called_once_with()
+            thread.call_args.kwargs["target"]()
+            directory.assert_called_once_with(self.ui.relay_options)
+
+    def test_manual_close_waits_for_transport_and_older_directory_then_updates_only_status(self):
+        ui = self.ui
+        ui.relay_refreshing = True
+        with mock.patch.object(app.threading, "Thread"):
+            ui.disconnect_viewer()
+        self.assertFalse(self.timers)
+        ui.events.put(("viewer_closed", 7))
+        ui._poll_events()
+        with mock.patch.object(app.threading, "Thread") as thread:
+            self.timers.pop(0)()
+            thread.assert_not_called()
+        ui.relay_refreshing = False
+        self.run_refresh()
+        ui._poll_events()
+        self.assertFalse(ui.relay_devices["peer"]["busy"])
+        self.assertEqual([mock.call.set("peer", "status", "在线 · SSH")], ui.relay_list.mock_calls)
+        ui.relay_status.config.assert_not_called()
+        ui._close_viewer_window.assert_called_once_with()
+
+    def test_terminal_close_preserves_another_viewers_busy_state(self):
+        self.ui.events.put(("viewer_closed", 7))
+        self.ui._poll_events()
+        self.run_refresh(busy=True)
+        self.ui._poll_events()
+        self.assertTrue(self.ui.relay_devices["peer"]["busy"])
+        self.ui.relay_list.set.assert_not_called()
+
+    def test_direct_session_idle_row_and_changed_server_need_no_read(self):
+        ui = self.ui
+        ui.viewer_relay_options = None
+        ui._refresh_closed_relay_viewer()
+        ui.viewer_relay_options = replace(ui.relay_options, device_id="peer", port=443)
+        ui._refresh_closed_relay_viewer()
+        ui.viewer_relay_options = replace(ui.relay_options, device_id="peer")
+        ui.relay_devices["peer"]["busy"] = False
+        ui._refresh_closed_relay_viewer()
+        self.assertFalse(self.timers)
+
+    def test_late_manual_close_cannot_consume_new_viewer_route(self):
+        ui = self.ui
+        with mock.patch.object(app.threading, "Thread"):
+            ui.disconnect_viewer()
+        ui.viewer_generation += 1
+        ui.viewer = mock.Mock()
+        new_route = ui.viewer_relay_options = replace(ui.relay_options, device_id="next")
+        ui.events.put(("viewer_closed", 7))
+        ui._poll_events()
+        self.assertIs(ui.viewer_relay_options, new_route)
+        self.assertFalse(self.timers)
+        ui._close_viewer_window.assert_called_once_with()
+
+    def test_reconnect_waits_until_cancel_and_failed_refresh_preserves_directory(self):
+        ui = self.ui
+        ui.viewer_reconnect_policy.mark_device_info()
+        ui.root.after.side_effect = None
+        ui.root.after.return_value = "retry"
+        ui.events.put(("viewer_closed", 7))
+        ui._poll_events()
+        self.assertEqual("retry", ui.viewer_reconnect_after_id)
+        self.assertIsNotNone(ui.viewer_relay_options)
+        ui.root.after.side_effect = lambda _, callback: self.timers.append(callback)
+        ui.disconnect_viewer()
+        self.run_refresh(error=TimeoutError())
+        self.assertTrue(ui.relay_devices["peer"]["busy"])
+        ui.relay_list.delete.assert_not_called()
+
+    def test_new_viewer_or_directory_supersedes_pending_status(self):
+        for attribute in ("viewer_generation", "relay_refresh_generation"):
+            with self.subTest(attribute=attribute):
+                ui = self.ui
+                ui.viewer_relay_options = replace(ui.relay_options, device_id="peer")
+                ui._refresh_closed_relay_viewer()
+                self.run_refresh()
+                setattr(ui, attribute, getattr(ui, attribute) + 1)
+                ui._poll_events()
+                self.assertTrue(ui.relay_devices["peer"]["busy"])
+                ui.relay_list.set.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("REMOTEDESK_RUN_TK_TESTS") == "1", "requires owned Xvfb")

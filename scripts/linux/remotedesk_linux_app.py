@@ -5903,6 +5903,7 @@ class RemoteDeskLinuxApp:
         self.relay_host = None
         self.relay_options = None
         self.viewer_relay_options = None
+        self._closing_relay_viewer = None
         self.relay_refresh_generation = 0
         self.relay_refreshing = False
         self.relay_setup_generation = 0
@@ -6566,21 +6567,23 @@ class RemoteDeskLinuxApp:
             self._update_relay_form()
             self.relay_status.config(text=f"服务器已登录，当前 {len(result)} 台在线；root 密码未保存，下次自动连接。")
 
+    def _relay_device_status(self, device):
+        local = device["deviceId"] == self.relay_device_id
+        services = device.get("services", ["desktop"])
+        ssh = device.get("sshTunneling") is True and "ssh" in services
+        if "desktop" not in services:
+            return "仅 SSH" if ssh else "无可用服务"
+        if local:
+            return "本机 · SSH" if ssh else "本机（不可自连）"
+        return ("使用中（可接管）" if device["busy"] else "在线") + (" · SSH" if ssh else "")
+
     def _show_relay_directory(self, devices):
         selected = self.relay_list.selection()
         self.relay_list.delete(*self.relay_list.get_children())
         self.relay_devices = {device["deviceId"]: device for device in devices}
         for device in devices:
-            local = device["deviceId"] == self.relay_device_id
-            services = device.get("services", ["desktop"])
-            ssh = device.get("sshTunneling") is True and "ssh" in services
-            status = ("本机（不可自连）" if local else "使用中（可接管）" if device["busy"] else "在线")
-            if "desktop" not in services:
-                status = "仅 SSH" if ssh else "无可用服务"
-            elif ssh:
-                status = "本机 · SSH" if local else status + " · SSH"
             self.relay_list.insert("", tk.END, iid=device["deviceId"], text=device["machineName"],
-                values=(device["platform"], status, relay.direct_address_display(device)))
+                values=(device["platform"], self._relay_device_status(device), relay.direct_address_display(device)))
         if selected and selected[0] in self.relay_devices: self.relay_list.selection_set(selected[0])
         self._update_relay_device_actions()
 
@@ -7140,6 +7143,42 @@ class RemoteDeskLinuxApp:
             messagebox.showerror("SSH 别名未移除", str(error), parent=self.root)
             return
         self.relay_status.config(text=f"已移除受管 SSH 别名 {alias}；用户原配置、设备密钥和主机身份记录保留。")
+
+    def _refresh_closed_relay_viewer(self):
+        route = getattr(self, "viewer_relay_options", None)
+        self.viewer_relay_options = None
+        if route is None or self.closing or self.relay_options is None:
+            return
+        options = self.relay_options
+        if replace(options, device_id=route.device_id, publish=route.publish) != route:
+            return
+        viewer_generation, directory_generation = self.viewer_generation, self.relay_refresh_generation
+        device_id, events = route.device_id, self.events
+        if not self.relay_refreshing and not self.relay_devices.get(device_id, {}).get("busy"):
+            return
+
+        def work():
+            try:
+                devices = relay.list_devices(options)
+            except Exception:
+                return  # A background failure must not clear the user's directory.
+            target = next((item for item in devices if item["deviceId"] == device_id), None)
+            if target is not None:
+                put_ui_event(events, "relay_viewer_status",
+                             (viewer_generation, directory_generation, device_id, target["busy"]))
+
+        def refresh():
+            if (self.closing or self.viewer_generation != viewer_generation or self.relay_options != options
+                    or self.relay_refresh_generation != directory_generation or self.relay_setup_busy):
+                return
+            # A directory read started before disconnect can still report busy.
+            if self.relay_refreshing:
+                self.root.after(400, refresh)
+            elif self.relay_devices.get(device_id, {}).get("busy"):
+                threading.Thread(target=work, name="RemoteDeskRelayViewerStatus", daemon=True).start()
+
+        # Let the relay finish removing the tunnel before reading its status.
+        self.root.after(400, refresh)
 
     def _refresh_relay(self):
         if self.relay_setup_busy or getattr(self, 'relay_renaming', False):
@@ -8388,6 +8427,8 @@ class RemoteDeskLinuxApp:
         self._cancel_viewer_file_preview()
         viewer = self.viewer
         released_inputs = self._release_pressed_viewer_keys(flush=False)
+        if viewer is not None and getattr(self, "viewer_relay_options", None) is not None and not self.closing:
+            self._closing_relay_viewer = self.viewer_generation
         # Fence queued events and scheduled callbacks before asynchronous
         # teardown.  A slow decoder/socket close must never stall Tk's thread.
         self.viewer_generation += 1
@@ -8401,6 +8442,8 @@ class RemoteDeskLinuxApp:
                 name="RemoteDeskViewerClose",
                 daemon=True,
             ).start()
+        else:
+            self._refresh_closed_relay_viewer()  # Cancelled during reconnect backoff.
         self._close_viewer_window()
         self._set_viewer_status("已断开。")
         self.connect_button.config(state=tk.NORMAL)
@@ -10138,6 +10181,14 @@ class RemoteDeskLinuxApp:
                 self._show_relay_addresses(options, target)
             elif event == "relay_rename":
                 self._complete_relay_rename(value)
+            elif event == "relay_viewer_status":
+                generation, directory_generation, device_id, busy = value
+                if generation != self.viewer_generation or directory_generation != self.relay_refresh_generation:
+                    continue
+                device = self.relay_devices.get(device_id)
+                if device is not None and device["busy"] != busy:
+                    device["busy"] = busy
+                    self.relay_list.set(device_id, "status", self._relay_device_status(device))
             elif event == "relay_directory":
                 generation, options, devices, error = value
                 if generation != self.relay_refresh_generation:
@@ -10298,6 +10349,13 @@ class RemoteDeskLinuxApp:
                         and preview.viewer is self.viewer):
                     latest_file_preview = preview
             elif event == "viewer_closed":
+                # Manual close retired this generation before the transport shut down.
+                # Only use its final notification to refresh the matching relay row.
+                if value is not None and value == getattr(self, "_closing_relay_viewer", None):
+                    self._closing_relay_viewer = None
+                    if self.viewer_generation == value + 1:
+                        self._refresh_closed_relay_viewer()
+                    continue
                 if value != self.viewer_generation:
                     continue
                 self._cancel_viewer_stability_timer()
@@ -10336,6 +10394,7 @@ class RemoteDeskLinuxApp:
                 else:
                     self.viewer_reconnect_policy.cancel()
                     self.viewer_reconnect_target = None
+                    self._refresh_closed_relay_viewer()
                     self._close_viewer_window()
                     self.connect_button.config(state=tk.NORMAL)
                     self.disconnect_button.config(state=tk.DISABLED, text="断开当前连接")

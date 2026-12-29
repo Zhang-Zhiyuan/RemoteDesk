@@ -479,6 +479,7 @@ public final class RemoteDeskViewerActivity extends Activity {
             getString(R.string.account_package_title), "断开连接…" };
         new android.app.AlertDialog.Builder(this).setTitle("远控工具")
             .setItems(choices, (dialog, which) -> {
+                if (sessionEnded || isFinishing() || isDestroyed()) return;
                 if (which == 0) setViewerFullscreen(true);
                 else if (which == 1) showOrientationOptions();
                 else if (which == 2) new android.app.AlertDialog.Builder(this).setTitle("手机远控手势")
@@ -722,7 +723,7 @@ public final class RemoteDeskViewerActivity extends Activity {
         progress.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
             batch.cancel();
             progress.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
-            progress.setMessage(batch.cancellationStatus() + "\n\n" + batch.summary());
+            progress.setMessage(batch.summary());
         });
         try {
             owner.fileExecutor.execute(() -> {
@@ -798,9 +799,14 @@ public final class RemoteDeskViewerActivity extends Activity {
     }
 
     private void showClipboardMenu() {
+        ViewerConnectionOwner owner = connectionOwner;
+        if (!isCurrentConnectionOwner(owner)) { toast("请先连接远端电脑"); return; }
         new android.app.AlertDialog.Builder(this).setTitle("文字剪贴板")
             .setItems(new String[] { "发送手机剪贴板到远端", "取回远端文字到手机", "粘贴手机文字到远端输入框" },
-                (dialog, which) -> requestClipboard(which == 1, which == 2, false)).show();
+                (dialog, which) -> {
+                    if (!isCurrentConnectionOwner(owner)) { toast("远端连接已更换，请重新选择"); return; }
+                    requestClipboard(owner, which == 1, which == 2, false, null);
+                }).show();
     }
 
     private void showDeveloperLogin() {
@@ -818,10 +824,6 @@ public final class RemoteDeskViewerActivity extends Activity {
             (capabilities & RemoteDeskProtocol.CAPABILITY_FILE_RECEIVE) != 0 ? () -> {
                 if (isCurrentConnectionOwner(owner)) pickTransferFile(true);
             } : null);
-    }
-
-    private boolean requestClipboard(boolean read, boolean paste, boolean afterCopy) {
-        return requestClipboard(connectionOwner, read, paste, afterCopy, null);
     }
 
     private boolean requestClipboard(ViewerConnectionOwner owner, boolean read, boolean paste, boolean afterCopy, String explicitText) {
@@ -1088,7 +1090,19 @@ public final class RemoteDeskViewerActivity extends Activity {
     private void confirmDisconnect() {
         releaseViewerGesture();
         new android.app.AlertDialog.Builder(this).setTitle("断开并返回设备列表？")
-            .setNegativeButton("留在远控", null).setPositiveButton("断开", (dialog, which) -> finish()).show();
+            .setNegativeButton("留在远控", null).setPositiveButton("断开", (dialog, which) -> leaveViewer()).show();
+    }
+
+    private void leaveViewer() {
+        if (isFinishing() || isDestroyed()) return;
+        // MainActivity can resume and fetch the relay directory before onDestroy.
+        // Start cancellation now, but keep the TLS shutdown off the UI thread.
+        running.set(false);
+        closeSocketFromUi();
+        if (relayOptions != null) {
+            setResult(RESULT_OK, new android.content.Intent().putExtra(EXTRA_RELAY_DEVICE_ID, relayOptions.deviceId));
+        }
+        finish();
     }
 
     private void toast(String message) { android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show(); }
@@ -1233,7 +1247,7 @@ public final class RemoteDeskViewerActivity extends Activity {
     public void onBackPressed() { handleViewerBack(); }
 
     private void handleViewerBack() {
-        if (sessionEnded) finish();
+        if (sessionEnded) leaveViewer();
         else if (chrome.keyboardOpen) setKeyboardOpen(false);
         else if (chrome.mouseOpen) chrome.setMouseOpen(false);
         else if (viewerFullscreen) setViewerFullscreen(false);
@@ -2732,7 +2746,7 @@ public final class RemoteDeskViewerActivity extends Activity {
             Button back = new Button(this);
             back.setText("返回设备列表");
             AndroidUiTheme.styleButton(this, back, AndroidUiTheme.ButtonRole.PRIMARY);
-            back.setOnClickListener(v -> finish());
+            back.setOnClickListener(v -> leaveViewer());
             LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(-2, -2);
             action.topMargin = dp(16);
             body.addView(back, action);

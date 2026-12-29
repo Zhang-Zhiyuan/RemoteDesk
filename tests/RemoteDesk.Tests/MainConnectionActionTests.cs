@@ -76,6 +76,65 @@ public sealed class MainConnectionActionTests
     });
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void ManualDisconnectRetainsRouteUntilStatusIsUpdated(bool relay, bool lastScreen) => OnSta(() =>
+    {
+        using var ui = new Preview();
+        SetPendingRoute(ui.Form, relay);
+        var label = Get<Label>(ui.Form, "_relayStatusLabel");
+        label.Text = relay ? "中继已连接" : "本机已上线";
+        var client = Get<RemoteViewerClient>(ui.Form, "_viewerClient");
+        long? generation = lastScreen ? client.InputConnectionGeneration : null;
+        Pump((Task)Call(ui.Form, "DisconnectViewerByUserAsync", generation)!);
+        Call(ui.Form, "ApplyViewerConnectedChanged", false);
+        Assert.Null(Field("_pendingViewerConnection").GetValue(ui.Form));
+        Assert.Equal(relay ? "中继连接已断开。" : "本机已上线", label.Text);
+        Assert.False(Get<bool>(ui.Form, "_relayRefreshInProgress"));
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LateDisconnectCannotOverwriteANewerMessageOrAttempt(bool newAttempt) => OnSta(() =>
+    {
+        using var ui = new Preview();
+        SetPendingRoute(ui.Form, true);
+        var client = Get<RemoteViewerClient>(ui.Form, "_viewerClient");
+        var gate = (SemaphoreSlim)typeof(RemoteViewerClient)
+            .GetField("_disconnectLock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(client)!;
+        Assert.True(gate.Wait(0));
+        Task disconnect;
+        var label = Get<Label>(ui.Form, "_relayStatusLabel");
+        string newerStatus;
+        try
+        {
+            disconnect = (Task)Call(ui.Form, "DisconnectViewerByUserAsync", new object?[] { null })!;
+            Assert.False(disconnect.IsCompleted);
+            if (newAttempt)
+            {
+                var attempt = (CancellationTokenSource)Call(ui.Form, "BeginViewerConnectionAction", false)!;
+                Call(ui.Form, "EndViewerConnectionAction", attempt);
+            }
+            else Call(ui.Form, "SetRelayStatus", "SSH 终端已打开", Color.Black);
+            newerStatus = label.Text;
+        }
+        finally { gate.Release(); }
+        Pump(disconnect);
+        Assert.Equal(newerStatus, label.Text);
+    });
+
+    private static void SetPendingRoute(MainForm form, bool relay)
+    {
+        var route = relay ? new RelayConnectionOptions("relay.invalid", 443, "", "", Guid.NewGuid().ToString()) : null;
+        var snapshot = new ViewerConnectionSnapshot("fixture.invalid", 443, "", ViewerVideoMode.Automatic, route);
+        FieldInfo pending = Field("_pendingViewerConnection");
+        pending.SetValue(form, Activator.CreateInstance(pending.FieldType, snapshot));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void ManualCancelStopsAnActualUnresponsiveHandshakeAndClosesItsSocket(bool authenticated) => OnSta(() =>

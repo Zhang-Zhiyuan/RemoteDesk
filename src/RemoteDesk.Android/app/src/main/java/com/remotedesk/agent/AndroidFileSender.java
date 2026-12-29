@@ -15,16 +15,26 @@ import java.util.function.Consumer;
 final class AndroidFileSender {
     static final long MAX_BYTES = 1024L * 1024 * 1024;
     interface Writer { void write(byte[] payload) throws Exception; }
+    enum Failure { OTHER, CANCELLED, UNCONFIRMED }
     final String transferId = UUID.randomUUID().toString().replace("-", "");
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final AtomicBoolean cancelBeforeStart = new AtomicBoolean();
     private final CountDownLatch receipt = new CountDownLatch(1);
     private volatile boolean accepted;
     private volatile String receiptMessage = "";
+    private volatile boolean completionSent;
+    private Failure failure = Failure.OTHER;
     long receiptTimeoutMillis = 120_000L;
 
     void cancel() { cancelled.set(true); }
     void cancelBeforeStart() { cancelBeforeStart.set(true); }
+    boolean completionSent() { return completionSent; }
+    Failure failure() { return failure; }
+
+    private InterruptedIOException cancellation(String message) {
+        failure = Failure.CANCELLED;
+        return new InterruptedIOException(message);
+    }
 
     Writer withCancellationFence(Object writeLock, Writer delegate) {
         return payload -> {
@@ -33,10 +43,10 @@ final class AndroidFileSender {
                 // a frame already being written; only the cleanup Cancel frame
                 // is allowed through after cancellation.
                 if (payload.length > 0 && (payload[0] & 255) == RemoteDeskProtocol.CONTROL_FILE_TRANSFER_START && cancelBeforeStart.get())
-                    throw new InterruptedIOException("文件尚未开始，已取消");
+                    throw cancellation("文件尚未开始，已取消");
                 if ((cancelled.get() || Thread.currentThread().isInterrupted()) &&
                     (payload.length == 0 || (payload[0] & 255) != RemoteDeskProtocol.CONTROL_FILE_TRANSFER_CANCEL))
-                    throw new InterruptedIOException("已取消文件传输");
+                    throw cancellation("已取消文件传输");
                 delegate.write(payload);
             }
         };
@@ -51,9 +61,9 @@ final class AndroidFileSender {
     }
 
     private void check(BooleanSupplier current) throws IOException {
-        if (cancelled.get() || Thread.currentThread().isInterrupted()) throw new InterruptedIOException("已取消文件传输");
-        if (!current.getAsBoolean()) throw new IOException("连接已结束，文件传输已停止");
         if (receipt.getCount() == 0 && !accepted) throw new IOException(receiptMessage);
+        if (cancelled.get() || Thread.currentThread().isInterrupted()) throw cancellation("已取消文件传输");
+        if (!current.getAsBoolean()) throw new IOException("连接已结束，文件传输已停止");
     }
 
     String send(InputStream input, String name, long length, int capabilities, Writer writer,
@@ -85,18 +95,28 @@ final class AndroidFileSender {
                 writer.write(RemoteDeskTransport.encodeFileTransferChecksum(transferId, hex(hash.digest())));
             check(current);
             writer.write(RemoteDeskTransport.encodeFileTransferComplete(transferId));
+            // COMPLETE hands the file to the receiver for publication. A later
+            // cancellation can stop waiting, but cannot undo that handoff.
+            completionSent = true;
             if ((capabilities & RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_RECEIPT) == 0)
                 return "数据已发送；对方是旧版，请检查远端接收目录确认是否保存。";
             progress.accept("数据已发送，正在等待远端保存确认…");
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(receiptTimeoutMillis);
+            String reason = null;
             while (!receipt.await(100, TimeUnit.MILLISECONDS)) {
-                check(current);
-                if (System.nanoTime() >= deadline) throw new IOException("等待保存确认超时，文件可能已保存，请检查远端接收目录后再重试");
+                if (cancelled.get()) reason = "已停止等待保存确认";
+                else if (!current.getAsBoolean()) reason = "连接已结束";
+                else if (System.nanoTime() >= deadline) reason = "等待保存确认超时";
+                if (reason != null) break;
             }
-            check(current);
+            if (receipt.getCount() != 0) {
+                failure = Failure.UNCONFIRMED;
+                throw new IOException(reason + "，文件可能已保存，请检查远端接收目录后再重试");
+            }
+            if (!accepted) throw new IOException(receiptMessage);
             return receiptMessage.isEmpty() ? "远端已确认保存文件" : receiptMessage;
         } catch (Exception failure) {
-            if (started && current.getAsBoolean() && (capabilities & RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_CANCEL) != 0) {
+            if (started && !completionSent && current.getAsBoolean() && (capabilities & RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_CANCEL) != 0) {
                 try { writer.write(RemoteDeskTransport.encodeFileTransferCancel(transferId, "手机发送端取消或传输失败")); }
                 catch (Exception ignored) { }
             }

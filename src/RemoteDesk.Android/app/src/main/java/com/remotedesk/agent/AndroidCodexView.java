@@ -33,6 +33,8 @@ import org.json.JSONTokener;
 final class AndroidCodexView {
     static final int IMAGE_REQUEST = 7102;
     private ValueCallback<Uri[]> imageSelection;
+    private AlertDialog confirmation;
+    private volatile JsResult confirmationResult;
     private static final String ORIGIN = "https://codex.remotedesk.invalid/";
     final WebView web;
     private final Activity activity;
@@ -132,10 +134,14 @@ final class AndroidCodexView {
                 return true;
             }
             @Override public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
-                if (closed || !url.equals(ORIGIN + "index.html")) { result.cancel(); return true; }
-                new AlertDialog.Builder(activity).setTitle("远端 Codex").setMessage(message)
-                    .setPositiveButton("确认", (d,w) -> result.confirm()).setNegativeButton("取消", (d,w) -> result.cancel())
-                    .setOnCancelListener(d -> result.cancel()).show();
+                if (closed || confirmation != null || activity.isFinishing() || activity.isDestroyed() ||
+                        !(ORIGIN + "index.html").equals(url)) { result.cancel(); return true; }
+                confirmationResult = result;
+                confirmation = new AlertDialog.Builder(activity).setTitle("远端 Codex").setMessage(message)
+                    .setPositiveButton("确认", (d,w) -> finishConfirmation(d, true))
+                    .setNegativeButton("取消", null)
+                    .setOnDismissListener(d -> finishConfirmation(d, false)).create();
+                confirmation.show();
                 return true;
             }
         });
@@ -145,6 +151,24 @@ final class AndroidCodexView {
 
     private static boolean isTrustedPage(WebView view) {
         return (ORIGIN + "index.html").equals(view.getUrl());
+    }
+
+    // A JavaScript confirm suspends the renderer, including codexOutput and its ACK.
+    boolean waitingForConfirmation() { return confirmationResult != null; }
+
+    private void finishConfirmation(android.content.DialogInterface dialog, boolean accepted) {
+        if (dialog != confirmation || confirmationResult == null) return;
+        JsResult result = confirmationResult;
+        confirmation = null;
+        confirmationResult = null;
+        if (accepted) result.confirm(); else result.cancel();
+    }
+
+    private void cancelConfirmation() {
+        AlertDialog dialog = confirmation;
+        if (dialog == null) return;
+        finishConfirmation(dialog, false);
+        dialog.dismiss();
     }
 
     void finishImageSelection(Intent data) {
@@ -184,12 +208,14 @@ final class AndroidCodexView {
 
     void reconnecting(int attempt, int limit) {
         resetLink();
+        cancelConfirmation();
         if (!closed && pageReady)
             web.evaluateJavascript("codexReconnecting(" + attempt + "," + limit + ")", null);
     }
 
     void offline(String reason) {
         resetLink();
+        cancelConfirmation();
         if (!closed && pageReady)
             web.evaluateJavascript("codexClosed(" + JSONObject.quote(reason) + ")", null);
     }
@@ -323,6 +349,7 @@ final class AndroidCodexView {
     void destroy() {
         closed = true;
         resetLink();
+        cancelConfirmation();
         finishImageSelection(null);
         web.removeJavascriptInterface("RemoteCodex");
         if (web.getParent() instanceof android.view.ViewGroup parent) parent.removeView(web);

@@ -676,6 +676,7 @@ public final class AndroidSshTerminalActivity extends Activity {
                                 byte[] secret, byte[] privateKey, String expectedFingerprint, PairStep step,
                                 AndroidConnectionHistory.Node update) {
         final int sessionGeneration = ++inputGeneration;
+        final AndroidCodexView panel = asCodex ? codexView : null;
         final AndroidRelay.Options relay = target;
         final String parent = getIntent().getStringExtra("parentDeviceId");
         final AndroidSshConnection[] owner = new AndroidSshConnection[1];
@@ -787,13 +788,12 @@ public final class AndroidSshTerminalActivity extends Activity {
                         displayPendingOutput();
                     }
                 });
-                long visibleWait = 0;
-                while (!wait.await(100, TimeUnit.MILLISECONDS) && current()) {
-                    // Background WebViews may stop running JavaScript. Keep one
-                    // bounded chunk under backpressure, not an unbounded log or
-                    // a false 10-second disconnect. SSH keepalives run separately.
-                    visibleWait = foreground ? visibleWait + 100 : 0;
-                    if (visibleWait >= 10000) throw new IOException("终端显示未响应，SSH 已断开。");
+                AndroidSshOutputTimeout timeout = new AndroidSshOutputTimeout();
+                while (!wait.await(AndroidSshOutputTimeout.POLL_MS, TimeUnit.MILLISECONDS) && current()) {
+                    // Keep this one chunk until JavaScript can parse it. The UI may
+                    // be in the background or waiting for a native confirm dialog.
+                    if (timeout.timedOut(foreground, panel != null && panel.waitingForConfirmation()))
+                        throw new IOException("终端显示未响应，SSH 已断开。");
                 }
                 ui.post(() -> { if (current() && outputWait == wait) pendingOutput = null; });
             }

@@ -50,9 +50,38 @@ public class AndroidFileSenderTest {
                     }, () -> !scenario.equals("disconnect"), ignored -> {});
                 fail(scenario);
             } catch (IOException expected) {
-                if (!scenario.equals("disconnect")) assertTrue(scenario, sent.contains(RemoteDeskProtocol.CONTROL_FILE_TRANSFER_CANCEL));
+                assertEquals(scenario, !scenario.equals("disconnect") && !scenario.equals("timeout"),
+                    sent.contains(RemoteDeskProtocol.CONTROL_FILE_TRANSFER_CANCEL));
+                if (scenario.equals("timeout")) assertEquals(AndroidFileSender.Failure.UNCONFIRMED, sender.failure());
                 if (scenario.equals("short") || scenario.equals("grown")) assertFalse(sent.contains(RemoteDeskProtocol.CONTROL_FILE_TRANSFER_COMPLETE));
             }
+        }
+    }
+
+    @Test public void receiptAfterCompleteWinsOverConcurrentCancelForSuccessAndRejection() throws Exception {
+        for (boolean saved : new boolean[] { true, false }) {
+            AndroidFileSender sender = new AndroidFileSender();
+            List<Integer> writes = new ArrayList<>();
+            String receipt = saved ? "已保存" : "磁盘已满";
+            try {
+                String result = sender.send(new ByteArrayInputStream(new byte[0]), "test.bin", 0, CAPS,
+                    sender.withCancellationFence(new Object(), payload -> {
+                        int kind = payload[0] & 255;
+                        writes.add(kind);
+                        if (kind == RemoteDeskProtocol.CONTROL_FILE_TRANSFER_COMPLETE) {
+                            sender.receive(RemoteDeskTransport.decodeControl(
+                                RemoteDeskTransport.encodeFileTransferReceipt(sender.transferId, saved, receipt)));
+                            sender.cancel();
+                        }
+                    }), () -> true, ignored -> {});
+                assertTrue(saved);
+                assertEquals(receipt, result);
+            } catch (IOException rejection) {
+                assertFalse(saved);
+                assertEquals(receipt, rejection.getMessage());
+                assertEquals(AndroidFileSender.Failure.OTHER, sender.failure());
+            }
+            assertFalse(writes.contains(RemoteDeskProtocol.CONTROL_FILE_TRANSFER_CANCEL));
         }
     }
 

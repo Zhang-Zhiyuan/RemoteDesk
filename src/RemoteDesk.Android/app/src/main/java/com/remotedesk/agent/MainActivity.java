@@ -59,6 +59,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_MEDIA_PROJECTION = 1001;
     private static final int REQUEST_HOST_NOTIFICATIONS = 1002;
     private static final int REQUEST_DISCOVERY_NOTIFICATIONS = 1003;
+    private static final int REQUEST_RELAY_VIEWER = 1004;
     private static final String PREF_RELAY_PAGE = "devices.show_relay";
     private static final Object DISCOVERY_PREVIEW_LOCK = new Object();
     private static final String STATE_VIEWER_ADDRESS = "main.viewer_address";
@@ -929,10 +930,10 @@ public final class MainActivity extends Activity {
     private void launchRelayViewer(AndroidRelay.Options target, String password) {
         try {
             AndroidPasswordStore.saveViewer(this, password);
-            startActivity(new Intent(this, RemoteDeskViewerActivity.class)
+            startActivityForResult(new Intent(this, RemoteDeskViewerActivity.class)
                 .putExtra(RemoteDeskViewerActivity.EXTRA_HOST, target.serverAddress)
                 .putExtra(RemoteDeskViewerActivity.EXTRA_PORT, target.port)
-                .putExtra(RemoteDeskViewerActivity.EXTRA_RELAY_DEVICE_ID, target.deviceId));
+                .putExtra(RemoteDeskViewerActivity.EXTRA_RELAY_DEVICE_ID, target.deviceId), REQUEST_RELAY_VIEWER);
         } catch (Exception ex) { updateStatusPanel("中转连接未启动，请检查设备密钥保存状态。"); }
     }
 
@@ -982,7 +983,8 @@ public final class MainActivity extends Activity {
         if (replacement != null) intent.putExtra(RemoteDeskViewerActivity.EXTRA_HISTORY_REDIRECT, true)
             .putExtra(RemoteDeskViewerActivity.EXTRA_HOST, replacement.host)
             .putExtra(RemoteDeskViewerActivity.EXTRA_PORT, replacement.port);
-        startActivity(intent);
+        if (node.relay()) startActivityForResult(intent, REQUEST_RELAY_VIEWER);
+        else startActivity(intent);
     }
 
     private void confirmHistoryAddress(AndroidConnectionHistory.Node node, AndroidLanDevice device) {
@@ -1279,6 +1281,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_RELAY_VIEWER && resultCode == RESULT_OK && data != null) {
+            relayPanel.viewerClosed(data.getStringExtra(RemoteDeskViewerActivity.EXTRA_RELAY_DEVICE_ID));
+            return;
+        }
         if (requestCode != REQUEST_MEDIA_PROJECTION) {
             return;
         }

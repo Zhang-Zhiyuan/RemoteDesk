@@ -47,8 +47,8 @@ android {
         minSdk 26
         targetSdk 36
         buildConfigField "boolean", "ALLOW_LOOPBACK_FIXTURES", "false"
-        versionCode 121
-        versionName "1.0.118"
+        versionCode 122
+        versionName "1.0.119"
     }
 
     compileOptions {

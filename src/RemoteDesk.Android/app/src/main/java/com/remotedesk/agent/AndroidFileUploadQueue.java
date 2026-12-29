@@ -65,16 +65,19 @@ final class AndroidFileUploadQueue<T> {
     synchronized void progress(Entry<T> entry, String detail) { entry.detail = detail; }
 
     synchronized void finish(Entry<T> entry, boolean success, boolean receipt, String detail) {
-        entry.state = success ? (receipt ? State.SAVED : State.SENT_UNCONFIRMED) :
-            (cancelled ? State.CANCELLED : State.FAILED);
-        entry.detail = entry.state == State.CANCELLED ? detail + "；若数据已发送，请检查远端是否已保存" : detail;
+        // Cancelling the batch does not determine the outcome of the active file.
+        if (success) entry.state = receipt ? State.SAVED : State.SENT_UNCONFIRMED;
+        else if (sender.failure() == AndroidFileSender.Failure.UNCONFIRMED) entry.state = State.SENT_UNCONFIRMED;
+        else if (sender.failure() == AndroidFileSender.Failure.CANCELLED) entry.state = State.CANCELLED;
+        else entry.state = State.FAILED;
+        entry.detail = detail;
         sender = null;
     }
 
     synchronized void cancel() {
         cancelled = true;
         if (sender != null) {
-            if (activeCancellationSupported) sender.cancel();
+            if (activeCancellationSupported || sender.completionSent()) sender.cancel();
             else sender.cancelBeforeStart();
         }
         for (Entry<T> entry : entries) if (entry.state == State.WAITING) {
@@ -85,15 +88,24 @@ final class AndroidFileUploadQueue<T> {
     synchronized boolean cancelled() { return cancelled; }
 
     synchronized String cancellationStatus() {
+        if (sender != null && sender.completionSent())
+            return "当前文件已发送，无法撤回。未开始的文件已取消。";
         return sender != null && !activeCancellationSupported
             ? "已取消未开始的文件；远端不支持中止，当前文件将继续完成发送与保存确认。"
             : "正在取消当前文件和剩余队列…";
     }
 
     synchronized String resultTitle() {
-        if (cancelled) return "文件任务已取消";
-        for (Entry<T> entry : entries) if (entry.state == State.FAILED) return "文件传输有失败项";
-        for (Entry<T> entry : entries) if (entry.state == State.SENT_UNCONFIRMED) return "已发送，请核实保存位置";
+        int stopped = 0;
+        boolean unconfirmed = false;
+        for (Entry<T> entry : entries) {
+            if (entry.state == State.FAILED) return "文件传输有失败项";
+            if (entry.state == State.SENT_UNCONFIRMED) unconfirmed = true;
+            if (entry.state == State.CANCELLED) stopped++;
+        }
+        if (unconfirmed) return "已发送，请核实保存位置";
+        if (stopped == entries.size()) return "文件任务已取消";
+        if (stopped > 0) return "部分文件已取消";
         return "文件传输结果";
     }
 
@@ -114,7 +126,7 @@ final class AndroidFileUploadQueue<T> {
 
     synchronized String summary() {
         StringBuilder text = new StringBuilder(statusLine());
-        if (cancelled && sender != null && !activeCancellationSupported)
+        if (cancelled && sender != null)
             text.append("\n").append(cancellationStatus());
         for (int i = 0; i < entries.size(); i++) {
             Entry<T> entry = entries.get(i);

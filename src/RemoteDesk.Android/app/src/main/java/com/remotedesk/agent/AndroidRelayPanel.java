@@ -55,10 +55,9 @@ final class AndroidRelayPanel extends LinearLayout {
     private static final String FLEET_HINT = "每 5 秒刷新。设备空闲后按本机设置安装，安卓可能需要确认。";
     private boolean fleetReadFailed;
     private volatile int epoch;
-    private long lastRefresh;
+    private final AndroidRelayRefreshSchedule refreshSchedule = new AndroidRelayRefreshSchedule();
     private List<AndroidRelay.Device> displayedDevices = java.util.Collections.emptyList();
     private AndroidRelay.Options displayedOptions;
-    private int displayedEpoch = -1;
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             if (!active || closed) return;
@@ -67,8 +66,8 @@ final class AndroidRelayPanel extends LinearLayout {
             if (!hostText.contentEquals(hostStatus.getText())) hostStatus.setText(hostText);
             refreshUpdateUi();
             AndroidFleetUpdate.showForegroundAction(getContext(), saved);
-            if (content.getVisibility() == VISIBLE && System.currentTimeMillis() - lastRefresh >
-                (fleetDialog != null ? 5000 : 15000)) refresh();
+            if (content.getVisibility() == VISIBLE &&
+                    refreshSchedule.due(android.os.SystemClock.elapsedRealtime(), fleetDialog != null)) refresh();
             ui.postDelayed(this, 1000);
         }
     };
@@ -284,7 +283,7 @@ final class AndroidRelayPanel extends LinearLayout {
         fleetDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
             if (fleetDialog != dialog) return;
-            if (fleetNotification != null) fleetNotification.close();
+            AndroidRelay.closeAsync(fleetNotification, work -> AndroidRelay.thread("FleetClose", work).start());
             fleetNotification = null;
             fleetDialog = null;
             fleetNote = fleetDevices = null;
@@ -352,6 +351,8 @@ final class AndroidRelayPanel extends LinearLayout {
                 options -> AndroidRelaySettings.save(getContext(), options));
             saved = next;
             epoch++; closePendingOperation();
+            if (displayedOptions == previous) showDevices(next, displayedDevices);
+            refreshSchedule.reset();
             panelStatus.beginSetup();
             applyHostSettings();
             setStatus(enabled ? "已允许本机上线；被控端开启后自动发布。" : "已停止本机中继发布，仍可连接其他设备。");
@@ -525,7 +526,7 @@ final class AndroidRelayPanel extends LinearLayout {
                         server.setText(options.serverAddress);
                         sshPort.setText(String.format(java.util.Locale.ROOT, "%d", options.sshPort));
                         adminUser.setText(options.adminUsername);
-                        devices.removeAllViews();
+                        clearDevices();
                         setSetupBusy(false);
                         updateServerUi();
                         try { applyHostSettings(); }
@@ -550,7 +551,7 @@ final class AndroidRelayPanel extends LinearLayout {
         try {
             cancelSetup();
             AndroidRelaySettings.save(getContext(), null);
-            saved = null; epoch++; devices.removeAllViews();
+            saved = null; epoch++; clearDevices();
             adminPassword.setText(""); server.setText("");
             sshPort.setText(R.string.relay_default_ssh_port); adminUser.setText(R.string.relay_default_admin);
             closePendingOperation();
@@ -583,7 +584,7 @@ final class AndroidRelayPanel extends LinearLayout {
 
     private void refresh() {
         if (!active || closed || busy || setupBusy || nameDialogOpen || deviceMenu != null || saved == null) return;
-        lastRefresh = System.currentTimeMillis();
+        refreshSchedule.started(android.os.SystemClock.elapsedRealtime());
         final int generation = epoch;
         final AndroidRelay.Options options = saved;
         final AndroidRelayPendingSocket pending = beginPendingOperation();
@@ -608,6 +609,7 @@ final class AndroidRelayPanel extends LinearLayout {
                 directoryRequest = null;
                 if (closed || !active || nameDialogOpen || deviceMenu != null) return;
                 if (epoch != generation) { refresh(); return; }
+                refreshSchedule.received(android.os.SystemClock.elapsedRealtime(), online);
                 showUpdateRows(online);
                 if (online == null) {
                     if (safeIdentityError != null) setStatus(safeIdentityError);
@@ -617,20 +619,29 @@ final class AndroidRelayPanel extends LinearLayout {
                 }
                 setStatus(online.isEmpty() ? "暂无在线设备。请在另一台设备上登录同一中继并开启上线。"
                     : getContext().getString(R.string.relay_online_count, online.size()));
-                if (displayedOptions == options && displayedEpoch == generation &&
-                    devices.getChildCount() > 0 && AndroidRelayDeviceList.same(displayedDevices, online)) return;
-                // Replace a changed snapshot in one UI task; unchanged snapshots
-                // retain their views, keyboard/accessibility focus and touch state.
-                devices.removeAllViews();
-                displayedDevices = new java.util.ArrayList<>(online);
-                displayedOptions = options;
-                displayedEpoch = generation;
-                for (AndroidRelay.Device device : online) addDeviceRow(options, device, generation);
+                showDevices(options, online);
             });
         });
     }
 
-    private void addDeviceRow(AndroidRelay.Options options, AndroidRelay.Device device, int generation) {
+    void viewerClosed(String deviceId) { refreshSchedule.viewerClosed(deviceId); }
+
+    private void clearDevices() {
+        refreshSchedule.reset();
+        devices.removeAllViews();
+        displayedDevices = java.util.Collections.emptyList();
+        displayedOptions = null;
+    }
+
+    private void showDevices(AndroidRelay.Options options, List<AndroidRelay.Device> online) {
+        if (displayedOptions == options && AndroidRelayDeviceList.same(displayedDevices, online)) return;
+        devices.removeAllViews();
+        displayedDevices = new java.util.ArrayList<>(online);
+        displayedOptions = options;
+        for (AndroidRelay.Device device : online) addDeviceRow(options, device);
+    }
+
+    private void addDeviceRow(AndroidRelay.Options options, AndroidRelay.Device device) {
         boolean local = device.deviceId.equals(deviceId);
         String action = local ? "本机" : device.desktopAvailable ? (device.busy ? "桌面使用中 · 可接管" : "连接桌面")
             : device.sshAvailable ? "打开 SSH / Codex" : "远程桌面与 SSH 均未开启";
@@ -641,12 +652,14 @@ final class AndroidRelayPanel extends LinearLayout {
         AndroidUiTheme.styleInlineAction(getContext(), item, false);
         AndroidUiTheme.styleDeviceButton(getContext(), item);
         item.setEnabled(!local && (device.desktopAvailable || device.sshAvailable));
-        java.util.function.BooleanSupplier current = () -> active && !closed && !setupBusy && epoch == generation
+        // Rows survive pause/resume during a refresh. Bind them to the actual
+        // server and attached row; only asynchronous work owns a request epoch.
+        java.util.function.BooleanSupplier current = () -> active && !closed && !setupBusy
             && saved == options && row.isAttachedToWindow();
         item.setOnClickListener(v -> {
             if (!current.getAsBoolean()) return;
             if (device.desktopAvailable) connectTarget.connect(options.target(device.deviceId), device.name, false);
-            else openSshSystem(options, device, generation);
+            else openSshSystem(options, device, epoch);
         });
         if (!local && device.desktopAvailable) item.setOnLongClickListener(v -> {
             if (current.getAsBoolean()) connectTarget.connect(options.target(device.deviceId), device.name, true);
@@ -659,16 +672,17 @@ final class AndroidRelayPanel extends LinearLayout {
             ssh.setContentDescription("SSH 终端或 Codex 会话 · " + device.name);
             ssh.setMinimumWidth(AndroidDisplay.dp(getContext(), 48));
             ssh.setMinWidth(AndroidDisplay.dp(getContext(), 48));
-            ssh.setOnClickListener(v -> { if (current.getAsBoolean()) openSshSystem(options, device, generation); });
+            ssh.setOnClickListener(v -> { if (current.getAsBoolean()) openSshSystem(options, device, epoch); });
             row.addView(ssh);
         }
         Button more = AndroidUiTheme.deviceMenuButton(getContext(), "更多操作 · " + device.name);
         more.setOnClickListener(v -> {
+            if (!current.getAsBoolean()) return;
             android.widget.PopupMenu menu = new android.widget.PopupMenu(getContext(), more);
             deviceMenu = menu;
             menu.setOnDismissListener(closedMenu -> { if (deviceMenu == closedMenu) deviceMenu = null; });
             if (!local && device.sshAvailable) menu.getMenu().add("SSH / Codex 会话…").setOnMenuItemClickListener(m -> {
-                if (current.getAsBoolean()) openSshSystem(options, device, generation);
+                if (current.getAsBoolean()) openSshSystem(options, device, epoch);
                 return true;
             });
             if (!local && device.desktopAvailable) menu.getMenu().add("更换设备密钥并连接").setOnMenuItemClickListener(m -> {
@@ -819,9 +833,10 @@ final class AndroidRelayPanel extends LinearLayout {
         ui.removeCallbacks(ticker);
         if (enabled) {
             AndroidFleetUpdate.resumePermission(getContext(), saved);
-            lastRefresh = 0; ui.post(ticker);
+            ui.post(ticker);
         }
         else {
+            refreshSchedule.reset();
             if (deviceMenu != null) deviceMenu.dismiss();
             if (nameDialog != null) nameDialog.dismiss();
             if (fleetDialog != null) fleetDialog.dismiss();

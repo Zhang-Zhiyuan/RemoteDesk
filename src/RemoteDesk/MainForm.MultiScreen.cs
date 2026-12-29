@@ -160,8 +160,7 @@ public sealed partial class MainForm
         if (!_closingAdditionalScreens && !_isClosing && !IsDisposed && _additionalScreens.Count == 0 &&
             (_viewerWindow is null || _viewerWindow.IsDisposed) && IsScreenControllerCurrent(screen))
         {
-            CancelViewerReconnectIntent();
-            try { await _viewerClient.DisconnectIfCurrentGenerationAsync(screen.ControllerGeneration); }
+            try { await DisconnectViewerByUserAsync(screen.ControllerGeneration); }
             catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException or ObjectDisposedException or InvalidOperationException)
             {
                 if (!_isClosing && !IsDisposed && _viewerClient.InputConnectionGeneration == screen.ControllerGeneration)

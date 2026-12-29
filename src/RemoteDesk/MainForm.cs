@@ -4233,7 +4233,7 @@ public sealed partial class MainForm : Form
         !operationInProgress && isRelayConfigured();
 
     private async Task RefreshRelayDevicesAsync(
-        bool silent, bool optimizeRoute = true)
+        bool silent, bool optimizeRoute = true, long? disconnectedGeneration = null)
     {
         if (_relayRefreshInProgress ||
             _isClosing ||
@@ -4250,6 +4250,7 @@ public sealed partial class MainForm : Form
         }
         catch (InvalidOperationException)
         {
+            if (disconnectedGeneration.HasValue) return;
             ClearRelayDeviceDirectory();
             UpdateRelayServerSummary();
             SetRelayStatus(
@@ -4274,7 +4275,17 @@ public sealed partial class MainForm : Form
             IReadOnlyList<RelayOnlineDevice> devices =
                 await RelayTunnelClient.ListDevicesAsync(
                     options,
-                    _relayOperationCancellation.Token);
+                    _relayOperationCancellation.Token,
+                    disconnectedGeneration.HasValue ? TimeSpan.FromSeconds(3) : null);
+            if (disconnectedGeneration is long generation)
+            {
+                // A close-triggered read only updates the directory. Never infer
+                // availability locally or replace a newer operation's status.
+                if (IsDisconnectedViewerCurrent(generation, configurationGeneration) &&
+                    !_relayOperationInProgress && !_relayDeploymentQueued)
+                    ApplyRelayDeviceList(devices, configurationGeneration);
+                return;
+            }
             if (!ApplyRelayDeviceList(devices, configurationGeneration)) return;
 
             SetRelayStatus(
@@ -4294,7 +4305,7 @@ public sealed partial class MainForm : Form
                 TimeoutException or
                 System.Security.Authentication.AuthenticationException)
         {
-            if (_isClosing || IsDisposed || configurationGeneration != _relayConfigurationGeneration)
+            if (disconnectedGeneration.HasValue || _isClosing || IsDisposed || configurationGeneration != _relayConfigurationGeneration)
             {
                 return;
             }
@@ -4422,9 +4433,7 @@ public sealed partial class MainForm : Form
             if (disconnecting)
             {
                 CaptureViewerTelemetrySnapshot(_viewerWindow);
-                CancelViewerReconnectIntent();
-                SetRelayStatus("正在断开远程连接...", MutedTextColor);
-                await _viewerClient.DisconnectAsync();
+                await DisconnectViewerByUserAsync();
                 return;
             }
 
@@ -4608,6 +4617,7 @@ public sealed partial class MainForm : Form
         string status,
         Color foreColor)
     {
+        _relayStatusRevision++;
         _diagnosticLog.Append("RELAY", status);
         if (_relayStatusLabel is null ||
             _relayStatusLabel.IsDisposed)
@@ -4640,11 +4650,10 @@ public sealed partial class MainForm : Form
             if (disconnecting)
             {
                 CaptureViewerTelemetrySnapshot(_viewerWindow);
-                CancelViewerReconnectIntent();
                 SetViewerStatus(
                     "正在断开远程连接...",
                     MutedTextColor);
-                await _viewerClient.DisconnectAsync();
+                await DisconnectViewerByUserAsync();
             }
             else
             {
@@ -5574,19 +5583,14 @@ public sealed partial class MainForm : Form
             return;
         }
 
-        if (!closedWindow.ClosedFromDisconnect &&
-            !_isClosing &&
-            !IsDisposed)
-        {
-            CancelViewerReconnectIntent();
-        }
-
         if (!ShouldDisconnectViewerAfterWindowClosed(
             closedWindow.ClosedFromDisconnect,
             _isClosing,
             IsDisposed,
             _viewerClient.IsConnected))
         {
+            if (!closedWindow.ClosedFromDisconnect && !_isClosing && !IsDisposed)
+                CancelViewerReconnectIntent();
             return;
         }
 
@@ -5594,7 +5598,7 @@ public sealed partial class MainForm : Form
         UpdateViewerActionState();
         try
         {
-            await _viewerClient.DisconnectAsync();
+            await DisconnectViewerByUserAsync();
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or InvalidOperationException)
         {

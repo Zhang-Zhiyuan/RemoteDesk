@@ -71,6 +71,58 @@ public final class AndroidFileUploadQueueTest {
         assertTrue(queue.summary().contains("不会自动粘贴"));
         queue.cancel();
         assertEquals(AndroidFileUploadQueue.State.SAVED, queue.entries.get(0).state);
+        assertEquals("已发送，请核实保存位置", queue.resultTitle());
+    }
+
+    @Test public void cancellingAfterCompleteWithoutReceiptLeavesCurrentFileUnconfirmed() throws Exception {
+        AndroidFileUploadQueue<String> queue = batch();
+        AndroidFileUploadQueue.Entry<String> first = queue.entries.get(0);
+        AndroidFileSender sender = queue.start(first);
+        sender.receiptTimeoutMillis = 2000;
+        List<Integer> messages = new ArrayList<>();
+        int caps = RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_RECEIPT | RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_CANCEL;
+        try {
+            sender.send(new ByteArrayInputStream(new byte[0]), first.name, first.bytes, caps,
+                payload -> messages.add(payload[0] & 255), () -> true, progress -> {
+                    queue.cancel();
+                    assertTrue(queue.summary().contains("无法撤回"));
+                });
+            fail("No receipt was received");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("已停止等待"));
+            queue.finish(first, false, true, expected.getMessage());
+        }
+        assertTrue(messages.contains(RemoteDeskProtocol.CONTROL_FILE_TRANSFER_COMPLETE));
+        assertFalse(messages.contains(RemoteDeskProtocol.CONTROL_FILE_TRANSFER_CANCEL));
+        assertEquals(AndroidFileUploadQueue.State.SENT_UNCONFIRMED, first.state);
+        assertEquals(AndroidFileUploadQueue.State.CANCELLED, queue.entries.get(1).state);
+        assertNull(queue.start(queue.entries.get(1)));
+        assertEquals("已发送，请核实保存位置", queue.resultTitle());
+        assertTrue(queue.statusLine().contains("已发送待核实 1 · 取消 1"));
+    }
+
+    @Test public void cancellingRemainingFilesPreservesFailuresAndSavedFiles() {
+        AndroidFileUploadQueue<String> queue = batch();
+        queue.start(queue.entries.get(0), false);
+        queue.cancel();
+        queue.finish(queue.entries.get(0), false, false, "文件读取失败");
+        assertEquals(AndroidFileUploadQueue.State.FAILED, queue.entries.get(0).state);
+        assertEquals("文件传输有失败项", queue.resultTitle());
+        assertTrue(queue.statusLine().contains("失败 1 · 取消 1"));
+
+        queue = batch();
+        queue.start(queue.entries.get(0));
+        queue.cancel();
+        queue.finish(queue.entries.get(0), true, true, "保存成功");
+        assertEquals("部分文件已取消", queue.resultTitle());
+
+        queue = batch();
+        for (AndroidFileUploadQueue.Entry<String> entry : queue.entries) {
+            queue.start(entry);
+            queue.finish(entry, true, true, "保存成功");
+        }
+        queue.cancel();
+        assertEquals("文件传输结果", queue.resultTitle());
     }
 
     @Test public void failedFileDoesNotPreventNextExplicitlyConfirmedFile() {
