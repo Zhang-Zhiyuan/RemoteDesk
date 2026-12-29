@@ -135,7 +135,9 @@ class ClipboardSnapshotWorkerTests(unittest.TestCase):
             # clipboard, even when unittest itself is run on their desktop.
             environment = dict(os.environ, WAYLAND_DISPLAY="", REMOTEDESK_SNAPSHOT_OWNED_X11="1")
             result = subprocess.run(
-                ["xvfb-run", "-a", "-s", "-screen 0 640x480x24 -nolisten tcp", sys.executable,
+                # A short-lived TARGETS probe may be the first X11 client.
+                # Keep this disposable display alive between probes.
+                ["xvfb-run", "-a", "-s", "-screen 0 640x480x24 -nolisten tcp -noreset", sys.executable,
                  str(Path(__file__).resolve()),
                  "ClipboardSnapshotWorkerTests.test_native_x11_worker_in_independent_owned_display"],
                 env=environment, capture_output=True, text=True, timeout=20)
@@ -158,15 +160,17 @@ class ClipboardSnapshotWorkerTests(unittest.TestCase):
             owners.append(owner)
             owner.stdin.write(payload)
             owner.stdin.close()
-            deadline = time.monotonic() + 2
+            formats = None
+            deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
+                self.assertIsNone(owner.poll(), f"xclip exited before publishing {target}: {owner.returncode}")
                 formats = host._read_clipboard_command_bounded(
                     ["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"],
                     deadline, lambda: True, 16 * 1024)
                 if formats is not None and target.encode() in formats.splitlines():
                     return
                 time.sleep(.01)
-            self.fail("Owned X11 clipboard owner did not become ready.")
+            self.fail(f"Owned X11 clipboard owner did not publish {target}. Last TARGETS: {formats!r}")
 
         publish(SAMPLE.encode(), "UTF8_STRING")
         self.request(session, "native-text")

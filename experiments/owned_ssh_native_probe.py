@@ -71,7 +71,11 @@ async def run(metadata, output):
                 window = windows[-1]
                 subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True)
                 command = "stty rows 31 cols 97; { printf 'native-pty:'; tty; stty size; printf '中文-✓\\n'; } > " + shlex.quote(str(result))
-                subprocess.run(["xdotool", "type", "--clearmodifiers", "--", command], check=True)
+                # XTest temporarily maps characters outside the Xvfb keymap.
+                # Give xterm time to consume each mapped key before it is reused.
+                before, sample, after = command.partition("中文-✓")
+                for part, delay in ((before, 12), (sample, 160), (after, 12)):
+                    subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", str(delay), "--", part], check=True)
                 subprocess.run(["xdotool", "key", "Return"], check=True)
                 for _ in range(100):
                     if result.exists():

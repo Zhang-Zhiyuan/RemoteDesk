@@ -42,7 +42,7 @@ internal static class MultiScreenLoopbackProbe
         await host.StartAsync(0, password, 10, 90, 100, first, adaptiveQuality: false);
         try
         {
-            await primary.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.StableJpeg, deadline.Token);
+            await primary.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.Automatic, deadline.Token);
             await Wait(() => primary.CanOpenAdditionalScreen && Volatile.Read(ref firstFrames) > 1, deadline.Token);
             Check("primary authenticates and receives actual display frames", primary.IsConnected && host.HasActiveRemoteControl);
             using var secondary = primary.CreateAdditionalScreenClient(second.Id);
@@ -53,11 +53,11 @@ internal static class MultiScreenLoopbackProbe
                 if (frame.Encoding == RemoteFrameEncoding.H264AnnexB) Interlocked.Increment(ref secondH264);
                 secondSizes.TryAdd($"{frame.Width}x{frame.Height}:{frame.Encoding}", true);
             };
-            await secondary.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.StableJpeg, deadline.Token);
+            await secondary.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.Automatic, deadline.Token);
             await Wait(() => secondary.CanOpenAdditionalScreen && Volatile.Read(ref secondFrames) > 1, deadline.Token);
             Check("second monitor joins without taking over first", primary.IsConnected && secondary.IsConnected && primary.LastSessionRejection is null);
             Check("both monitors retain their own native pixel geometry",
-                firstSizes.ContainsKey($"{first.Bounds.Width}x{first.Bounds.Height}:Jpeg") && secondSizes.ContainsKey($"{second.Bounds.Width}x{second.Bounds.Height}:Jpeg"));
+                firstSizes.ContainsKey($"{first.Bounds.Width}x{first.Bounds.Height}:{RemoteFrameEncoding.H264AnnexB}") && secondSizes.ContainsKey($"{second.Bounds.Width}x{second.Bounds.Height}:{RemoteFrameEncoding.H264AnnexB}"));
 
             // AUT2 with a valid device password but an invalid group ticket must
             // fail closed without replacing either authenticated live window.
@@ -81,11 +81,12 @@ internal static class MultiScreenLoopbackProbe
             await Wait(() => Volatile.Read(ref firstFrames) > pausedFirst, deadline.Token);
             Check("first window resumes without replacing second", secondary.IsConnected);
 
-            await primary.UpdateViewerVideoCodecsAsync(RemoteVideoCodecs.H264AnnexB | RemoteVideoCodecs.Jpeg);
-            await secondary.UpdateViewerVideoCodecsAsync(RemoteVideoCodecs.H264AnnexB | RemoteVideoCodecs.Jpeg);
-            await Wait(() => Volatile.Read(ref firstH264) > 0 && Volatile.Read(ref secondH264) > 0, deadline.Token, 35);
+            int primaryBefore = Volatile.Read(ref firstH264), secondaryBefore = Volatile.Read(ref secondH264);
+            await primary.RequestVideoKeyFrameAsync();
+            await secondary.RequestVideoKeyFrameAsync();
+            await Wait(() => Volatile.Read(ref firstH264) > primaryBefore && Volatile.Read(ref secondH264) > secondaryBefore, deadline.Token, 35);
             Check("two independent H264 streams deliver frames", primary.IsConnected && secondary.IsConnected);
-            // Qualify the actual running encoder too, not only the JPEG loop.
+            // Force fresh keyframes as well as observing background capture.
             // A hidden primary must release capture work without stalling the
             // other display, and reopening must start fresh decodable H.264.
             await primary.SetScreenStreamPausedAsync(true);
@@ -114,15 +115,15 @@ internal static class MultiScreenLoopbackProbe
             await secondary.DisconnectAsync();
             Check("closing secondary keeps original controller active", primary.IsConnected && host.HasActiveRemoteControl);
             using var reopened = primary.CreateAdditionalScreenClient(second.Id);
-            await reopened.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.StableJpeg, deadline.Token);
+            await reopened.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.Automatic, deadline.Token);
             Check("secondary can reopen without taking over", await reopened.WaitForCurrentDeviceInfoAsync(TimeSpan.FromSeconds(10), deadline.Token) && primary.IsConnected);
             using var stale = primary.CreateAdditionalScreenClient(second.Id);
             using var replacement = new RemoteViewerClient(allowLocalConnectionsForTesting: true);
-            await replacement.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.StableJpeg, deadline.Token);
+            await replacement.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.Automatic, deadline.Token);
             await Wait(() => replacement.CanOpenAdditionalScreen && primary.LastSessionRejection is not null && reopened.LastSessionRejection is not null, deadline.Token);
             Check("a different controller still takes over every old screen", !primary.IsConnected && !reopened.IsConnected && replacement.IsConnected);
             bool staleRejected = false;
-            try { await stale.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.StableJpeg, deadline.Token); }
+            try { await stale.ConnectAsync("127.0.0.1", host.ListeningPort, password, ViewerVideoMode.Automatic, deadline.Token); }
             catch (RemoteSessionRejectedException) { staleRejected = true; }
             Check("stale attachment gets explicit rejection and cannot take ownership back", staleRejected && replacement.IsConnected && !stale.IsConnected);
             Program.Save(Path.Combine(output, "frame-metadata.json"), new {
