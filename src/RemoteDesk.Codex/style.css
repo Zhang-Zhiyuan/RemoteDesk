@@ -210,7 +210,8 @@ article.user { background: var(--bubble); border-radius: .9rem; padding: .6rem .
 }
 #cwdRow,.actions label { color: var(--sub); font-size: .85rem; }
 #cwd { flex: 1; min-width: 0; }
-.draftLine { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .45rem; align-items: center; }
+.draftLine { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .45rem; align-items: center; }
+#send,#stop { min-width: 5rem; }
 #attach { font-size: .9rem; color: var(--accent); white-space: nowrap; padding-inline: .5rem; }
 #pendingImages { display: grid; grid-template-columns: repeat(4, minmax(0, 4.5rem)); gap: .5rem; padding: .15rem; }
 .draftImage { position: relative; }
@@ -224,11 +225,10 @@ textarea { width: 100%; resize: vertical; min-height: 2.9rem; }
 @supports (field-sizing: content) {
     textarea { field-sizing: content; min-height: 4rem; max-height: min(10rem, 24dvh); }
 }
-.actions { display: grid; align-items: end; gap: .65rem; grid-template-columns: minmax(0,1fr) minmax(0,.65fr) auto; }
-.actions[data-speed=true] { grid-template-columns: minmax(0,1fr) minmax(6rem,.6fr) minmax(7rem,.6fr) auto; }
+.actions { display: grid; align-items: end; gap: .65rem; grid-template-columns: minmax(0,1fr) minmax(0,.65fr); }
+.actions[data-speed=true] { grid-template-columns: minmax(0,1fr) minmax(6rem,.6fr) minmax(7rem,.6fr); }
 .actions label { display: grid; gap: .25rem; }
 .actions select { width: 100%; min-width: 0; min-height: 2.55rem; text-overflow: ellipsis; color: var(--ink); }
-.actions button { min-width: 5rem; }
 #speedNote { color: var(--sub); font-size: .82rem; overflow-wrap: anywhere; }
 #speedNote[data-accelerated=true] { color: var(--accent); }
 #approvals:empty { display: none; }
@@ -291,8 +291,8 @@ textarea { width: 100%; resize: vertical; min-height: 2.9rem; }
     summary { padding: .4rem .65rem; }
     #compose { padding-block: .45rem; }
     .actions { gap: .35rem; }
-    .actions select,.actions button { padding-inline: .4rem; }
-    .actions button { min-width: 3.8rem; }
+    .actions select,#send,#stop { padding-inline: .4rem; }
+    #send,#stop { min-width: 3.8rem; }
 }
 @media (max-width:650px) {
     header { flex-wrap: wrap; }
@@ -306,8 +306,7 @@ textarea { width: 100%; resize: vertical; min-height: 2.9rem; }
     header strong { display: none; }
     header button { padding-inline: .5rem; }
     #quotaBody,.quotaBar { padding: .7rem; }
-    .actions[data-speed=true] { grid-template-columns: minmax(0,1fr) minmax(6rem,.62fr) auto; }
-    .actions[data-speed=true] label:first-child { grid-column: span 2; }
+    .actions[data-speed=true] { grid-template-columns: minmax(0,1fr) minmax(6rem,.62fr); }
     #speedRow { grid-column: span 2; grid-template-columns: auto minmax(0,1fr); align-items: center; }
 }
 @media (max-height:480px) {
@@ -316,6 +315,10 @@ textarea { width: 100%; resize: vertical; min-height: 2.9rem; }
     #project { display: none; }
     [open] #project { display: block; }
     #compose { padding-block: .3rem; gap: .3rem; max-height: 76%; }
+    /* Keep the draft and its submit button together above image previews
+       when a keyboard or landscape viewport limits the available height. */
+    #pendingImages,#uploadNote { order: 1; }
+    .actions,#speedNote { order: 2; }
     textarea { height: 2.6rem; min-height: 2.6rem; }
     .actions label { font-size: 0; gap: 0; }
     .actions select { font-size: .85rem; }

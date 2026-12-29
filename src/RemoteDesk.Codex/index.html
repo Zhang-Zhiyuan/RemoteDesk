@@ -28,7 +28,7 @@
 <button id="older" hidden>加载更早的消息</button><div id="messages"></div></div>
 </div>
 <form id="compose">
-<div class="feedback"><div id="status" role="status">正在连接远端 Codex…</div>
+<div class="feedback"><div id="status" role="status">正在加载面板。若刷新后无法连接，请回到 RemoteDesk 重新打开 Codex。</div>
 <button type="button" id="retryRead" hidden>重新加载</button>
 <button type="button" id="jump" hidden>↓ 回到最新</button></div>
 <button type="button" id="reviewRequest" hidden>查看待确认的操作</button>
@@ -41,12 +41,12 @@
 <div class="draftLine">
 <button type="button" id="attach" title="选择图片，也可以粘贴截图或拖入图片。最多 4 张。" disabled>＋ 图片</button>
 <label class="sr" for="prompt">发给远端 Codex 的消息</label><textarea id="prompt" rows="2" placeholder="给远端 Codex 发消息" maxlength="32000"></textarea>
+<button class="primary" type="submit" id="send" disabled>发送</button><button type="button" id="stop" hidden>停止生成</button>
 </div>
 <div class="actions" id="actions">
 <label>模型<select id="model"><option id="defaultModel" value="">远端默认</option></select></label>
 <label>推理力度<select id="effort"><option value="">模型默认</option></select></label>
 <label id="speedRow" hidden>速度<select id="speed" aria-describedby="speedNote"></select></label>
-<button class="primary" type="submit" id="send" disabled>发送</button><button type="button" id="stop" hidden>停止生成</button>
 </div>
 <div id="speedNote" role="status" hidden></div>
 </form></section></main>

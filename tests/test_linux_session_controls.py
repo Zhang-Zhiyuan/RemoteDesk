@@ -134,6 +134,42 @@ class SessionControlTests(unittest.TestCase):
         send.assert_not_called()
         self.assertFalse(viewer.pending_inputs)
 
+    def test_pause_after_clipboard_send_drains_reply_without_stalling_next_copy(self):
+        for automatic, success in ((False, True), (True, False)):
+            with self.subTest(automatic=automatic, success=success):
+                viewer = self.viewer()
+                sent = threading.Event()
+                def send(_payload):
+                    sent.set()
+
+                with mock.patch.object(viewer, "_send_control", side_effect=send):
+                    if automatic:
+                        worker = threading.Thread(target=viewer._push_auto_clipboard, args=(
+                            app.LocalClipboardSnapshot.from_text("old"), viewer.clipboard_manual_epoch))
+                    else:
+                        request = app.ViewerClipboardRequest(False, None)
+                        viewer.clipboard_latest = viewer.clipboard_pending = request
+                        worker = threading.Thread(target=viewer._exchange_clipboard, args=(
+                            request, wire.encode_clipboard_set_text("old"), True, False, False))
+                    worker.start()
+                    self.assertTrue(sent.wait(1))
+                    old = viewer.clipboard_pending
+                    viewer.set_read_only(True)
+                    viewer.set_read_only(False)
+                    worker.join(2)
+                    self.assertFalse(worker.is_alive())
+                    # Clipboard status has no request ID. Retain the old slot until its reply.
+                    self.assertIs(viewer.clipboard_pending, old)
+                    viewer._handle_control(wire.encode_clipboard_status(success, "old reply"))
+                    self.assertIsNone(viewer.clipboard_pending)
+                    self.assertFalse(viewer.pending_inputs)
+                    sent.clear()
+                    self.assertTrue(viewer.request_clipboard(read=False, text="new"))
+                    self.assertTrue(sent.wait(1))
+                    self.assertFalse(viewer.clipboard_pending.completed.is_set())
+                    viewer._handle_control(wire.encode_clipboard_status(True, "new reply"))
+                    self.wait(lambda: viewer.clipboard_pending is None)
+
     def test_capability_refresh_does_not_resume_input(self):
         viewer = self.viewer()
         viewer.set_read_only(True)

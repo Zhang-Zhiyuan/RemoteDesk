@@ -10,13 +10,13 @@ final class AndroidConnectionHistoryStore {
 
     static synchronized void remember(Context context, String previousId, String host, int port,
             String password, AndroidRelay.Options relay, String name) throws Exception {
-        remember(context, previousId, host, port, password, relay, name, "");
+        remember(context, previousId, host, port, password, relay, name, "", null);
     }
     static synchronized void remember(Context context, String previousId, String host, int port,
-            String password, AndroidRelay.Options relay, String name, String deviceId) throws Exception {
+            String password, AndroidRelay.Options relay, String name, String deviceId, Boolean autoPort) throws Exception {
         AndroidConnectionHistory history = load(context);
         if (history.remember(previousId, host, port, relay == null ? "" : relay.deviceId, password,
-                relay == null ? "" : relay.json().toString(), name, System.currentTimeMillis(), deviceId) != null)
+                relay == null ? "" : relay.json().toString(), name, System.currentTimeMillis(), deviceId, autoPort) != null)
             AndroidPasswordStore.saveHistory(context, history.encode());
     }
 

@@ -119,8 +119,15 @@ final class AndroidConnectionHistory {
     }
     Node remember(String previousId, String host, int port, String relayDeviceId, String password,
                   String relayConfiguration, String name, long now, String deviceId) {
+        return remember(previousId, host, port, relayDeviceId, password, relayConfiguration, name, now, deviceId, null);
+    }
+
+    // A new direct connection carries the user's port choice. History and
+    // relay launches do not change that choice just because a port is known.
+    Node remember(String previousId, String host, int port, String relayDeviceId, String password,
+                  String relayConfiguration, String name, long now, String deviceId, Boolean autoPort) {
         Node fresh = new Node(UUID.randomUUID().toString(), host, port, relayDeviceId,
-            password, relayConfiguration, name, "", now, deviceId);
+            password, relayConfiguration, name, "", now, deviceId, autoPort == null || autoPort);
         Node existing = previousId.isEmpty() ? null : find(previousId);
         // A pending viewer cannot recreate a deletion or redirect a different shortcut.
         if (!previousId.isEmpty() && (existing == null || !existing.sameRoute(fresh))) return null;
@@ -137,7 +144,8 @@ final class AndroidConnectionHistory {
         if (existing != null) {
             fresh = new Node(existing.id, fresh.host, port, fresh.relayDeviceId, password,
                 relayConfiguration, name.isEmpty() ? existing.name : name, existing.remark, now,
-                fresh.deviceId.isEmpty() ? existing.deviceId : fresh.deviceId, existing.autoPort);
+                fresh.deviceId.isEmpty() ? existing.deviceId : fresh.deviceId,
+                autoPort == null ? existing.autoPort : autoPort);
         }
         if (fresh.remark.isEmpty()) for (Node candidate : nodes) {
             if (sameMachine(candidate, fresh) && !candidate.remark.isEmpty()) {

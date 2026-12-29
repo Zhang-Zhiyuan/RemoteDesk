@@ -1645,6 +1645,7 @@ el('disconnect').onclick = async () => {
     try { await closeTransport(); } catch { /* The SSH transport may already have closed. */ }
 };
 attachments.init();
+status('正在连接远端 Codex…');
 window.codexClosed = stopClient;
 let wire, handshakeTimer;
 function connectWire(label, accept, pong) {

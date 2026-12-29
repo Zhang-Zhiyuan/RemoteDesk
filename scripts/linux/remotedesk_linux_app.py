@@ -3496,6 +3496,7 @@ class ViewerClipboardRequest:
     automatic: bool = False
     paste_revision: int = 0
     input_epoch: int = 0
+    drain_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -3999,7 +4000,8 @@ class ViewerConnection:
                                              automatic=True, input_epoch=self.input_epoch)
             self.clipboard_pending = self.clipboard_latest = request
         self._exchange_clipboard(request, payload, False, False, False)
-        if self._auto_clipboard_active() and not request.completed.is_set():
+        if (self._auto_clipboard_active() and not request.completed.is_set()
+                and time.monotonic() >= request.deadline):
             with self.clipboard_lock:
                 ambiguous = self.clipboard_pending is request
             if ambiguous:
@@ -4345,9 +4347,13 @@ class ViewerConnection:
                 status("剪贴板传输失败，未触发粘贴；请检查连接后重试。")
         finally:
             with self.clipboard_lock:
-                # Retain a timed-out request until its late reply is drained.
-                if self.clipboard_pending is request and (not sent or request.completed.is_set()):
-                    self.clipboard_pending = None
+                # Replies have no request ID. A pause may stop this worker well
+                # before its deadline, so let the receiver retire its slot.
+                if self.clipboard_pending is request:
+                    if sent and not request.completed.is_set():
+                        request.drain_only = True
+                    else:
+                        self.clipboard_pending = None
 
     def _receive_clipboard_reply(self, *, text_reply: bool, success: bool, text: str = "") -> bool:
         with self.clipboard_lock:
@@ -4356,7 +4362,7 @@ class ViewerConnection:
                 return False
             request.success, request.text = success, text
             request.completed.set()
-            if time.monotonic() >= request.deadline:
+            if request.drain_only or time.monotonic() >= request.deadline:
                 self.clipboard_pending = None
             return True
 

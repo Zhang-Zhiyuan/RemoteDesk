@@ -12,6 +12,29 @@ import static org.junit.Assert.*;
 public class AndroidDeviceIdentityTest {
     private static final String ID = "00112233-4455-6677-8899-aabbccddeeff";
 
+    @Test public void directViewerRemembersExplicitPortAcrossRestart() throws Exception {
+        AndroidConnectionHistory history = new AndroidConnectionHistory();
+        AndroidConnectionHistory.Node node = history.remember("", "pc", 45678, "", "test", "", "PC", 1, ID,
+            !AndroidLanDevice.explicitPort("pc:45678"));
+        AndroidConnectionHistory.Node restored = AndroidConnectionHistory.decode(history.encode()).find(node.id);
+        assertEquals(45678, restored.port);
+        assertFalse(restored.autoPort);
+    }
+
+    @Test public void directViewerCanChangePortModeWithoutLosingTheSavedDevice() throws Exception {
+        AndroidConnectionHistory history = new AndroidConnectionHistory();
+        String id = history.remember("", "pc", 45678, "", "test", "", "PC", 1, ID, true).id;
+        history.rename(id, "工作机");
+        history.remember("", "pc", 56565, "", "test", "", "PC", 2, ID, false);
+        history.remember(id, "pc", 56565, "", "test", "", "PC", 3, ID);
+        assertFalse(history.find(id).autoPort);
+        history.remember("", "pc", 45678, "", "test", "", "PC", 4, ID, true);
+        history = AndroidConnectionHistory.decode(history.encode());
+        assertTrue(history.find(id).autoPort);
+        assertEquals("工作机", history.find(id).remark);
+        assertEquals(1, history.entries().size());
+    }
+
     @Test public void sameAuthenticatedMachineMergesAddressesAndPreservesNote() throws Exception {
         AndroidConnectionHistory history = new AndroidConnectionHistory();
         String original = history.remember("", "old-ip", 56565, "", "old", "", "PC", 1, ID).id;

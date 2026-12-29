@@ -18,7 +18,8 @@ internal sealed class ClipboardAutoSyncCoordinator(
     private uint _observedSequence = readSequence();
     private string _remoteRevision = "";
     private bool _baselined;
-    private bool _synchronized;
+    private enum LocalState { Initial, Synchronized, Oversized }
+    private LocalState _localState;
     private long _epoch;
 
     internal static string Revision(string text) =>
@@ -31,7 +32,8 @@ internal sealed class ClipboardAutoSyncCoordinator(
         {
             _observedSequence = sequence;
             _remoteRevision = Revision(text);
-            _baselined = _synchronized = true;
+            _baselined = true;
+            _localState = LocalState.Synchronized;
             _epoch++;
         }
     }
@@ -48,14 +50,15 @@ internal sealed class ClipboardAutoSyncCoordinator(
             if (sequence == 0) return false;
             uint observed;
             string revision;
-            bool baseline, synchronized;
+            bool baseline;
+            LocalState localState;
             long epoch;
             lock (_gate)
             {
                 observed = _observedSequence;
                 revision = _remoteRevision;
                 baseline = _baselined;
-                synchronized = _synchronized;
+                localState = _localState;
                 epoch = _epoch;
             }
             bool Current()
@@ -65,15 +68,15 @@ internal sealed class ClipboardAutoSyncCoordinator(
             bool LocalUnchanged() => Current() && readSequence() == sequence;
 
             bool localChanged = sequence != observed;
-            if (localChanged || (ensureLocalBeforeInput && !synchronized))
+            bool oversized = false;
+            if (localChanged || (ensureLocalBeforeInput && localState == LocalState.Initial))
             {
                 if (!allowLocalPush) return false;
                 string text = await readText();
                 if (!LocalUnchanged()) return false;
-                if (!string.IsNullOrEmpty(text))
+                oversized = text.Length > RemoteMessageCodec.MaxClipboardSnapshotTextChars;
+                if (!oversized && !string.IsNullOrEmpty(text))
                 {
-                    // Respect the existing wire limit; never silently truncate a copy.
-                    if (text.Length > 256000) return false;
                     string localRevision = Revision(text);
                     // A new sequence is a fresh local copy even if its text
                     // matches our previous revision: the peer may have copied
@@ -85,22 +88,24 @@ internal sealed class ClipboardAutoSyncCoordinator(
                         if (_epoch != epoch) return false;
                         _observedSequence = sequence;
                         _remoteRevision = localRevision;
-                        _baselined = _synchronized = true;
+                        _baselined = true;
+                        _localState = LocalState.Synchronized;
                     }
                     return true;
                 }
-                // A copied file/image/empty value is not permission to restore stale text.
-                // Rebaseline without applying the peer's existing clipboard.
+                // Ignore the peer's pre-existing text for this local copy. Remember
+                // oversize copies so we can poll for a new remote copy without
+                // re-reading a large string or reporting it ready for a paste.
                 baseline = false;
                 lock (_gate)
                 {
                     if (_epoch != epoch) return false;
                     _observedSequence = sequence;
                     _baselined = false;
-                    _synchronized = true;
+                    _localState = oversized ? LocalState.Oversized : LocalState.Synchronized;
                 }
             }
-            else if (ensureLocalBeforeInput) return true;
+            else if (ensureLocalBeforeInput) return localState != LocalState.Oversized;
 
             RemoteControlMessage? reply = await getSnapshot(revision);
             if (!Current() || reply is not { Success: true, ClipboardRevision: { } remoteRevision }) return false;
@@ -113,7 +118,7 @@ internal sealed class ClipboardAutoSyncCoordinator(
                 {
                     if (_epoch != epoch) return false;
                     _observedSequence = appliedSequence;
-                    _synchronized = true;
+                    _localState = LocalState.Synchronized;
                 }
             }
             lock (_gate)
@@ -122,7 +127,7 @@ internal sealed class ClipboardAutoSyncCoordinator(
                 _remoteRevision = remoteRevision;
                 _baselined = true;
             }
-            return true;
+            return !oversized;
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or
             System.Runtime.InteropServices.ExternalException or InvalidOperationException or TimeoutException)

@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class RemoteDeskViewerActivity extends Activity {
     static final String EXTRA_HOST = "com.remotedesk.agent.extra.HOST";
     static final String EXTRA_PORT = "com.remotedesk.agent.extra.PORT";
+    static final String EXTRA_AUTO_PORT = "com.remotedesk.agent.extra.AUTO_PORT";
     static final String EXTRA_RELAY_DEVICE_ID = "com.remotedesk.agent.extra.RELAY_DEVICE_ID";
     static final String EXTRA_HISTORY_ID = "com.remotedesk.agent.extra.HISTORY_ID";
     static final String EXTRA_HISTORY_REDIRECT = "com.remotedesk.agent.extra.HISTORY_REDIRECT";
@@ -223,12 +224,14 @@ public final class RemoteDeskViewerActivity extends Activity {
         }
 
         running.set(true);
+        final Boolean autoPort = historyId.isEmpty() && relayOptions == null && getIntent().hasExtra(EXTRA_AUTO_PORT)
+            ? getIntent().getBooleanExtra(EXTRA_AUTO_PORT, true) : null;
         recordHistory = (name, deviceId) -> {
             try {
                 String displayName = name == null ? "" : name.replace('\n', ' ').replace('\r', ' ');
                 if (displayName.length() > 128) displayName = displayName.substring(0, 128);
                 AndroidConnectionHistoryStore.remember(getApplicationContext(), historyId, host, port,
-                    password, relayOptions, displayName, deviceId);
+                    password, relayOptions, displayName, deviceId, autoPort);
             } catch (Exception ex) {
                 // Saving a shortcut is optional; never tear down a healthy session.
                 runOnUiThread(() -> android.widget.Toast.makeText(this,

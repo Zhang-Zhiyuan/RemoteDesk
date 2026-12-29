@@ -60,7 +60,10 @@ internal static class ClipboardTextService
         return RunStaAsync<IReadOnlyList<string>>(() => RunClipboardOperationWithRetries(ReadFileDropList));
     }
 
-    public static Task SetFileDropListAsync(IEnumerable<string> paths)
+    public static Task SetFileDropListAsync(IEnumerable<string> paths) =>
+        SetFileDropListAsync(paths, static () => true);
+
+    internal static async Task SetFileDropListAsync(IEnumerable<string> paths, Func<bool> isCurrent)
     {
         string[] normalizedPaths = NormalizeFileDropPaths(paths);
         if (normalizedPaths.Length == 0)
@@ -68,11 +71,19 @@ internal static class ClipboardTextService
             throw new InvalidOperationException("没有可写入剪贴板的文件。");
         }
 
-        return RunStaAsync(() => RunClipboardOperationWithRetries<object?>(() =>
+        using var lifetime = new CancellationTokenSource();
+        CancellationToken token = lifetime.Token;
+        try
         {
-            Clipboard.SetDataObject(CreateFileDropDataObject(normalizedPaths), copy: true, ClipboardRetryCount, ClipboardRetryDelayMs);
-            return null;
-        }));
+            await RunStaAsync(() => RunClipboardOperationWithRetries<object?>(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                if (!isCurrent()) throw new InvalidOperationException("拖放已取消，未写入剪贴板。");
+                Clipboard.SetDataObject(CreateFileDropDataObject(normalizedPaths), copy: true, retryTimes: 0, retryDelay: 0);
+                return null;
+            }));
+        }
+        finally { lifetime.Cancel(); }
     }
 
     internal static uint ReadClipboardSequenceNumber()

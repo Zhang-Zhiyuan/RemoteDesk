@@ -485,6 +485,46 @@ public sealed class FileTransferReceiverTests
     }
 
     [Fact]
+    public async Task SessionCancellationWhileWritingDropSkipsPasteShortcut()
+    {
+        using var temp = TemporaryDirectory.Create();
+        using var session = new CancellationTokenSource();
+        int pasted = 0;
+        using var receiver = new FileTransferReceiver(_ => { }, () => temp.Path,
+            setFileDropListAsync: _ => { session.Cancel(); return Task.CompletedTask; },
+            sendPasteShortcut: () => pasted++);
+        receiver.BeginClipboardFilePasteBatch();
+        await ReceiveSmallFileAsync(receiver, "drop", "drop.txt", [1]);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => receiver.CommitClipboardFilePasteBatchAsync(session.Token));
+        Assert.Equal(0, pasted);
+    }
+
+    [Fact]
+    public async Task CancelledDropCannotPasteOrClearANewerBatch()
+    {
+        using var temp = TemporaryDirectory.Create();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int writes = 0, pasted = 0;
+        using var receiver = new FileTransferReceiver(_ => { }, () => temp.Path,
+            setFileDropListAsync: _ => ++writes == 1 ? blocked.Task : Task.CompletedTask,
+            sendPasteShortcut: () => pasted++);
+        receiver.BeginClipboardFilePasteBatch();
+        await ReceiveSmallFileAsync(receiver, "old", "old.txt", [1]);
+        Task<string> first = receiver.CommitClipboardFilePasteBatchAsync();
+        Assert.Equal(1, writes);
+        receiver.CancelClipboardFilePasteBatch();
+        receiver.BeginClipboardFilePasteBatch();
+        await ReceiveSmallFileAsync(receiver, "new", "new.txt", [2]);
+        blocked.SetResult();
+        Assert.Contains("已取消", await first);
+        Assert.Equal(0, pasted);
+        Assert.Contains("触发当前位置粘贴", await receiver.CommitClipboardFilePasteBatchAsync());
+        Assert.Equal(2, writes);
+        Assert.Equal(1, pasted);
+    }
+
+    [Fact]
     public async Task CommitClipboardFilePasteBatchSkipsMissingTemporaryFiles()
     {
         using var temp = TemporaryDirectory.Create();

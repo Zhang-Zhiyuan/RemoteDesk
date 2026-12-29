@@ -6157,7 +6157,7 @@ internal sealed partial class RemoteHostServer : IDisposable
                 break;
             case RemoteControlKind.FileDropPasteCommit:
                 await HandleFileTransferOperationAsync(
-                    async () => await fileTransferReceiver.CommitClipboardFilePasteBatchAsync(),
+                    async () => await fileTransferReceiver.CommitClipboardFilePasteBatchAsync(cancellationToken),
                     fileTransferReceiver,
                     stream,
                     session,

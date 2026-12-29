@@ -302,6 +302,28 @@ public sealed class ClipboardAutoSyncCoordinatorTests
     }
 
     [Fact]
+    public async Task OverlongLocalCopyDoesNotBlockLaterRemoteMouseCopyOrRepeatExpensiveReads()
+    {
+        var fixture = new Fixture();
+        Assert.True(await fixture.Sync());
+        string oversized = new('中', RemoteMessageCodec.MaxClipboardSnapshotTextChars + 1);
+        fixture.CopyLocal(oversized);
+        fixture.RemoteText = "old remote text before the local copy";
+        Assert.False(await fixture.Sync());
+        Assert.False(await fixture.Sync(ensureLocalBeforeInput: true));
+        Assert.Equal(oversized, fixture.LocalText);
+        Assert.Empty(fixture.Applied);
+        Assert.Empty(fixture.Sent);
+        fixture.RemoteText = "fresh remote right-click copy";
+        Assert.True(await fixture.Sync());
+        Assert.Equal(fixture.RemoteText, Assert.Single(fixture.Applied));
+        Assert.True(await fixture.Sync(ensureLocalBeforeInput: true));
+        Assert.Single(fixture.Applied);
+        Assert.Empty(fixture.Sent);
+        Assert.Equal(1, fixture.LocalReads);
+    }
+
+    [Fact]
     public async Task UnknownWindowsClipboardSequenceNeverReadsOrOverwritesClipboard()
     {
         var fixture = new Fixture { Sequence = 0 };

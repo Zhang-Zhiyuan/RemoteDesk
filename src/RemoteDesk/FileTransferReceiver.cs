@@ -51,7 +51,7 @@ internal sealed class FileTransferReceiver : IDisposable
 
     private readonly Action<string> _log;
     private readonly Func<string> _receiveDirectoryProvider;
-    private readonly Func<IEnumerable<string>, Task> _setFileDropListAsync;
+    private readonly Func<IEnumerable<string>, Task>? _setFileDropListAsync;
     private readonly Action _sendPasteShortcut;
     private readonly Func<string, long> _availableFreeSpaceProvider;
     private readonly string _savedLocationName;
@@ -61,6 +61,7 @@ internal sealed class FileTransferReceiver : IDisposable
     private readonly List<string> _completedReturnedClipboardFiles = [];
     private IncomingTransfer? _currentTransfer;
     private bool _collectClipboardPasteFiles;
+    private long _pasteBatchVersion;
     private bool _collectReturnedClipboardFiles;
     private bool _returnedClipboardCommitRetryPending;
     private long _returnedClipboardBatchVersion;
@@ -119,7 +120,7 @@ internal sealed class FileTransferReceiver : IDisposable
     {
         _log = log;
         _receiveDirectoryProvider = receiveDirectoryProvider;
-        _setFileDropListAsync = setFileDropListAsync ?? ClipboardTextService.SetFileDropListAsync;
+        _setFileDropListAsync = setFileDropListAsync;
         _sendPasteShortcut = sendPasteShortcut ?? InputInjector.SendPasteShortcut;
         _availableFreeSpaceProvider =
             availableFreeSpaceProvider ?? GetAvailableFreeSpace;
@@ -338,6 +339,7 @@ internal sealed class FileTransferReceiver : IDisposable
 
     public string BeginClipboardFilePasteBatch()
     {
+        Interlocked.Increment(ref _pasteBatchVersion);
         _collectClipboardPasteFiles = true;
         _completedClipboardPasteFiles.Clear();
         return "已准备接收拖放文件并粘贴到远端当前位置。";
@@ -345,13 +347,17 @@ internal sealed class FileTransferReceiver : IDisposable
 
     public string CancelClipboardFilePasteBatch()
     {
+        Interlocked.Increment(ref _pasteBatchVersion);
         _collectClipboardPasteFiles = false;
         _completedClipboardPasteFiles.Clear();
         return "已取消远端当前位置拖放粘贴。";
     }
 
-    public async Task<string> CommitClipboardFilePasteBatchAsync()
+    public async Task<string> CommitClipboardFilePasteBatchAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        long batch = Volatile.Read(ref _pasteBatchVersion);
+        bool Current() => !cancellationToken.IsCancellationRequested && batch == Volatile.Read(ref _pasteBatchVersion);
         string[] originalFiles = _completedClipboardPasteFiles.ToArray();
         string[] files = FilterExistingFileDropPaths(originalFiles);
         int missingFiles = originalFiles.Length - files.Length;
@@ -365,10 +371,14 @@ internal sealed class FileTransferReceiver : IDisposable
                 : "拖放文件已发送，但没有可粘贴到远端当前位置的文件。";
         }
 
-        await _setFileDropListAsync(files);
-        await Task.Delay(ClipboardPasteSettleDelayMs);
+        // A replacement session or a newer drop can supersede the batch while
+        // the STA writer is busy. Never paste or clear the replacement's files.
+        if (_setFileDropListAsync != null) await _setFileDropListAsync(files);
+        else await ClipboardTextService.SetFileDropListAsync(files, Current);
+        await Task.Delay(ClipboardPasteSettleDelayMs, cancellationToken);
+        if (!Current()) return "已取消远端当前位置拖放粘贴。";
         _sendPasteShortcut();
-        _completedClipboardPasteFiles.Clear();
+        if (Current()) _completedClipboardPasteFiles.Clear();
         string message = $"已把 {files.Length} 个拖放文件放入远程剪贴板，并触发当前位置粘贴。";
         return missingFiles > 0 ? $"{message}（跳过 {missingFiles} 个已不存在的暂存文件）" : message;
     }
@@ -454,7 +464,7 @@ internal sealed class FileTransferReceiver : IDisposable
             Exception? clipboardFailure = null;
             try
             {
-                await _setFileDropListAsync(files).ConfigureAwait(false);
+                await (_setFileDropListAsync ?? ClipboardTextService.SetFileDropListAsync)(files).ConfigureAwait(false);
             }
             catch (Exception ex) when (IsRecoverableClipboardWriteException(ex))
             {
@@ -555,6 +565,7 @@ internal sealed class FileTransferReceiver : IDisposable
 
     public void Dispose()
     {
+        Interlocked.Increment(ref _pasteBatchVersion);
         AbortActiveTransfer();
     }
 

@@ -109,6 +109,7 @@ public final class MainActivity extends Activity {
     private Button directTab, relayTab;
     private boolean relaySelected;
     private AndroidConnectionHistory.Node filledDirectNode;
+    private boolean autoFilledPort;
     private int viewerLaunchEpoch;
     private boolean historyRestored;
     private LinearLayout statusColumn;
@@ -163,6 +164,7 @@ public final class MainActivity extends Activity {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             public void afterTextChanged(android.text.Editable s) { }
             public void onTextChanged(CharSequence address, int start, int before, int count) {
+                autoFilledPort = false;
                 if (filledDirectNode != null && !filledDirectNode.address().contentEquals(address)) {
                     if (filledDirectNode.password.contentEquals(viewerPasswordEdit.getText())) viewerPasswordEdit.setText("");
                     filledDirectNode = null;
@@ -936,6 +938,7 @@ public final class MainActivity extends Activity {
 
     private void fillHistoryNode(AndroidConnectionHistory.Node node) {
         viewerAddressEdit.setText(node.address());
+        autoFilledPort = node.autoPort;
         viewerPasswordEdit.setText(node.password);
         filledDirectNode = node;
     }
@@ -1029,6 +1032,7 @@ public final class MainActivity extends Activity {
             if (value.isEmpty()) { password.setError("请输入设备密钥"); return; }
             filledDirectNode = null;
             viewerAddressEdit.setText(device.address()); viewerPasswordEdit.setText(value);
+            autoFilledPort = true;
             dialog.dismiss(); launchDirectViewer(device.host, device.port, value);
         }));
         dialog.setOnDismissListener(ignored -> password.setText(""));
@@ -1225,6 +1229,7 @@ public final class MainActivity extends Activity {
                     if (viewerLaunchEpoch != generation || (filledDirectNode != null &&
                             rejectChangedDevice(filledDirectNode.deviceId, device.deviceId))) return;
                     viewerAddressEdit.setText(AndroidLanDevice.formatAddress(endpoint.host, device.port));
+                    autoFilledPort = true;
                     launchDirectViewer(endpoint.host, device.port, connectionPassword);
                 });
             });
@@ -1246,7 +1251,9 @@ public final class MainActivity extends Activity {
 
         Intent intent = new Intent(this, RemoteDeskViewerActivity.class)
             .putExtra(RemoteDeskViewerActivity.EXTRA_HOST, host)
-            .putExtra(RemoteDeskViewerActivity.EXTRA_PORT, port);
+            .putExtra(RemoteDeskViewerActivity.EXTRA_PORT, port)
+            .putExtra(RemoteDeskViewerActivity.EXTRA_AUTO_PORT, autoFilledPort ||
+                !AndroidLanDevice.explicitPort(viewerAddressEdit.getText().toString()));
         startActivity(intent);
     }
 
