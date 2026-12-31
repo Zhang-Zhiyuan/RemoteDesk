@@ -60,8 +60,10 @@ def main():
         while True:
             try:
                 return json.loads((args.peer_directory / "target.json").read_text(encoding="utf-8-sig"))
-            except PermissionError as error:
-                if getattr(error, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+            except PermissionError:
+                # DrvFS can expose a transient sharing violation as errno 13
+                # without a winerror value. Keep the one-second deadline.
+                if time.monotonic() >= deadline:
                     raise
                 time.sleep(.025)
 

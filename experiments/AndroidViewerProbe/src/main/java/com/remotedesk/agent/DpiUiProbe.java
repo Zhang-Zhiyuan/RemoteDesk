@@ -49,7 +49,10 @@ final class DpiUiProbe {
                     Object history = ViewerProbeApplication.field(activity, "historyPanel");
                     AndroidConnectionHistory.Node node = new AndroidConnectionHistory.Node(
                         "00000000-0000-0000-0000-0000000000d4", HOST, 56565, "", "public-fixture-token", "", NAME, "", 1);
-                    invoke(history, "render", new Class<?>[] {List.class}, List.of(node));
+                    java.lang.reflect.Field nodes = history.getClass().getDeclaredField("currentNodes");
+                    nodes.setAccessible(true);
+                    nodes.set(history, List.of(node));
+                    invoke(history, "render", new Class<?>[0]);
                     ((EditText) ViewerProbeApplication.field(activity, "viewerAddressEdit")).setText("[" + HOST + "]:56565");
                     ((EditText) ViewerProbeApplication.field(activity, "viewerPasswordEdit")).setText("");
                     snapshot("ready");

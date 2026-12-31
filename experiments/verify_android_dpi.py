@@ -276,6 +276,7 @@ def main():
             tap("取消")
             report["completed"] = True
             return
+        tap("IP 直连")
         if not args.dialogs_only:
             tap("被控")
             host_state = capture("main-host")
@@ -288,8 +289,10 @@ def main():
                 start["contentHeight"] >= start["textHeight"] and not start["ellipsis"])
             tap("设置"); capture("main-settings")
             tap("设备")
+            tap("公网中继")
             capture("main-relay", "reveal", "登录服务器")
             hide_ime(with_ime("main-relay-ime", "服务器管理员密码"))
+            tap("IP 直连")
         capture("direct-key", "direct-key")
         hide_ime(with_ime("direct-key-ime", "对方设备的设备密钥"))
         tap("连接")
@@ -297,7 +300,7 @@ def main():
         check("empty direct key stays in dialog with validation", any(view.get("error") for window in state["windows"] for view in window["views"]))
         close_validated_key("direct-key")
         capture("relay-key", "relay-key")
-        hide_ime(with_ime("relay-key-ime", "这台设备的密钥，不是服务器密码"))
+        hide_ime(with_ime("relay-key-ime", "远端设备密钥"))
         tap("连接")
         state = capture("relay-key-validation")
         check("empty relay key stays in dialog with validation", any(view.get("error") for window in state["windows"] for view in window["views"]))
