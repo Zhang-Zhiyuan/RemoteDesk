@@ -12,6 +12,8 @@ const pending = new Map(), rows = new Map(), models = new Map();
 const drafts = new Map(), completed = new Set(), unconfirmed = new Map();
 let sequence = 0, view = 0, directory = 0, current = null, threadCursor = null, turnCursor = null;
 let historyHead = null, historyRevision = 0;
+const historyPageSize = 6, historyWarnings = new Map();
+let historyLimit = historyPageSize;
 let connected = false, loading = false, sending = false, activeTurn = null, resumed = false;
 let startedTurn = null;
 let readFailed = false, observedTurn = null;
@@ -181,7 +183,7 @@ function observeDetached() {
                 if (epoch !== connectionEpoch || id === current?.id || tasks.get(id) !== task) continue;
                 task.thread = thread; task.check = false;
                 if (thread.status?.type !== 'active') {
-                    const latest = fullHistoryOnly ? null : (await turnPage(id,null)).data?.[0];
+                    const latest = fullHistoryOnly ? null : (await turnPage(id,null,{statusOnly:true})).data?.[0];
                     if (epoch !== connectionEpoch || id === current?.id || tasks.get(id) !== task) continue;
                     finishTask(task,latest?.id === task.turnId ? latest.status : 'unknown');
                 } else renderTasks();
@@ -593,6 +595,8 @@ function canSwitch() {
 function resetTranscript() {
     ++historyRevision;
     historyHead = turnCursor = null;
+    historyLimit = historyPageSize;
+    historyWarnings.clear();
     resetImages();
     codeObserver?.disconnect();
     codeQueue.clear();
@@ -884,17 +888,36 @@ function renderItem(item, parent, turnId) {
     const body = message(item.id, item.type === 'userMessage' ? 'userMessage' : 'agentMessage', text, true, parent);
     renderImages(body, images);
 }
-async function turnPage(threadId, cursor) {
-    const params = {threadId, limit:12, sortDirection:'desc', cursor};
-    if (deferredImages) {
+async function turnPage(threadId, cursor, {stale = () => false, statusOnly = false, latest = false} = {}) {
+    // Summary drops intermediate items, including generated images, tool
+    // results and attachments in follow-up messages. Reserve it for status
+    // checks and for a single turn that cannot fit in a wire message.
+    let limit = latest || statusOnly ? 1 : historyLimit;
+    let summary = statusOnly && deferredImages;
+    const epoch = connectionEpoch;
+    for (;;) {
+        const params = {threadId, limit, sortDirection:'desc', cursor, itemsView:summary ? 'summary' : 'full'};
+        if (deferredImages) params.deferImages = true;
         try {
-            return await rpc('thread/turns/list', {...params, itemsView:'summary', deferImages:true});
+            const page = await rpc('thread/turns/list', params);
+            if (summary && !statusOnly) {
+                for (const turn of page.data || []) turn.imagesOmitted = true;
+            }
+            return page;
         } catch (e) {
-            if (e.code !== -32602 && !/deferImages|itemsView|unknown variant .summary/i.test(errorText(e))) throw e;
-            deferredImages = false;
+            if (closed || epoch !== connectionEpoch || stale()) throw e;
+            if (params.deferImages && (e.code === -32602 || /deferImages|itemsView|unknown variant .summary/i.test(errorText(e)))) {
+                deferredImages = false;
+                if (statusOnly) summary = false;
+                continue;
+            }
+            if (e.code !== -32090 || summary || statusOnly) throw e;
+            // Some servers accept deferImages but inline the bytes anyway.
+            // Keep the cursor and bound retries, including on subsequent pages.
+            if (limit > 1) historyLimit = limit = 1;
+            else summary = true;
         }
     }
-    return rpc('thread/turns/list', {...params, itemsView:'full'});
 }
 function rememberFinished(id) {
     if (!id || completed.has(id)) return;
@@ -911,7 +934,8 @@ async function loadTurns(thread, earlier, generation, follow = false) {
         let turns, cursor = null, replaceHistory = false;
         try {
             if (!fullHistoryOnly) {
-                const page = await turnPage(thread.id, earlier ? turnCursor : null);
+                const page = await turnPage(thread.id, earlier ? turnCursor : null,
+                    {stale, latest:follow && Boolean(historyHead)});
                 if (stale()) return;
                 turns = (page.data || []).slice().reverse(); cursor = page.nextCursor;
                 // Other Codex clients can finish many turns while this panel is
@@ -921,7 +945,7 @@ async function loadTurns(thread, earlier, generation, follow = false) {
                     let before = cursor;
                     while (before && seen.size < 3 && !seen.has(before)) {
                         seen.add(before);
-                        const older = await turnPage(thread.id,before);
+                        const older = await turnPage(thread.id,before,{stale});
                         if (stale()) return;
                         const data = older.data || [];
                         const overlap = data.findIndex(t => t.id === historyHead);
@@ -949,6 +973,16 @@ async function loadTurns(thread, earlier, generation, follow = false) {
         const initialHeight = box.scrollHeight, initialTop = box.scrollTop, pinned = atLatest(box);
         const fragment = document.createDocumentFragment();
         for (const turn of turns) {
+            const warning = historyWarnings.get(turn.id);
+            if (turn.imagesOmitted && !warning) {
+                const note = document.createElement('small');
+                note.textContent = '本轮内容过大，仅显示摘要。请在原应用中查看完整图片。';
+                fragment.append(note);
+                historyWarnings.set(turn.id,note);
+            } else if (!turn.imagesOmitted && warning) {
+                warning.remove();
+                historyWarnings.delete(turn.id);
+            }
             // Notifications can trail a history read. They must not confirm
             // an unrelated pending send, even if its own response is lost.
             if (!earlier && ['completed','failed','interrupted'].includes(turn.status))

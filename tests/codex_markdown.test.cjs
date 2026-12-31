@@ -149,7 +149,7 @@ test('task checkboxes are read-only and a table keeps headers and inline formatt
     assert.equal(table.all('td')[1].all('strong')[0].textContent, '通过');
 });
 
-const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=';
+const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
 
 test('inline and fenced code preserve literal Markdown, indentation, markup and image syntax', async () => {
     const {body, sources, copies, render, itemContent} = panel();

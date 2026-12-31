@@ -514,7 +514,7 @@ test('generation and tool images use raster data only, Markdown remains intact f
     const {ctx} = loadPanel();
     const decode = vm.runInContext('rasterUrl',ctx);
     const result = vm.runInContext('itemContent',ctx);
-    const raw = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+    const raw = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
     const url = 'data:image/png;base64,' + raw;
     for (const item of [
         {type:'imageGeneration',result:raw},
@@ -537,7 +537,61 @@ test('legacy image parameter rejection retries read only and remembers the fallb
     const {ctx} = loadPanel();
     const calls = await vm.runInContext('(async()=>{const calls=[];rpc=async(m,p)=>{calls.push([m,p.itemsView,p.deferImages]);if(p.deferImages) throw Object.assign(Error("deferImages"),{code:-32602});return {data:[]}}; await turnPage("a",null);await turnPage("a","next");return calls})()',ctx);
     assert.deepEqual(Array.from(calls,c=>Array.from(c)),[
-        ['thread/turns/list','summary',true],['thread/turns/list','full',undefined],['thread/turns/list','full',undefined]]);
+        ['thread/turns/list','full',true],['thread/turns/list','full',undefined],['thread/turns/list','full',undefined]]);
+});
+
+test('history keeps generated, tool and follow-up images omitted by Codex summaries', async () => {
+    const {run} = multitaskPanel();
+    await run(`
+        const original = rpc, visible = [];
+        const bytes = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        rpc = async (method,p) => {
+            if(method !== 'thread/turns/list') return original(method,p);
+            const items = [
+                {type:'userMessage',id:'u1',content:[{type:'text',text:'first'}]},
+                {type:'imageGeneration',id:'g',result:bytes},
+                {type:'mcpToolCall',id:'m',result:{content:[{type:'image',data:bytes}]}},
+                {type:'functionCallOutput',id:'o',output:[{type:'input_image',image_url:'data:image/png;base64,'+bytes}]},
+                {type:'userMessage',id:'u2',content:[{type:'image',url:'data:image/png;base64,'+bytes}]},
+                {type:'agentMessage',id:'a',text:'done'}
+            ];
+            return {data:[{id:'t',status:'completed',items:p.itemsView==='full'?items:[items[0],items[5]]}]};
+        };
+        message = id => ({id});
+        renderImages = (body,images) => { if(images.some(image=>image.url)) visible.push(body.id); };
+        openThread({id:'history'},false)
+    `);
+    assert.deepEqual(Array.from(run('visible')),['g','m','o','u2']);
+});
+
+test('large history retries the same cursor with a single full turn before using a marked summary', async () => {
+    const {ctx} = loadPanel(true);
+    const {calls,one,two} = await vm.runInContext(`(async()=>{
+        const calls=[];
+        rpc=async(method,p)=>{
+            calls.push([p.cursor,p.itemsView,p.limit]);
+            if(p.limit>1 || p.cursor==='earlier' && p.itemsView==='full')
+                throw Object.assign(Error('large'),{code:-32090});
+            return {data:[{id:'t',items:[]}],nextCursor:'earlier'};
+        };
+        const one=await turnPage('a','first');
+        const two=await turnPage('a',one.nextCursor);
+        return {calls,one,two};
+    })()`,ctx);
+    assert.deepEqual(Array.from(calls,c=>Array.from(c)),[
+        ['first','full',6],['first','full',1],['earlier','full',1],['earlier','summary',1]]);
+    assert.ok(!one.data[0].imagesOmitted);
+    assert.equal(two.data[0].imagesOmitted,true);
+});
+
+test('switching away or losing transport does not retry a large page on the next connection',async () => {
+    const {ctx} = loadPanel();
+    await vm.runInContext(`(async()=>{
+        let calls=0;
+        rpc=async()=>{calls++;throw Object.assign(Error("large"),{code:-32090});};
+        await turnPage('a',null,{stale:()=>true}).catch(()=>{});
+        if(calls!==1) throw Error('retried stale page');
+    })()`,ctx);
 });
 
 test('a deferred image that arrives after switching conversations is discarded', async () => {

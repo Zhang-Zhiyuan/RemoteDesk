@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const script = new vm.Script(fs.readFileSync(path.join(__dirname, '../src/RemoteDesk.Codex/images.js'), 'utf8'));
-const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const ref = (itemId, threadId = 'a') => ({label:'附图', params:{threadId, turnId:'turn', itemId, index:0}});
 
