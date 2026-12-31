@@ -16,6 +16,9 @@ internal static class DialogDpiProbe
         (string Name, Func<Form> Create)[] factories = [
             ("file-confirm", () => new FileTransferConfirmationDialog("确认文件传输", "发送文件到远端", items,
                 "文件夹会打包为 ZIP。若重名会自动改名；完成后显示实际保存位置。")),
+            ("file-batch", () => new FileTransferConfirmationDialog("确认发送文件", "以下文件将发送到远端接收目录。",
+                [items[0], new("文件夹", @"C:\测试\Images & Files", "Images & Files.zip", 0, "/tmp/Images & Files.zip")],
+                "将打包文件夹，接收端如有重名会自动改名。")),
             ("file-result", () => new FileTransferResultDialog("已发送 1 项，未完成 1 项。",
                 "已保存：" + items[0].DestinationPath + "\r\n未完成：另一个文档.txt\r\n远端磁盘空间不足")),
             ("file-tasks", () => new FileTransferTasksWindow(() => [task], (_, _) => Task.FromResult(false))),
@@ -46,12 +49,17 @@ internal static class DialogDpiProbe
                     form.MinimumSize = Size.Empty;
                     // A small physical monitor at high DPI deliberately offers
                     // fewer logical pixels, exercising scrolling and wrapping.
-                    form.ClientSize = new Size(Math.Min(1280, ResponsiveWindowLayout.ScaleLogical(logicalSize.Width, dpi)),
+                    // The native frame still uses the physical monitor's DPI.
+                    // Setting ClientSize asks WinForms to *predict* its border
+                    // from the simulated DPI, leaving a stale client rectangle.
+                    Size target = new(Math.Min(1280, ResponsiveWindowLayout.ScaleLogical(logicalSize.Width, dpi)),
                         Math.Min(800, ResponsiveWindowLayout.ScaleLogical(logicalSize.Height, dpi)));
+                    form.Size = target + (form.Size - form.ClientSize);
                     var scroll = (ScrollableControl)form.Controls[0];
                     scroll.AutoScrollPosition = Point.Empty;
                     SyntheticDpi.Pump();
                     var issues = new List<string>();
+                    if (form.ClientSize != target) issues.Add($"Requested {target} client, got {form.ClientSize}");
                     string stem = $"{factory.Name}-{index++}-{dpi}-{logicalSize.Width}";
                     void Capture(string suffix)
                     {
@@ -60,6 +68,23 @@ internal static class DialogDpiProbe
                         bitmap.Save(Path.Combine(output, stem + suffix + ".png"));
                     }
                     Capture("");
+                    if (factory.Name.StartsWith("file-", StringComparison.Ordinal))
+                    {
+                        var footer = form.Controls.OfType<FlowLayoutPanel>().Single();
+                        var displayed = footer.Controls.OfType<Button>().Where(button => button.Visible).ToArray();
+                        if (displayed.Length == 0 || !form.ClientRectangle.Contains(footer.Bounds) ||
+                            footer.Bounds.IntersectsWith(scroll.Bounds) || footer.Dock != DockStyle.Bottom)
+                            issues.Add($"Pinned file actions unavailable: client {form.ClientRectangle} " +
+                                $"footer {footer.Bounds} viewport {scroll.Bounds} buttons {displayed.Length}");
+                        foreach (var button in displayed)
+                        {
+                            Size preferred = button.GetPreferredSize(Size.Empty);
+                            if (!footer.ClientRectangle.Contains(button.Bounds) || button.Width + 2 < preferred.Width ||
+                                button.Height + 2 < preferred.Height || displayed.Any(other =>
+                                    other != button && button.Bounds.IntersectsWith(other.Bounds)))
+                                issues.Add($"File action clipped: {button.Text} {button.Bounds}, preferred {preferred}");
+                        }
+                    }
                     foreach (Control control in SyntheticDpi.Descendants(scroll).Where(c => c.Visible &&
                         c is Button or CheckBox or TextBox or NumericUpDown or ListView or DataGridView))
                     {
@@ -100,6 +125,20 @@ internal static class DialogDpiProbe
                     }
                     foreach (DataGridView grid in SyntheticDpi.Descendants(scroll).OfType<DataGridView>())
                     {
+                        if (factory.Name == "file-batch")
+                        {
+                            var details = SyntheticDpi.Descendants(scroll).OfType<TextBox>().Single();
+                            foreach (int row in new[] { 1, 0 })
+                            {
+                                grid.CurrentCell = grid.Rows[row].Cells[2];
+                                SyntheticDpi.Pump();
+                                string destination = row == 1 ? "/tmp/Images & Files.zip" : items[0].DestinationPath!;
+                                if (!details.Text.Contains(destination, StringComparison.Ordinal))
+                                    issues.Add($"Selection for row {row} did not update the destination");
+                            }
+                        }
+                        if (grid.Controls.OfType<HScrollBar>().Any(c => c.Visible))
+                            issues.Add($"Grid needs horizontal scrolling at {grid.ClientSize}");
                         int textHeight = TextRenderer.MeasureText("类型", grid.ColumnHeadersDefaultCellStyle.Font ?? grid.Font).Height;
                         if (grid.ColumnHeadersHeight < textHeight + 4)
                             issues.Add($"Grid header clipped: {grid.ColumnHeadersHeight} needs {textHeight + 4}");

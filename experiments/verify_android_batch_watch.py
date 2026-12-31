@@ -200,12 +200,19 @@ def main():
             wait(first_chunk.is_set)
             if not legacy:
                 screenshot("batch-progress")
+                adb("shell", "input", "keyevent", "KEYCODE_BACK")
+                tap("更多")
+                screenshot("batch-collapsed")
+                check("back hides progress without cancelling the active upload",
+                      state().get("fileBusy") and not peer["cancelled"])
+                tap("查看传输进度")
             tap("取消剩余")
             if legacy:
                 wait(lambda: "当前文件将继续完成" in state().get("fileBatch", ""))
                 screenshot("legacy-finishing-current")
                 check("legacy peer clearly explains that only pending files are cancelled",
                       "当前文件将继续完成" in state().get("fileBatch", ""))
+                tap("收起")
         finally:
             action("release_document")
 
@@ -285,6 +292,11 @@ def main():
         check("peer without Cancel finishes the active file, withholds later file and sends no unsupported Cancel",
             len(peer["starts"]) == starts + 1 and len(peer["cancelled"]) == cancelled and "已确认保存 1" in state().get("fileBatch", "") and "取消 1" in state().get("fileBatch", ""))
         check("legacy active file completed with exact bytes", Path(peer["files"][-1]).read_bytes() == bytes([3]) * (8 * 1024 * 1024))
+        # Completing a collapsed transfer must not interrupt the desktop.
+        tap("更多"); tap("上次传输结果")
+        receipt = ET.tostring(tree(), encoding="unicode")
+        check("reopened result includes the retained save receipt and cancellation",
+              "已确认保存 1" in receipt and "取消 1" in receipt)
         screenshot("legacy-cancel-results"); tap("知道了")
 
         omit_receipts.set()

@@ -94,11 +94,9 @@ public sealed partial class MainForm : Form
     private Button _diagnoseConnectionButton = null!;
     private Button _sendClipboardButton = null!;
     private Button _readClipboardButton = null!;
-    private Button _sendFileButton = null!;
+    private readonly ViewerFileMenu _viewerFileMenu = new();
+    private bool _selectingOrSendingFiles;
     private Button _sendAccountPackageButton = null!;
-    private Button _pasteFilesButton = null!;
-    private Button _pullRemoteFilesButton = null!;
-    private Button _openReceivedFilesButton = null!;
     private Button _remoteUpdateButton = null!;
     private Button _viewerToggleButton = null!;
     private Label _viewerStatusLabel = null!;
@@ -1185,18 +1183,10 @@ public sealed partial class MainForm : Form
             SurfaceBackColor,
             DangerColor,
             DangerColor);
-        _sendClipboardButton = CreateSecondaryButton("发送剪贴板");
+        _sendClipboardButton = CreateSecondaryButton("发送剪贴板文字");
         _sendClipboardButton.Enabled = false;
-        _readClipboardButton = CreateSecondaryButton("读取剪贴板");
+        _readClipboardButton = CreateSecondaryButton("取回剪贴板文字");
         _readClipboardButton.Enabled = false;
-        _sendFileButton = CreateSecondaryButton("发送文件");
-        _sendFileButton.Enabled = false;
-        _pasteFilesButton = CreateSecondaryButton("粘贴文件");
-        _pasteFilesButton.Enabled = false;
-        _pullRemoteFilesButton = CreateSecondaryButton(RemoteFilePullUi.DefaultButtonText);
-        _pullRemoteFilesButton.Enabled = false;
-        _openReceivedFilesButton = CreateSecondaryButton("接收目录");
-        _transferTasksButton = CreateSecondaryButton("传输任务");
         _viewerInputPauseButton = CreateSecondaryButton("仅观看：关");
         _viewerInputPauseButton.Enabled = false;
         _remoteUpdateButton = CreateSecondaryButton("同步程序版本");
@@ -1230,7 +1220,8 @@ public sealed partial class MainForm : Form
         _directSshButton = CreateSecondaryButton("SSH · 选择系统…");
         _directSshButton.Click += (_, _) => OpenDirectSsh();
         toolbar.Controls.Add(_directSshButton);
-        const string toolsDescription = "远程屏幕、仅观看、剪贴板、文件传输和版本更新";
+        toolbar.Controls.Add(CreateViewerFileMenuButton());
+        const string toolsDescription = "远程屏幕、仅观看、文字剪贴板和版本更新";
         var toolsToggle = CreateSecondaryButton("展开会话工具 ▾");
         toolsToggle.Name = "viewerToolsToggle";
         toolsToggle.AccessibleDescription = toolsDescription;
@@ -1240,9 +1231,7 @@ public sealed partial class MainForm : Form
         Control[] sessionTools =
         [
             CreateNonWrappingToolbarField("远程屏幕", _viewerCaptureTargetBox),
-            _viewerInputPauseButton, _sendClipboardButton, _readClipboardButton,
-            _sendFileButton, _pasteFilesButton, _pullRemoteFilesButton, _openReceivedFilesButton,
-            _transferTasksButton, _remoteUpdateButton
+            _viewerInputPauseButton, _sendClipboardButton, _readClipboardButton, _remoteUpdateButton
         ];
         foreach (Control tool in sessionTools) tool.Visible = false;
         toolbar.Controls.AddRange(sessionTools);
@@ -1680,9 +1669,6 @@ public sealed partial class MainForm : Form
             _remoteFilePullStatusStage = RemoteFilePullStatusStage.Other;
         }
 
-        _pullRemoteFilesButton.Text = pending
-            ? RemoteFilePullUi.GetButtonText(_remoteFilePullStatusStage)
-            : RemoteFilePullUi.DefaultButtonText;
         _remoteFilePullProgressBar.MarqueeAnimationSpeed = pending ? 24 : 0;
         _remoteFilePullProgressBar.Visible = pending;
         ApplyViewerCapabilityState(_viewerClient.IsConnected);
@@ -1723,9 +1709,7 @@ public sealed partial class MainForm : Form
         SetToolTip(_viewerCaptureTargetBox, "连接后可切换远程屏幕。");
         SetToolTip(_relayConnectButton, ViewerVideoModeDescription);
         SetToolTip(_viewerStatusLabel, "右键可复制当前状态，或打开本机文件接收目录。");
-        SetToolTip(_openReceivedFilesButton, "打开本机 RemoteDesk 文件接收目录，连接断开时也可使用。");
-        SetToolTip(_transferTasksButton, "查看发送、取回文件的进度和保存回执；取消单个任务不会断开远程桌面。");
-        SetToolTip(_viewerInputPauseButton, "暂停或恢复此连接的键鼠、粘贴和剪贴板写入。画面与已确认的文件传输继续，重连保留此选择。");
+        SetToolTip(_viewerInputPauseButton, "暂停或恢复此连接的键鼠、粘贴和剪贴板写入。仍可确认收发文件，重连后保留此选择。");
         SetToolTip(
             _relayConfigureButton,
             "通过 SSH 部署中继。兼容版本可保留现有连接，需重启时会先检查中继是否空闲。");
@@ -2531,11 +2515,12 @@ public sealed partial class MainForm : Form
         _viewerCaptureTargetBox.SelectedIndexChanged += async (_, _) => await ViewerCaptureTargetChangedAsync();
         _sendClipboardButton.Click += async (_, _) => await SendClipboardAsync();
         _readClipboardButton.Click += async (_, _) => await ReadClipboardAsync();
-        _sendFileButton.Click += async (_, _) => await SendFileAsync();
-        _pasteFilesButton.Click += async (_, _) => await PasteClipboardFilesFromMainAsync();
-        _pullRemoteFilesButton.Click += async (_, _) => await PullRemoteClipboardFilesAsync();
-        _openReceivedFilesButton.Click += (_, _) => OpenReceivedFilesDirectory();
-        _transferTasksButton.Click += (_, _) => ShowTransferTasks();
+        _viewerFileMenu.SendFiles.Click += async (_, _) => await SendFileAsync(folder: false);
+        _viewerFileMenu.SendFolder.Click += async (_, _) => await SendFileAsync(folder: true);
+        _viewerFileMenu.SendClipboardFiles.Click += async (_, _) => await PasteClipboardFilesFromMainAsync();
+        _viewerFileMenu.Pull.Click += async (_, _) => await PullRemoteClipboardFilesAsync();
+        _viewerFileMenu.OpenDirectory.Click += (_, _) => OpenReceivedFilesDirectory();
+        _viewerFileMenu.Tasks.Click += (_, _) => ShowTransferTasks();
         _viewerInputPauseButton.Click += (_, _) => _viewerClient.SetLocalInputPaused(!_viewerClient.IsLocalInputPaused);
         _viewerClient.LocalInputPausedChanged += OnViewerLocalInputPausedChanged;
         _remoteUpdateButton.Click += async (_, _) => await SynchronizeRemoteUpdateAsync();
@@ -7506,8 +7491,9 @@ public sealed partial class MainForm : Form
         }
     }
 
-    private async Task SendFileAsync()
+    private async Task SendFileAsync(bool folder)
     {
+        if (_selectingOrSendingFiles || _pastingClipboardFilesFromMain || _isClosing) return;
         long fileGeneration = _viewerClient.InputConnectionGeneration;
         if (!CanConnectedViewer(RemoteDeviceCapabilities.FileReceive))
         {
@@ -7515,37 +7501,28 @@ public sealed partial class MainForm : Form
             return;
         }
 
-        using var dialog = new OpenFileDialog
-        {
-            Title = "选择要发送到被控端的文件",
-            CheckFileExists = true,
-            Multiselect = true
-        };
-
-        if (dialog.ShowDialog(this) != DialogResult.OK)
-        {
-            return;
-        }
-
+        _selectingOrSendingFiles = true;
         try
         {
+            string[]? paths = RemoteViewerWindow.SelectOutgoingFiles(this, folder);
+            if (paths is null || _isClosing || IsDisposed) return;
+            EnsureFileTargetCurrent(fileGeneration);
             SetViewerStatus("正在读取文件信息...", MutedTextColor);
             FileTransferConfirmationPreview preview = await _viewerClient.PrepareFileTransferPreviewAsync(
-                dialog.FileNames,
+                paths,
                 maxFiles: MaxClipboardFilePasteCount,
                 fileGeneration);
             if (!ConfirmOutgoingFileTransfer(
                 fileGeneration,
                 preview,
-                "确认发送文件",
-                "即将发送以下文件到被控端。"))
+                folder ? "确认发送文件夹" : "确认发送文件",
+                folder ? "文件夹将打包为 ZIP，发送到远端接收目录。" : "以下文件将发送到远端接收目录。"))
             {
                 SetViewerStatus("已取消文件传输。", MutedTextColor);
                 return;
             }
 
-            _sendFileButton.Enabled = false;
-            ShowTransferTasks();
+            FileTransferTasksWindow.ShowIfSlow(this, _viewerClient, RemoteFileTransferDirection.Upload);
             SetViewerStatus("正在准备发送文件...", MutedTextColor);
             RemoteFilePasteResult result = await _viewerClient.SendFilePastePlanToRemoteAsync(preview.Plan, "发送文件失败", fileGeneration);
             if (!_isClosing && !IsDisposed) FileTransferResultDialog.ShowResults(this, result, preview.Note);
@@ -7563,6 +7540,7 @@ public sealed partial class MainForm : Form
         }
         finally
         {
+            _selectingOrSendingFiles = false;
             if (!_isClosing && !IsDisposed)
             {
                 ApplyViewerCapabilityState(_viewerClient.IsConnected);
@@ -7778,8 +7756,9 @@ public sealed partial class MainForm : Form
     private async Task PasteClipboardFilesFromMainAsync()
     {
         long fileGeneration = _viewerClient.InputConnectionGeneration;
-        if (_pastingClipboardFilesFromMain)
+        if (_pastingClipboardFilesFromMain || _selectingOrSendingFiles)
         {
+            SetViewerStatus("本机正在发送文件，可在“文件传输 → 传输任务”查看进度。", MutedTextColor);
             return;
         }
 
@@ -7790,14 +7769,13 @@ public sealed partial class MainForm : Form
         }
 
         _pastingClipboardFilesFromMain = true;
-        _pasteFilesButton.Enabled = false;
         try
         {
             IReadOnlyList<string> clipboardFiles = await ClipboardTextService.GetFileDropListAsync();
             if (clipboardFiles.Count == 0)
             {
                 SetViewerStatus(
-                    "本机剪贴板没有可发送的文件。请先在资源管理器复制文件或文件夹，再点击“粘贴文件”或在远程窗口按 Ctrl+V。",
+                    "请先在资源管理器复制文件或文件夹，再选择“文件传输 → 发送已复制的文件”或按 Ctrl+V。",
                     MutedTextColor);
                 return;
             }
@@ -7810,15 +7788,15 @@ public sealed partial class MainForm : Form
             if (!ConfirmOutgoingFileTransfer(
                 fileGeneration,
                 preview,
-                "确认粘贴文件",
-                "即将把本机剪贴板文件发送到被控端。"))
+                "确认发送已复制的文件",
+                "以下文件将发送到远端接收目录。"))
             {
                 SetViewerStatus("已取消剪贴板文件传输。", MutedTextColor);
                 return;
             }
 
             SetViewerStatus("正在发送剪贴板文件...", MutedTextColor);
-            ShowTransferTasks();
+            FileTransferTasksWindow.ShowIfSlow(this, _viewerClient, RemoteFileTransferDirection.Upload);
             RemoteFilePasteResult result = await _viewerClient.SendFilePastePlanToRemoteAsync(preview.Plan, expectedGeneration: fileGeneration);
             string status = RemoteViewerWindow.FormatClipboardFilePasteStatus(result, MaxClipboardFilePasteCount);
             Color statusColor = result.FailedFiles > 0
@@ -7894,12 +7872,12 @@ public sealed partial class MainForm : Form
     private bool ConfirmRemoteClipboardFileTransfer(
         IReadOnlyList<FileTransferConfirmationItem> items,
         string? note)
-        => ConfirmRemoteClipboardFileTransfer(items, note, null);
+        => ConfirmRemoteClipboardFileTransfer(items, note, null, _viewerClient);
 
     private bool ConfirmRemoteClipboardFileTransfer(
         IReadOnlyList<FileTransferConfirmationItem> items,
         string? note,
-        RemoteViewerWindow? requestedWindow)
+        RemoteViewerWindow? requestedWindow, RemoteViewerClient client)
     {
         if (_isClosing || IsDisposed || !IsHandleCreated || items.Count == 0)
         {
@@ -7916,12 +7894,14 @@ public sealed partial class MainForm : Form
             }
 
             SetViewerStatus($"远端准备取回 {items.Count} 项文件，等待确认。", MutedTextColor);
+            Form owner = requestedWindow is { IsDisposed: false, Visible: true } ? requestedWindow : GetRemoteFileConfirmationOwner();
             confirmed = FileTransferConfirmation.Confirm(
-                requestedWindow is { IsDisposed: false, Visible: true } ? requestedWindow : GetRemoteFileConfirmationOwner(),
+                owner,
                 "确认取回远端文件",
-                "被控端准备把以下文件传回本机。确认后会保存到本机接收目录，并自动放入本机文件剪贴板，可在资源管理器按 Ctrl+V。",
+                "以下文件将保存到本机接收目录。若期间复制了其他内容，请在“传输任务”中重新复制文件。",
                 items,
                 note);
+            if (confirmed) FileTransferTasksWindow.ShowIfSlow(owner, client, RemoteFileTransferDirection.Download);
             SetViewerStatus(
                 confirmed
                     ? "已确认取回远端文件，正在接收…"
@@ -7948,7 +7928,7 @@ public sealed partial class MainForm : Form
         return confirmed;
     }
 
-    private IWin32Window GetRemoteFileConfirmationOwner()
+    private Form GetRemoteFileConfirmationOwner()
     {
         if (_viewerWindow is { IsDisposed: false, Visible: true } viewerWindow)
         {
@@ -7974,7 +7954,6 @@ public sealed partial class MainForm : Form
 
         _remoteFilePullStatusStage = RemoteFilePullStatusStage.Waiting;
         SetRemoteFilePullPending(true);
-        ShowTransferTasks();
         try
         {
             SetViewerStatus(
@@ -8322,13 +8301,7 @@ public sealed partial class MainForm : Form
         _viewerInputPauseButton.Enabled = connected || _viewerClient.IsLocalInputPaused;
         _viewerInputPauseButton.Text = _viewerClient.IsLocalInputPaused ? "仅观看：开" : "仅观看：关";
         _readClipboardButton.Enabled = connected && capabilities.HasFlag(RemoteDeviceCapabilities.ClipboardText);
-        _sendFileButton.Enabled = connected && capabilities.HasFlag(RemoteDeviceCapabilities.FileReceive);
-        _pasteFilesButton.Enabled = !_pastingClipboardFilesFromMain &&
-            connected &&
-            capabilities.HasFlag(RemoteDeviceCapabilities.FileReceive);
-        _pullRemoteFilesButton.Enabled = !_pullingRemoteFilesFromMain &&
-            connected &&
-            capabilities.HasFlag(RemoteDeviceCapabilities.FileSend);
+        UpdateViewerFileMenu(connected, capabilities);
         _remoteUpdateButton.Enabled =
             connected &&
             RemoteUpdater.CanApplyRemoteUpdate &&
@@ -8349,39 +8322,18 @@ public sealed partial class MainForm : Form
     private void UpdateViewerCapabilityToolTips(bool connected, RemoteDeviceCapabilities capabilities)
     {
         string disconnected = "连接成功后可用。";
-        string checksumSuffix = capabilities.HasFlag(RemoteDeviceCapabilities.FileChecksum)
-            ? " 支持时会自动校验 SHA-256。"
-            : string.Empty;
         SetToolTip(
             _sendClipboardButton,
             _viewerClient.IsLocalInputPaused ? "仅观看已开启；恢复控制后才能向远端写入剪贴板。" :
             connected && capabilities.HasFlag(RemoteDeviceCapabilities.ClipboardText)
-                ? "把本机文本剪贴板写入远端；远程窗口 Ctrl+V 使用远端剪贴板。"
+                ? "把本机复制的文字写入远端剪贴板。发送文件请使用“文件传输”。"
                 : disconnected);
         SetToolTip(
             _readClipboardButton,
             connected && capabilities.HasFlag(RemoteDeviceCapabilities.ClipboardText)
                 ? "读取远端文本剪贴板到本机。远程窗口 Ctrl+C/Ctrl+X 后也会自动读取。"
                 : disconnected);
-        SetToolTip(
-            _sendFileButton,
-            connected && capabilities.HasFlag(RemoteDeviceCapabilities.FileReceive)
-                ? $"选择本机文件发送到远端接收目录（一次最多 {MaxClipboardFilePasteCount} 项）；传输前确认清单，传输任务中可查看进度和取消。{checksumSuffix}"
-                : disconnected);
         SetToolTip(_sendAccountPackageButton, connected ? "在当前远端登录 Codex 或 Claude Code。" : "在本机终端打开 Codex 或 Claude Code 官方登录。");
-        SetToolTip(
-            _pasteFilesButton,
-            connected && capabilities.HasFlag(RemoteDeviceCapabilities.FileReceive)
-                ? capabilities.HasFlag(RemoteDeviceCapabilities.FileDropPaste)
-                    ? $"把资源管理器已复制的本机文件发送到远端；远程窗口拖放会尝试粘贴到远端当前位置。{checksumSuffix}"
-                    : $"把资源管理器已复制的本机文件发送到远端下载目录。{checksumSuffix}"
-                : disconnected);
-        SetToolTip(
-            _pullRemoteFilesButton,
-            connected && capabilities.HasFlag(RemoteDeviceCapabilities.FileSend)
-                ? RemoteFilePullUi.BuildAvailableToolTip(
-                    capabilities.HasFlag(RemoteDeviceCapabilities.FileChecksum))
-                : disconnected);
         SetToolTip(
             _remoteUpdateButton,
             connected && capabilities.HasFlag(RemoteDeviceCapabilities.RemoteUpdate)

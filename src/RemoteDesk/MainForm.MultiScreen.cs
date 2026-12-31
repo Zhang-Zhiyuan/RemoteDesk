@@ -82,7 +82,7 @@ public sealed partial class MainForm
                 screen.Window.CloseAfterDisconnect();
             }
         });
-        client.ConfirmRemoteClipboardFileTransfer = (items, note) => ConfirmRemoteClipboardFileTransfer(items, note, screen.Window);
+        client.ConfirmRemoteClipboardFileTransfer = (items, note) => ConfirmRemoteClipboardFileTransfer(items, note, screen.Window, client);
         try
         {
             if (connection.RelayRoute is { } relay)

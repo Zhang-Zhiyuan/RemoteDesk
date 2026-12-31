@@ -159,7 +159,12 @@ internal static class MainFormClippingProbe
                             !diagnose.Parent!.RectangleToScreen(diagnose.Parent.ClientRectangle)
                                 .Contains(diagnose.RectangleToScreen(diagnose.ClientRectangle)))
                             issues.Add($"{prefix}: connection diagnosis is hidden or clipped while session tools are collapsed");
-                        var tasks = Field<Button>(main, "_transferTasksButton");
+                        var inputPause = Field<Button>(main, "_viewerInputPauseButton");
+                        var files = Descendants(page).OfType<Button>().Single(b => b.Name == "viewerFileMenuButton");
+                        if (!files.Visible || !files.Enabled || !files.TabStop ||
+                            files.ContextMenuStrip is not ViewerFileMenu menu || !menu.OpenDirectory.Enabled ||
+                            !menu.Tasks.Enabled || menu.SendFiles.Enabled || menu.SendFolder.Enabled || menu.Pull.Enabled)
+                            issues.Add($"{prefix}: disconnected file actions should offer local tasks and received files");
                         var toolbar = toolsToggle.Parent!;
                         var ssh = Field<Button>(main, "_directSshButton");
                         string originalTarget = ssh.Text;
@@ -168,10 +173,10 @@ internal static class MainFormClippingProbe
                             issues.Add($"{prefix}: changing SSH target clips a connection action");
                         ssh.Text = originalTarget; Pump();
                         collapsedHeight = toolbar.Height;
-                        if (!toolsToggle.Visible || tasks.Visible || !Field<Button>(main, "_viewerToggleButton").Visible)
+                        if (!toolsToggle.Visible || inputPause.Visible || !Field<Button>(main, "_viewerToggleButton").Visible)
                             issues.Add($"{prefix}: initial connection actions are incorrect");
                         toolsToggle.PerformClick(); Pump();
-                        if (!tasks.Visible || toolbar.Height <= collapsedHeight)
+                        if (!inputPause.Visible || toolbar.Height <= collapsedHeight)
                             issues.Add($"{prefix}: secondary actions did not expand");
                         Save(main, Path.Combine(output, prefix + "-tools.png"));
                     }
@@ -220,7 +225,7 @@ internal static class MainFormClippingProbe
                     if (toolsToggle is not null)
                     {
                         toolsToggle.PerformClick(); Pump();
-                        if (Field<Button>(main, "_transferTasksButton").Visible || toolsToggle.Parent!.Height != collapsedHeight)
+                        if (Field<Button>(main, "_viewerInputPauseButton").Visible || toolsToggle.Parent!.Height != collapsedHeight)
                             issues.Add($"{prefix}: collapsing tools did not restore the connection layout");
                     }
                     if (page.HorizontalScroll.Visible) issues.Add($"{prefix}: unexpected whole-page horizontal scroll");

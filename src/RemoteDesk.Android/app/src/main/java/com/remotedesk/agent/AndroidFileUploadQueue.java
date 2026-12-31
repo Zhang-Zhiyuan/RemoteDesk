@@ -109,6 +109,23 @@ final class AndroidFileUploadQueue<T> {
         return "文件传输结果";
     }
 
+    // Keep the active item visible even when the queue is longer than the
+    // viewport. Full per-file receipts remain available in the final report.
+    synchronized String progressText() {
+        if (cancelled && sender != null) return cancellationStatus();
+        for (int i = 0; i < entries.size(); i++) {
+            Entry<T> entry = entries.get(i);
+            if (entry.state != State.SENDING) continue;
+            String prefix = "正在发送 " + entry.name + "：";
+            String detail = entry.detail.startsWith(prefix) ? entry.detail.substring(prefix.length()) : entry.detail;
+            return "第 " + (i + 1) + " / " + entries.size() + " 个文件  ·  " + detail + "\n" + entry.name;
+        }
+        if (cancelled) return "正在核对已发送的文件…";
+        for (Entry<T> entry : entries) if (entry.state == State.WAITING)
+            return "准备发送 " + entries.size() + " 个文件…";
+        return statusLine();
+    }
+
     synchronized String statusLine() {
         int saved = 0, unconfirmed = 0, failed = 0, stopped = 0;
         for (Entry<T> entry : entries) {
@@ -118,7 +135,8 @@ final class AndroidFileUploadQueue<T> {
             else if (entry.state == State.CANCELLED) stopped++;
         }
         StringBuilder text = new StringBuilder("共 ").append(entries.size()).append(" 个文件 · 已确认保存 ")
-            .append(saved).append(" · 已发送待核实 ").append(unconfirmed);
+            .append(saved);
+        if (unconfirmed > 0) text.append(" · 已发送待核实 ").append(unconfirmed);
         if (failed > 0) text.append(" · 失败 ").append(failed);
         if (stopped > 0) text.append(" · 取消 ").append(stopped);
         return text.toString();

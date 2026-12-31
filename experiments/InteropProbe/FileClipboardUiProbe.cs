@@ -111,6 +111,44 @@ internal static class FileClipboardUiProbe
                     BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!)
                     await Task.Delay(20, deadline.Token);
             }
+            else if (privateDesktop && accept)
+            {
+                // Queue a real paste behind a busy writer. This avoids relying
+                // on WAN bandwidth to trigger the delayed progress window.
+                var writer = (SemaphoreSlim)typeof(RemoteViewerClient).GetField("_fileTransferLock",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+                await writer.WaitAsync(deadline.Token);
+                Task paste;
+                try
+                {
+                    window.Activate();
+                    paste = (Task)Invoke(window, "PasteClipboardFilesToRemoteAsync", (object)new[] { source })!;
+                    // A hidden station has no system foreground window. Give
+                    // the viewer activity within its own thread's input queue.
+                    SetActiveWindow(window.Handle);
+                    picture.Focus();
+                    bool initialFocus = window.ContainsFocus;
+                    FileTransferTasksWindow? panel = null;
+                    // Show() posts Shown, which populates the native ListView.
+                    for (int i = 0; i < 100 && !paste.IsCompleted; i++)
+                    {
+                        await Task.Delay(30, deadline.Token);
+                        panel = Application.OpenForms.OfType<FileTransferTasksWindow>().SingleOrDefault();
+                        if (panel?.TasksForTests.SelectedItems.Count == 1) break;
+                    }
+                    if (panel is null || !panel.Visible || panel.TasksForTests.SelectedItems.Count != 1 ||
+                        panel.TasksForTests.SelectedItems[0].Tag is not RemoteFileTransferTaskSnapshot
+                        { State: RemoteFileTransferTaskState.Queued } || !window.ContainsFocus)
+                        throw new InvalidOperationException($"Delayed panel: visible={panel?.Visible}, " +
+                            $"selected={panel?.TasksForTests.SelectedItems.Count}, focus={initialFocus} -> {window.ContainsFocus}," +
+                            $" panelFocus={panel?.ContainsFocus}, panelControl={panel?.ActiveControl?.GetType().Name}");
+                    SaveDialog(panel, Path.Combine(Path.GetDirectoryName(received)!, "queued-task.png"));
+                    panel.Close();
+                    results.Add(new { name = "slow paste shows a non-activating task panel; closing it allows the writer to continue", passed = true });
+                }
+                finally { writer.Release(); }
+                await paste.WaitAsync(deadline.Token);
+            }
             else await ((Task)Invoke(window, "PasteClipboardFilesToRemoteAsync", (object)new[] { source })!).WaitAsync(deadline.Token);
             string[] added = Directory.GetFiles(received).Except(before).ToArray();
             bool passed = sawConfirmation && exactPreview && !transferredBeforeConfirmation && (accept
@@ -201,6 +239,7 @@ internal static class FileClipboardUiProbe
             foreach (Control nested in Descendants(child)) yield return nested;
         }
     }
+    [DllImport("user32.dll")] private static extern nint SetActiveWindow(nint hwnd);
     private static void SaveDialog(Form dialog, string path)
     {
         using var bitmap = new Bitmap(dialog.Width, dialog.Height);

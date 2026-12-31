@@ -13,6 +13,16 @@ from uuid import uuid4
 import remotedesk_protocol_probe as wire
 
 
+def format_transfer_bytes(bytes_count: int) -> str:
+    units = ("B", "KB", "MB", "GB")
+    value = float(max(0, bytes_count))
+    unit_index = 0
+    while value >= 1024 and unit_index < len(units) - 1:
+        value /= 1024
+        unit_index += 1
+    return f"{int(value)} B" if unit_index == 0 else f"{value:.1f} {units[unit_index]}"
+
+
 @dataclass(frozen=True)
 class ReceivedFile:
     """Only created from the local receiver's committed destination."""
@@ -457,6 +467,7 @@ class TransferTaskPanel:
         from tkinter import font as tkfont, ttk
         self.app = app
         self.rows = OrderedDict()
+        self._notice = None
         self._tkfont = tkfont
         self.window = tk.Toplevel(app.root, class_="RemoteDesk")
         self.window.title("传输任务")
@@ -468,11 +479,14 @@ class TransferTaskPanel:
         frame.grid(sticky="nsew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=2)
-        frame.rowconfigure(3, weight=1)
+        frame.rowconfigure(4, weight=1)
         self._style = ttk.Style(self.window)
+        self._columns = ("direction", "phase", "bytes")
+        self._shown = self._columns
+        self._show_after_layout = None
         self.tree = ttk.Treeview(frame, columns=("direction", "phase", "bytes"), height=1,
                                  selectmode="browse", style="TransferTasks.Treeview")
-        for column, title in (("#0", "文件 / 任务"), ("direction", "方向"), ("phase", "阶段"), ("bytes", "当前文件字节数")):
+        for column, title in (("#0", "文件 / 任务"), ("direction", "方向"), ("phase", "状态"), ("bytes", "当前文件进度")):
             self.tree.heading(column, text=title)
         self._configure_metrics()
         self.tree.bind("<<ThemeChanged>>", self._configure_metrics)
@@ -482,19 +496,26 @@ class TransferTaskPanel:
         x = ttk.Scrollbar(frame, orient="horizontal", command=self.tree.xview)
         x.grid(row=1, column=0, sticky="ew")
         self.tree.configure(yscrollcommand=y.set, xscrollcommand=x.set)
+        self.status = ttk.Label(frame, text="暂无传输任务", width=1, anchor="w")
+        self.status.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 3))
         self.progress = ttk.Progressbar(frame, mode="determinate", maximum=1)
-        self.progress.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        self.details = tk.Text(frame, height=1, wrap="word", state="disabled")
+        self.progress.grid(row=3, column=0, columnspan=2, sticky="ew")
+        self.details = tk.Text(frame, height=1, width=1, wrap="char", state="disabled",
+                               font="TkDefaultFont", relief="flat", padx=6, pady=4)
         self.detail_task_id = None
         self.detail_text = ""
-        self.details.grid(row=3, column=0, sticky="nsew", pady=8)
+        self.details.grid(row=4, column=0, sticky="nsew", pady=8)
         details_scroll = ttk.Scrollbar(frame, orient="vertical", command=self.details.yview)
-        details_scroll.grid(row=3, column=1, sticky="ns", pady=8)
+        details_scroll.grid(row=4, column=1, sticky="ns", pady=8)
         self.details.configure(yscrollcommand=details_scroll.set)
-        self.cancel_button = ttk.Button(frame, text="取消选中任务", command=self.cancel, state="disabled")
-        self.cancel_button.grid(row=4, column=0, sticky="e")
-        self.copy_button = ttk.Button(frame, text="复制文件", command=self.copy_files, state="disabled")
-        self.copy_button.grid(row=4, column=0, sticky="w")
+        actions = ttk.Frame(frame)
+        actions.grid(row=5, column=0, columnspan=2, sticky="ew")
+        actions.columnconfigure(1, weight=1)
+        self.close_button = ttk.Button(actions, text="关闭面板", command=self.close, width=0)
+        self.close_button.grid(row=0, column=2, sticky="e")
+        self.cancel_button = ttk.Button(actions, text="取消本批", command=self.cancel, state="disabled", width=0)
+        self.copy_button = ttk.Button(actions, text="复制文件", command=self.copy_files, state="disabled", width=0)
+        self._set_details(None, "发送或取回文件后，在这里查看进度和实际保存位置。")
         self.tree.bind("<Control-c>", self._copy_shortcut)
         self._drag_row = None
         self._can_drag = False
@@ -507,25 +528,44 @@ class TransferTaskPanel:
         except tk.TclError:
             pass  # Clipboard copy works with plain Tk.
         self.tree.bind("<<TreeviewSelect>>", self.select)
+        self.tree.bind("<Configure>", self._on_tree_size)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.bind("<Escape>", lambda _event: self.close())
 
     def update(self, owner, task):
         self.rows[task.id] = (owner, task)
-        values = (task.direction, task.phase, f"{task.completed_bytes:,} / {task.total_bytes:,}" if task.total_bytes is not None else f"{task.completed_bytes:,} / 待确定")
-        self._fit_values(values)
+        progress = "—" if task.total_bytes is None else (
+            f"{format_transfer_bytes(task.completed_bytes)} / {format_transfer_bytes(task.total_bytes)}")
+        values = (task.direction, task.phase, progress)
+        if self._fit_values(values):
+            self._fit_columns()
         if self.tree.exists(task.id):
             self.tree.item(task.id, text=task.name, values=values)
         else:
             self.tree.insert("", "end", iid=task.id, text=task.name, values=values)
-        if not self.tree.selection():
-            self.tree.selection_set(task.id)
         for key in list(self.rows):
             if len(self.rows) <= 100:
                 break
             if self.rows[key][1].terminal:
                 del self.rows[key]
                 self.tree.delete(key)
+        if not self.tree.selection():
+            self.focus_current()
+        elif self.tree.selection() == (task.id,):
+            self.select()
+
+    def focus_current(self):
+        # When reopening, prefer a live transfer on this connection to the
+        # oldest receipt. Later progress must never steal the user's selection.
+        if not self.rows:
+            return
+        current = [task for owner, task in reversed(self.rows.values()) if owner is self.app.viewer]
+        target = next((task for task in current if not task.terminal), None)
+        if target is None:
+            target = current[0] if current else next(reversed(self.rows.values()))[1]
+        self.tree.selection_set(target.id)
+        self.tree.focus(target.id)
+        self.tree.see(target.id)
         self.select()
 
     def _configure_metrics(self, _event=None):
@@ -548,9 +588,44 @@ class TransferTaskPanel:
             self.tree.column(column, minwidth=minimum, width=width)
         for task_id in self.tree.get_children():
             self._fit_values(self.tree.item(task_id, "values"))
+        self._fit_columns()
+
+    def _on_tree_size(self, _event):
+        self._fit_columns()
+        # If the window shrinks, the selected task can disappear below the
+        # visible rows even though the cancel button still acts on that task.
+        if self._show_after_layout is None:
+            self._show_after_layout = self.tree.after_idle(self._show_selection)
+
+    def _show_selection(self):
+        self._show_after_layout = None
+        selected = self.tree.selection()
+        if selected:
+            self.tree.see(selected[0])
+            box = self.tree.bbox(selected[0])
+            if not box or box[1] + box[3] > self.tree.winfo_height() - 2:
+                self.tree.yview_moveto(self.tree.index(selected[0]) / len(self.rows))
+
+    def _fit_columns(self):
+        # Status and percentage remain visible just below the table. At high
+        # DPI keep the file name first rather than clipping multiple cells.
+        available = self.tree.winfo_width() - 8
+        if available <= 0:
+            return
+        minimum = int(self.tree.column("#0", "minwidth")) + self._row_font.measure("00")
+        shown = ()
+        for column in self._columns:
+            minimum += int(self.tree.column(column, "minwidth"))
+            if minimum > available:
+                break
+            shown += (column,)
+        if shown != self._shown:
+            self._shown = shown
+            self.tree.configure(displaycolumns=shown)
 
     def _fit_values(self, values):
-        for column, value in zip(("direction", "phase", "bytes"), values):
+        changed = False
+        for column, value in zip(self._columns, values):
             if self._measured_values.get(column) == value:
                 continue
             self._measured_values[column] = value
@@ -558,24 +633,50 @@ class TransferTaskPanel:
             if minimum > self.tree.column(column, "minwidth"):
                 self.tree.column(column, minwidth=minimum,
                                  width=max(minimum, self.tree.column(column, "width")))
+                changed = True
+        return changed
 
     def select(self, _event=None):
         selection = self.tree.selection()
         row = self.rows.get(selection[0]) if selection else None
-        files = row[1].received_files if row else ()
+        files = row[1].received_files if row and row[1].terminal and row[1].phase == "已完成" else ()
         self.copy_button.configure(state="normal" if files else "disabled")
+        if files:
+            self.copy_button.grid(row=0, column=0, sticky="w")
+        else:
+            self.copy_button.grid_remove()
         if row is None:
+            self._notice = None
             self.cancel_button.configure(state="disabled")
+            self.cancel_button.grid_remove()
+            self.progress.configure(value=0, maximum=1)
+            self.status.configure(text="请选择一项任务" if self.rows else "暂无传输任务")
+            self._set_details(None, "选中任务可查看文件详情和保存位置。")
             return
         owner, task = row
-        enabled = owner is self.app.viewer and not owner.stop_event.is_set() and not task.terminal and task.cancellable
-        self.progress.configure(maximum=max(1, task.total_bytes or 0), value=task.completed_bytes)
+        if task.id != self.detail_task_id:
+            self._notice = None
+        current = owner is self.app.viewer and not owner.stop_event.is_set()
+        enabled = current and not task.terminal and task.cancellable and not task.cancel.is_set()
+        if current and not task.terminal:
+            self.cancel_button.grid(row=0, column=0, sticky="w")
+        else:
+            self.cancel_button.grid_remove()
+        maximum = max(1, task.total_bytes or 0)
+        value = maximum if task.phase in ("已完成", "保存未确认") else (
+            min(task.completed_bytes, maximum) if task.total_bytes else 0)
+        self.progress.configure(maximum=maximum, value=value)
+        progress = f"  ·  {value * 100 // maximum}%" if task.total_bytes or value else ""
+        phase = "正在取消" if not task.terminal and task.cancel.is_set() else task.phase
+        if not current and not task.terminal:
+            phase = "连接已结束"
+        self.status.configure(text=f"{task.direction}  ·  {phase}{progress}")
         self.cancel_button.configure(state="normal" if enabled else "disabled")
         detail = task.detail or "准备阶段尚无可报告的字节数；取消只影响本批文件。"
         if files:
-            action = "拖出此任务行，或按 Ctrl+C" if self._can_drag else "点击“复制文件”或按 Ctrl+C"
-            detail = f"{action}，将本批 {len(files)} 个文件复制到本机其他目录。\n" + detail
-        self._set_details(task.id, detail)
+            action = "拖出或按 Ctrl+C" if self._can_drag else "按 Ctrl+C"
+            detail = f"{action} 复制 {len(files)} 个文件。\n" + detail
+        self._set_details(task.id, self._notice + "\n" + task.detail if self._notice else detail)
 
     def _remember_drag_row(self, event):
         self._drag_row = self.tree.identify_row(event.y)
@@ -583,11 +684,12 @@ class TransferTaskPanel:
     def _selected_file_uris(self):
         selection = self.tree.selection()
         row = self.rows.get(selection[0]) if selection else None
-        if not row or not row[1].received_files:
+        if not row or not row[1].terminal or row[1].phase != "已完成" or not row[1].received_files:
             return ()
         task = row[1]
         if not all(item.unchanged() for item in task.received_files):
-            self._set_details(task.id, "文件已更改、丢失或包含链接，请检查接收目录。\n" + task.detail)
+            self._notice = "文件已更改、丢失或包含链接，请检查接收目录。"
+            self.select()
             return ()
         return tuple(item.path.as_uri() for item in task.received_files)
 
@@ -606,7 +708,6 @@ class TransferTaskPanel:
         uris = self._selected_file_uris()
         if not uris:
             return
-        task = self.rows[self.tree.selection()[0]][1]
         try:
             root = self.app.root
             root.clipboard_clear()
@@ -616,7 +717,8 @@ class TransferTaskPanel:
             message = "写入本机文件剪贴板失败，请检查接收目录。"
         else:
             message = f"已复制 {len(uris)} 个文件，可在本机文件管理器中粘贴。"
-        self._set_details(task.id, message + "\n" + task.detail)
+        self._notice = message
+        self.select()
 
     def _set_details(self, task_id, text):
         same_task = task_id == self.detail_task_id
@@ -679,6 +781,9 @@ class TransferTaskPanel:
         self.select()
 
     def close(self):
+        if self._show_after_layout is not None:
+            self.tree.after_cancel(self._show_after_layout)
+            self._show_after_layout = None
         if getattr(self.app, "transfer_task_panel", None) is self:
             self.app.transfer_task_panel = None
         self.window.destroy()

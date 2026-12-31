@@ -154,6 +154,32 @@ public final class AndroidFileUploadQueueTest {
         assertNull(queue.start(queue.entries.get(1), false));
     }
 
+    @Test public void progressKeepsTheCurrentFileVisibleAndOmitsZeroWarnings() {
+        AndroidFileUploadQueue<String> queue = batch();
+        assertTrue(queue.progressText().contains("准备发送 2 个文件"));
+        queue.start(queue.entries.get(0));
+        queue.finish(queue.entries.get(0), true, true, "已保存到下载目录/甲");
+        AndroidFileUploadQueue.Entry<String> next = queue.entries.get(1);
+        queue.start(next);
+        queue.progress(next, "正在发送 乙：42%");
+        assertEquals("第 2 / 2 个文件  ·  42%\n乙", queue.progressText());
+        queue.progress(next, "等待保存确认");
+        assertTrue(queue.progressText().contains("等待保存确认"));
+        queue.finish(next, true, true, "已保存到下载目录/乙");
+        assertFalse(queue.summary().contains("待核实 0"));
+        assertTrue(queue.summary().contains("下载目录/甲"));
+        assertTrue(queue.summary().contains("下载目录/乙"));
+    }
+
+    @Test public void reopeningProgressShowsThePendingLegacyCancellation() {
+        AndroidFileUploadQueue<String> queue = batch();
+        queue.start(queue.entries.get(0), false);
+        queue.cancel();
+        assertTrue(queue.progressText().contains("当前文件将继续完成"));
+        queue.finish(queue.entries.get(0), true, true, "已保存");
+        assertTrue(queue.summary().contains("取消 1"));
+    }
+
     private static AndroidFileUploadQueue<String> batch() {
         return new AndroidFileUploadQueue<>(Arrays.asList(new AndroidFileUploadQueue.Entry<>("a", "甲", 0),
             new AndroidFileUploadQueue.Entry<>("b", "乙", 10)));

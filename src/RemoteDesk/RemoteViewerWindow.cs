@@ -340,14 +340,14 @@ internal sealed partial class RemoteViewerWindow : Form
             ManageOwnHeight = false
         };
 
-        _pullRemoteFilesButton = CreateStatusActionButton("取回文件");
+        _pullRemoteFilesButton = CreateStatusActionButton(RemoteFilePullUi.DefaultButtonText);
         _sendFilesButton = CreateStatusActionButton("发送文件…");
         _sendFolderButton = CreateStatusActionButton("发送文件夹…");
         _sendFilesButton.Enabled = _sendFolderButton.Enabled = filePasteEnabled;
         _sendFilesButton.Click += async (_, _) => await PickOutgoingFilesAsync(folder: false);
         _sendFolderButton.Click += async (_, _) => await PickOutgoingFilesAsync(folder: true);
         _pullRemoteFilesButton.Enabled = remoteFilePullEnabled;
-        _openReceivedFilesButton = CreateStatusActionButton("接收目录");
+        _openReceivedFilesButton = CreateStatusActionButton("打开本机接收目录");
         _inputPauseButton = CreateStatusActionButton("仅观看：关");
         _inputPauseButton.Click += (_, _) => ToggleLocalInputPause();
         InitializePrivacyScreen();
@@ -1870,13 +1870,18 @@ internal sealed partial class RemoteViewerWindow : Form
     {
         if (_filePasteEnabled == enabled) return;
         _filePasteEnabled = enabled;
-        _sendFilesButton.Enabled = _sendFolderButton.Enabled = enabled;
+        UpdateSendFileControls();
         if (!enabled) ResetFileDragState();
         UpdatePictureBoxFileDropRegistration();
         ConfigureFilePullToolTips();
     }
 
     private Task SendAccountPackageAsync() => DeveloperLogin.ShowAsync(this, _client, ShowTransferTasks);
+
+    private void UpdateSendFileControls()
+    {
+        _sendFilesButton.Enabled = _sendFolderButton.Enabled = _filePasteEnabled && !_dragFileTransferInProgress;
+    }
 
     public void SetFileDropPasteEnabled(bool enabled)
     {
@@ -1976,6 +1981,9 @@ internal sealed partial class RemoteViewerWindow : Form
         }
 
         _toolTip.SetToolTip(_pullRemoteFilesButton, pullTip);
+        _toolTip.SetToolTip(_sendFilesButton, "选取本机文件，确认后发到远端接收目录。");
+        _toolTip.SetToolTip(_sendFolderButton, "选取本机文件夹，确认后打包为 ZIP 并发到远端接收目录。");
+        _toolTip.SetToolTip(_transferTasksButton, "查看传输进度、取消任务，或定位已取回的文件。");
         _toolTip.SetToolTip(_openReceivedFilesButton, "打开本机 RemoteDesk 文件接收目录。");
         _toolTip.SetToolTip(
             _remoteInputMethodButton,
@@ -2061,7 +2069,7 @@ internal sealed partial class RemoteViewerWindow : Form
             !_remoteFilePullInProgress;
         _pullRemoteFilesButton.Text = _remoteFilePullInProgress
             ? RemoteFilePullUi.GetButtonText(_remoteFilePullStatusStage)
-            : "取回文件";
+            : RemoteFilePullUi.DefaultButtonText;
         _remoteFilePullProgressBar.MarqueeAnimationSpeed = _remoteFilePullInProgress ? 24 : 0;
         _remoteFilePullProgressBar.Visible = _remoteFilePullInProgress;
         UpdateStatusFooterLayout();
@@ -2086,7 +2094,6 @@ internal sealed partial class RemoteViewerWindow : Form
         _remoteFilePullStatusStage = RemoteFilePullStatusStage.Waiting;
         SetRemoteFilePullPending(true);
         SetStatus("正在请求远端剪贴板中的文件…", MutedTextColor);
-        ShowTransferTasks();
         try
         {
             bool requested = await _client.RequestRemoteClipboardFilesAsync();
@@ -7390,34 +7397,35 @@ internal sealed partial class RemoteViewerWindow : Form
         }
     }
 
+    internal static string[]? SelectOutgoingFiles(IWin32Window owner, bool folder)
+    {
+        if (folder)
+        {
+            using var picker = new FolderBrowserDialog
+            {
+                UseDescriptionForTitle = true, ShowNewFolderButton = false,
+                Description = "选择发送到远端的文件夹（将打包为 ZIP）"
+            };
+            return picker.ShowDialog(owner) == DialogResult.OK ? [picker.SelectedPath] : null;
+        }
+        using var files = new OpenFileDialog
+        {
+            Multiselect = true, RestoreDirectory = true, CheckFileExists = true,
+            Title = "选择发送到远端的文件"
+        };
+        return files.ShowDialog(owner) == DialogResult.OK ? files.FileNames : null;
+    }
+
     private async Task PickOutgoingFilesAsync(bool folder)
     {
         if (_isClosing || !_filePasteEnabled || !_client.IsConnected || _dragFileTransferInProgress) return;
         long generation = _client.InputConnectionGeneration;
         long revision = _client.DropTargetRevision;
-        string[] paths;
+        string[]? paths;
         try
         {
-            if (folder)
-            {
-                using var picker = new FolderBrowserDialog
-                {
-                    UseDescriptionForTitle = true, ShowNewFolderButton = false,
-                    Description = "选择发送到被控端的文件夹（将打包为 ZIP）"
-                };
-                if (picker.ShowDialog(this) != DialogResult.OK) return;
-                paths = [picker.SelectedPath];
-            }
-            else
-            {
-                using var picker = new OpenFileDialog
-                {
-                    Multiselect = true, RestoreDirectory = true, CheckFileExists = true,
-                    Title = "选择发送到被控端的文件"
-                };
-                if (picker.ShowDialog(this) != DialogResult.OK) return;
-                paths = picker.FileNames;
-            }
+            paths = SelectOutgoingFiles(this, folder);
+            if (paths is null) return;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
             System.Runtime.InteropServices.ExternalException or InvalidOperationException)
@@ -7444,6 +7452,7 @@ internal sealed partial class RemoteViewerWindow : Form
         }
 
         _dragFileTransferInProgress = true;
+        UpdateSendFileControls();
         bool pasteAtRemoteDropTarget = _fileDropPasteEnabled && !_isAndroidRemote && _inputEnabled && remotePoint.HasValue;
         bool remoteTargetPasteRequested = false;
         try
@@ -7467,7 +7476,6 @@ internal sealed partial class RemoteViewerWindow : Form
                 return;
             }
 
-            OnUi(ShowTransferTasks);
             if (pasteAtRemoteDropTarget && _fileDropPasteEnabled && _inputEnabled &&
                 remotePoint is { } point && Volatile.Read(ref _captureTargetAvailable) != 0 &&
                 _client.IsDropTargetCurrent(targetRevision))
@@ -7483,6 +7491,7 @@ internal sealed partial class RemoteViewerWindow : Form
                     ? "正在发送拖放文件，完成后会请求远端当前位置粘贴..."
                     : "正在发送文件到被控端接收目录...",
                 MutedTextColor));
+            OnUi(() => FileTransferTasksWindow.ShowIfSlow(this, _client, RemoteFileTransferDirection.Upload));
             RemoteFilePasteResult result;
             if (pasteAtRemoteDropTarget)
             {
@@ -7523,6 +7532,7 @@ internal sealed partial class RemoteViewerWindow : Form
         finally
         {
             _dragFileTransferInProgress = false;
+            if (!_isClosing && !IsDisposed) UpdateSendFileControls();
         }
     }
 
@@ -7765,7 +7775,7 @@ internal sealed partial class RemoteViewerWindow : Form
             }
 
             pasteAtRemoteTarget &= _inputEnabled && _client.IsDropTargetCurrent(targetRevision);
-            OnUi(ShowTransferTasks);
+            OnUi(() => FileTransferTasksWindow.ShowIfSlow(this, _client, RemoteFileTransferDirection.Upload));
             OnUi(() => SetStatus(
                 pasteAtRemoteTarget
                     ? "正在发送剪贴板文件，完成后会请求远端当前位置粘贴..."

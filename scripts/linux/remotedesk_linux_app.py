@@ -148,7 +148,8 @@ import remotedesk_linux_power as host_power
 import remotedesk_linux_update as fleet_update
 import remotedesk_linux_ssh as ssh_terminal
 from remotedesk_linux_device_panel import DevicePanel, fit_table_columns
-from remotedesk_linux_transfers import ViewerTransferTasks, TransferStop, TransferTask, TransferTaskPanel
+from remotedesk_linux_transfers import (ViewerTransferTasks, TransferStop, TransferTask, TransferTaskPanel,
+                                       format_transfer_bytes)
 import remotedesk_protocol_probe as file_protocol
 
 
@@ -3475,16 +3476,6 @@ def format_remote_receive_destination(transfer_name: str, directory: str = "") -
     return directory.rstrip("/\\") + separator + transfer_name + FILE_TRANSFER_RENAME_SUFFIX
 
 
-def format_transfer_bytes(bytes_count: int) -> str:
-    units = ("B", "KB", "MB", "GB")
-    value = float(max(0, bytes_count))
-    unit_index = 0
-    while value >= 1024 and unit_index < len(units) - 1:
-        value /= 1024
-        unit_index += 1
-    return f"{int(value)} {units[unit_index]}" if unit_index == 0 else f"{value:.1f} {units[unit_index]}"
-
-
 class SessionRejectedError(ConnectionRefusedError):
     """Authenticated host ended this logical session intentionally."""
 
@@ -4500,6 +4491,7 @@ class ViewerConnection:
             task = self.transfer_tasks.begin_upload(file_paths)
         sent = 0
         failed = 0
+        receipts = bool(self.remote_capabilities & CAPABILITY_FILE_TRANSFER_RECEIPT)
         sent_archive = False
         results: list[str] = []
         try:
@@ -4521,7 +4513,8 @@ class ViewerConnection:
                         display_name = source_path.name
                         receipt_message = self._send_file_to_remote(source_path, sanitize_file_name(display_name),
                             display_name, account_package=account_package)
-                    results.append(f"已发送：{display_name}\n{receipt_message}\n")
+                    label = "远端已保存" if receipts else "已发送，保存未确认"
+                    results.append(f"{label}：{display_name}\n{receipt_message}\n")
                     sent += 1
                 except Exception as ex:
                     failed += 1
@@ -4543,14 +4536,21 @@ class ViewerConnection:
                           f"已发送 {sent} 个项目{suffix}；对方是旧版，请检查接收目录确认是否保存。")
                 self._put_event("viewer_status", status)
         finally:
-            self._finish_file_upload(task, "已取消" if task.cancel.is_set() else "连接已结束" if self.stop_event.is_set()
-                else "已完成" if failed == 0 and sent == len(file_paths) else "未完成", "\n".join(results))
+            if sent == len(file_paths) and sent:
+                phase = "已完成" if receipts else "保存未确认"
+            else:
+                phase = ("已取消" if task.cancel.is_set() else "连接已结束" if self.stop_event.is_set()
+                         else "未完成")
+            remaining = len(file_paths) - sent - failed
+            summary = f"已发送 {sent} 项，未完成 {failed} 项，未开始 {remaining} 项。"
+            if sent and not receipts:
+                summary += "\n旧版远端没有保存回执，请在远端确认后再重试。"
+            if sent_archive:
+                summary += "\n文件夹以 ZIP 保存，不自动解压。"
+            details = summary + "\n\n" + "\n".join(results)
+            self._finish_file_upload(task, phase, details)
             if results:
-                remaining = len(file_paths) - sent - failed
-                summary = f"已发送 {sent} 项，未完成 {failed} 项，未开始 {remaining} 项。"
-                if sent_archive:
-                    summary += "\n文件夹以 ZIP 保存，不自动解压。"
-                self._put_event("viewer_file_results", summary + "\n\n" + "\n".join(results))
+                self._put_event("viewer_file_results", details)
 
     def _prepare_transfer_path(self, source: Path) -> tuple[Path, str, str, Path | None]:
         self.transfer_tasks.check_upload()
@@ -7923,6 +7923,7 @@ class RemoteDeskLinuxApp:
             self.disconnect_button,
             self.send_file_button,
             self.send_folder_button,
+            ttk.Button(buttons, text="传输任务", command=self._show_transfer_tasks),
         )
 
         self._wrap_action_buttons(buttons, viewer_actions)
@@ -9388,16 +9389,17 @@ class RemoteDeskLinuxApp:
         content.pack(fill=tk.BOTH, expand=True)
         content.rowconfigure(0, weight=1)
         content.columnconfigure(0, weight=1)
-        text = tk.Text(content, wrap=tk.NONE, width=60, height=12)
+        text = tk.Text(content, wrap=tk.CHAR, width=1, height=1, font="TkDefaultFont",
+                       relief=tk.FLAT, padx=8, pady=6)
         text.insert("1.0", details)
         text.configure(state=tk.DISABLED)
         text.grid(row=0, column=0, sticky="nsew")
         vertical = ttk.Scrollbar(content, orient=tk.VERTICAL, command=text.yview)
-        horizontal = ttk.Scrollbar(content, orient=tk.HORIZONTAL, command=text.xview)
         vertical.grid(row=0, column=1, sticky="ns")
-        horizontal.grid(row=1, column=0, sticky="ew")
-        text.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-        ttk.Button(content, text="知道了", command=dialog.destroy).grid(row=2, column=0, sticky="e", pady=(10, 0))
+        text.configure(yscrollcommand=vertical.set)
+        text.tag_configure("summary", foreground=TEXT_COLOR, spacing3=3)
+        text.tag_add("summary", "1.0", "1.end")
+        ttk.Button(content, text="关闭", command=dialog.destroy).grid(row=1, column=0, sticky="e", pady=(10, 0))
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         apply_adaptive_window_geometry(dialog, preferred_size=(900, 480), minimum_size=(320, 220), parent=parent)
 
@@ -9429,9 +9431,16 @@ class RemoteDeskLinuxApp:
         content.rowconfigure(1, weight=1)
         content.rowconfigure(2, weight=2)
         total_bytes = sum(max(0, item.size_bytes) for item in items)
+        unknown_sizes = any(item.kind == "文件夹" and not item.size_bytes for item in items)
+        size_summary = "含待打包文件夹" if unknown_sizes else f"合计 {format_transfer_bytes(total_bytes)}"
+
+        def preview_size(item):
+            # Windows may defer directory enumeration until the user confirms.
+            return "待打包" if item.kind == "文件夹" and not item.size_bytes else format_transfer_bytes(item.size_bytes)
+
         summary = ttk.Label(
             content,
-            text=f"{action_text}\n共 {len(items)} 项，合计 {format_transfer_bytes(total_bytes)}。",
+            text=f"{action_text}\n共 {len(items)} 项，{size_summary}。",
             style="Status.TLabel",
             padding=0,
             wraplength=820,
@@ -9454,7 +9463,7 @@ class RemoteDeskLinuxApp:
         tree.column("size", stretch=False, anchor=tk.E)
         fit_table_columns(tree, {
             "kind": (70, 58, tuple({item.kind for item in items})),
-            "size": (80, 76, tuple({format_transfer_bytes(item.size_bytes) for item in items})),
+            "size": (80, 76, tuple({preview_size(item) for item in items})),
             "name": (132, 132, ()),
         })
         vertical_scrollbar = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=tree.yview)
@@ -9471,7 +9480,7 @@ class RemoteDeskLinuxApp:
             tree.insert(
                 "",
                 tk.END,
-                values=(item.transfer_name, format_transfer_bytes(item.size_bytes), item.kind),
+                values=(item.transfer_name, preview_size(item), item.kind),
             )
 
         details_frame = ttk.Frame(content)
@@ -9847,6 +9856,7 @@ class RemoteDeskLinuxApp:
 
     def _show_transfer_tasks(self) -> None:
         panel = getattr(self, "transfer_task_panel", None)
+        created = panel is None
         if panel is None:
             panel = self.transfer_task_panel = TransferTaskPanel(self)
             apply_adaptive_window_geometry(panel.window, preferred_size=(900, 480), minimum_size=(420, 280),
@@ -9857,6 +9867,8 @@ class RemoteDeskLinuxApp:
         if viewer is not None and isinstance(getattr(viewer, "transfer_tasks", None), ViewerTransferTasks):
             for task in viewer.transfer_tasks.snapshot():
                 panel.update(viewer, task)
+        if created:
+            panel.focus_current()
         panel.window.deiconify()
         panel.window.lift()
 

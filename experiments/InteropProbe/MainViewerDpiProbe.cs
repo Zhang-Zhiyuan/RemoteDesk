@@ -96,7 +96,7 @@ internal static class MainViewerDpiProbe
                 foreach (Button required in new[] { viewer.InputPauseButtonForTests, viewer.TransferTasksButtonForTests })
                     if (!inline.Contains(required) && !overflow.OverflowButtons.Contains(required)) issues.Add($"{tag}: '{required.Text}' unreachable");
                 overflow.RebuildMenu();
-                if (overflow.MenuForTests.Items.Count != overflow.OverflowButtons.Count) issues.Add($"{tag}: menu actions missing");
+                if (overflow.MenuForTests.Items.OfType<ToolStripMenuItem>().Count() != overflow.OverflowButtons.Count) issues.Add($"{tag}: menu actions missing");
                 var remoteSize = new Size(320, 180);
                 Rectangle image = RemoteViewerWindow.CalculateDisplayedImageRectangle(picture.ClientRectangle, remoteSize, allowUpscaling: false);
                 if (image.Size != remoteSize) issues.Add($"{tag}: 1:1 mode changed remote pixel size to {image.Size}");

@@ -10,6 +10,8 @@ internal sealed class ViewerActionOverflow : IDisposable
     private readonly (Button Button, Action Execute)[] _commands;
     private readonly Button[][] _priorityGroups;
     private readonly HashSet<Button> _primary;
+    private readonly HashSet<Button> _sectionStarts;
+    private readonly Func<Button, string?>? _getHint;
     private readonly ContextMenuStrip _menu = new();
     private readonly Action _releaseInput;
     internal Button MoreButton { get; }
@@ -18,12 +20,15 @@ internal sealed class ViewerActionOverflow : IDisposable
         .Where(b => b.Parent == _overflowOwner && b.Visible).ToArray();
 
     internal ViewerActionOverflow(FlowLayoutPanel panel, Button moreButton,
-        (Button Button, Action Execute)[] commands, Button[][] priorityGroups, Action releaseInput)
+        (Button Button, Action Execute)[] commands, Button[][] priorityGroups, Action releaseInput,
+        Button[]? sectionStarts = null, Func<Button, string?>? getHint = null)
     {
         _panel = panel;
         _commands = commands;
         _priorityGroups = priorityGroups;
         _primary = priorityGroups.SelectMany(group => group).ToHashSet();
+        _sectionStarts = sectionStarts?.ToHashSet() ?? [];
+        _getHint = getHint;
         _releaseInput = releaseInput;
         // Keep parked commands inside the owning form's PMv2/font notification
         // tree. A detached parking panel retains its old DeviceDpi when these
@@ -42,7 +47,7 @@ internal sealed class ViewerActionOverflow : IDisposable
             moreButton.Select();
             moreButton.Focus();
             RebuildMenu();
-            _menu.Show(moreButton, new Point(0, moreButton.Height), ToolStripDropDownDirection.AboveRight);
+            _menu.Show(moreButton, Point.Empty, ToolStripDropDownDirection.AboveRight);
         };
     }
 
@@ -93,13 +98,21 @@ internal sealed class ViewerActionOverflow : IDisposable
     {
         foreach (ToolStripItem item in _menu.Items.Cast<ToolStripItem>().ToArray()) item.Dispose();
         _menu.Items.Clear();
-        foreach (var command in _commands.Where(c => c.Button.Parent == _overflowOwner && c.Button.Visible))
+        bool separate = false;
+        foreach (var command in _commands)
         {
+            // A group's first command may already be inline or unavailable.
+            // Defer the divider until the next visible overflow action.
+            if (_sectionStarts.Contains(command.Button) && _menu.Items.Count != 0) separate = true;
+            if (command.Button.Parent != _overflowOwner || !command.Button.Visible) continue;
+            if (separate) _menu.Items.Add(new ToolStripSeparator());
+            separate = false;
             var item = new ToolStripMenuItem(command.Button.Text) { Enabled = command.Button.Enabled,
-                AccessibleName = command.Button.AccessibleName ?? command.Button.Text };
+                AccessibleName = command.Button.AccessibleName ?? command.Button.Text,
+                ToolTipText = _getHint?.Invoke(command.Button) ?? command.Button.AccessibleDescription ?? "" };
             item.Click += (_, _) =>
             {
-                if (command.Button.Visible && command.Button.Enabled) command.Execute();
+                if (!command.Button.IsDisposed && command.Button.Visible && command.Button.Enabled) command.Execute();
             };
             _menu.Items.Add(item);
         }

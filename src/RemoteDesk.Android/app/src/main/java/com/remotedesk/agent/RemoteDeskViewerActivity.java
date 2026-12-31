@@ -472,22 +472,49 @@ public final class RemoteDeskViewerActivity extends Activity {
 
     private void showViewerMenu() {
         releaseViewerGesture();
-        String[] choices = { "全屏显示", "屏幕方向", "手势帮助", "连接诊断", "文字剪贴板", "发送多个文件…",
-            getString(R.string.account_package_title), "断开连接…" };
+        ViewerConnectionOwner owner = connectionOwner;
+        // Keep labels and actions paired as the transfer entry changes state.
+        List<String> choices = new java.util.ArrayList<>();
+        List<Runnable> actions = new java.util.ArrayList<>();
+        java.util.function.BiConsumer<String, Runnable> add = (label, action) -> {
+            choices.add(label);
+            actions.add(action);
+        };
+        add.accept("全屏显示", () -> setViewerFullscreen(true));
+        add.accept("屏幕方向", this::showOrientationOptions);
+        if (owner != null && owner.fileProgress != null)
+            add.accept("查看传输进度", () -> showLastTransfer(owner));
+        else
+            add.accept("发送文件…", () -> pickTransferFile(false));
+        if (owner != null && owner.fileResult != null)
+            add.accept("上次传输结果", () -> showLastTransfer(owner));
+        add.accept("文字剪贴板", this::showClipboardMenu);
+        add.accept("手势帮助", this::showGestureHelp);
+        add.accept("连接诊断", this::showDiagnostics);
+        add.accept(getString(R.string.account_package_title), this::showDeveloperLogin);
+        add.accept("断开连接…", this::confirmDisconnect);
         new android.app.AlertDialog.Builder(this).setTitle("远控工具")
-            .setItems(choices, (dialog, which) -> {
+            .setItems(choices.toArray(new String[0]), (dialog, which) -> {
                 if (sessionEnded || isFinishing() || isDestroyed()) return;
-                if (which == 0) setViewerFullscreen(true);
-                else if (which == 1) showOrientationOptions();
-                else if (which == 2) new android.app.AlertDialog.Builder(this).setTitle("手机远控手势")
-                    .setMessage("触控板：单指滑动推动鼠标，不会跳到手指位置；轻触左键，连续轻触双击，长按后滑动拖拽。\n\n直接触摸：点哪里，鼠标就到哪里并点击；单指滑动拖拽。底部模式按钮可切换并记住选择。\n\n两种模式均支持双指平行上下滑动，让远端网页或列表滚动。触控板模式先把鼠标移到要滚动的区域。\n\n双指轻触：右键；双指开合：只缩放本地画面，缩放中可平移。\n\n鼠标面板可锁定拖动，再点一次释放。失焦、切换模式和退出时会释放拖动。\n\n键盘：先点选远端输入框，使用手机输入法编辑后点发送；快捷键直接作用于远端。")
-                    .setPositiveButton("知道了", null).show();
-                else if (which == 3) showDiagnostics();
-                else if (which == 4) showClipboardMenu();
-                else if (which == 5) pickTransferFile(false);
-                else if (which == 6) showDeveloperLogin();
-                else confirmDisconnect();
+                actions.get(which).run();
             }).show();
+    }
+
+    private void showLastTransfer(ViewerConnectionOwner owner) {
+        if (!isCurrentConnectionOwner(owner)) { toast("连接已切换，原传输记录已关闭"); return; }
+        // The transfer can finish while the menu is open.
+        if (owner.fileProgress != null) {
+            owner.fileProgress.setMessage(owner.fileBatch.progressText());
+            showFileDialog(owner, owner.fileProgress);
+        } else if (owner.fileResult != null) {
+            showFileMessage(owner, owner.fileBatch.resultTitle(), owner.fileResult);
+        }
+    }
+
+    private void showGestureHelp() {
+        new android.app.AlertDialog.Builder(this).setTitle("手机远控手势")
+                    .setMessage("触控板：单指滑动推动鼠标，不会跳到手指位置；轻触左键，连续轻触双击，长按后滑动拖拽。\n\n直接触摸：点哪里，鼠标就到哪里并点击；单指滑动拖拽。底部模式按钮可切换并记住选择。\n\n两种模式均支持双指平行上下滑动，让远端网页或列表滚动。触控板模式先把鼠标移到要滚动的区域。\n\n双指轻触：右键；双指开合：只缩放本地画面，缩放中可平移。\n\n鼠标面板可锁定拖动，再点一次释放。失焦、切换模式和退出时会释放拖动。\n\n键盘：先点选远端输入框，使用手机输入法编辑后点发送；快捷键直接作用于远端。")
+            .setPositiveButton("知道了", null).show();
     }
 
     private boolean privacySupported(ViewerConnectionOwner owner) {
@@ -685,7 +712,7 @@ public final class RemoteDeskViewerActivity extends Activity {
         if (location.directory.isEmpty()) {
             destination = location.note.isEmpty() ? "远端未提供接收目录。" : location.note;
         } else {
-            destination = batch.entries.size() == 1 ? "保存到：" + location.file(batch.entries.get(0).name) : "接收目录：" + location.directory;
+            destination = batch.entries.size() == 1 ? "预计保存到\n" + location.file(batch.entries.get(0).name) : "接收目录\n" + location.directory;
             note = "\n\n" + (location.note.isEmpty() ? "重名文件将自动改名。" : location.note);
         }
         if ((owner.remoteCapabilities.get() & RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_RECEIPT) == 0)
@@ -695,8 +722,8 @@ public final class RemoteDeskViewerActivity extends Activity {
             updateStatus(owner, "已取消发送文件");
         };
         android.app.AlertDialog confirm = new android.app.AlertDialog.Builder(this).setTitle(accountPackage == null ? "确认发送 " + batch.entries.size() + " 个文件" : "确认发送账号登录包")
-            .setMessage("设备：" + owner.remoteMachineName + "（" + (relayOptions == null ? "IP 直连" : "公网中继") + "）\n" +
-                destination + "\n\n总大小：" + android.text.format.Formatter.formatFileSize(this, total) + files + note +
+            .setMessage(owner.remoteMachineName + " · " + (relayOptions == null ? "IP 直连" : "公网中继") + "\n" +
+                destination + "\n\n共 " + android.text.format.Formatter.formatFileSize(this, total) + files + note +
                 (accountPackage == null ? "" : "\n\n" + AccountLoginPackage.IMPORT_HINT))
             .setNegativeButton("取消", (dialog, which) -> cancel.onCancel(dialog))
             .setOnCancelListener(cancel)
@@ -708,19 +735,21 @@ public final class RemoteDeskViewerActivity extends Activity {
     private void startFileUpload(ViewerConnectionOwner owner, AndroidFileUploadQueue<android.net.Uri> batch, byte[] accountPackage) {
         if (!isCurrentConnectionOwner(owner)) { owner.fileBusy.set(false); toast("连接已切换，请重新选择文件"); return; }
         owner.fileBatch = batch;
-        android.app.AlertDialog progress = new android.app.AlertDialog.Builder(this).setTitle("文件发送队列")
-            .setMessage(batch.summary()).setCancelable(false)
-            .setNeutralButton(localInputPaused ? "恢复控制" : "仅观看", null)
+        owner.fileResult = null;
+        updateStatus(owner, "正在发送文件");
+        android.app.AlertDialog progress = new android.app.AlertDialog.Builder(this).setTitle("正在发送文件")
+            .setMessage(batch.progressText())
+            .setPositiveButton("收起", (d, which) -> onFileProgressHidden(owner))
+            .setOnCancelListener(d -> onFileProgressHidden(owner))
             .setNegativeButton("取消剩余", null).create();
+        progress.setCanceledOnTouchOutside(false);
+        owner.fileProgress = progress;
         showFileDialog(owner, progress);
-        progress.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-            setLocalInputPaused(!localInputPaused);
-            progress.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setText(localInputPaused ? "恢复控制" : "仅观看");
-        });
         progress.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
             batch.cancel();
             progress.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
-            progress.setMessage(batch.summary());
+            progress.setTitle("正在处理取消请求");
+            progress.setMessage(batch.progressText());
         });
         try {
             owner.fileExecutor.execute(() -> {
@@ -732,6 +761,7 @@ public final class RemoteDeskViewerActivity extends Activity {
                             (transferCapabilities & RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_CANCEL) != 0);
                         if (sender == null) break;
                         owner.fileSender = sender;
+                        runOnUiThread(() -> { if (progress.isShowing()) progress.setMessage(batch.progressText()); });
                         boolean success = false;
                         String result;
                         AndroidFileTransferLiveness.Lease uploadLease = null;
@@ -747,7 +777,7 @@ public final class RemoteDeskViewerActivity extends Activity {
                                     if (!sendControlMessageIfCurrent(owner, payload)) throw new IOException("连接已结束");
                                 }), () -> isCurrentConnectionOwner(owner), message -> {
                                     batch.progress(entry, message);
-                                    runOnUiThread(() -> { if (progress.isShowing()) progress.setMessage(batch.summary()); });
+                                    runOnUiThread(() -> { if (progress.isShowing()) progress.setMessage(batch.progressText()); });
                                 });
                             }
                             if ((transferCapabilities & RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_RECEIPT) == 0)
@@ -757,22 +787,35 @@ public final class RemoteDeskViewerActivity extends Activity {
                         finally { if (uploadLease != null) uploadLease.close(); }
                         batch.finish(entry, success, (transferCapabilities & RemoteDeskProtocol.CAPABILITY_FILE_TRANSFER_RECEIPT) != 0, result);
                         owner.fileSender = null;
-                        runOnUiThread(() -> { if (progress.isShowing()) progress.setMessage(batch.summary()); });
                     }
                 } finally {
-                    owner.fileSender = null; owner.fileBusy.set(false);
+                    owner.fileSender = null;
                 }
                 boolean savedPackage = accountPackage != null && batch.entries.get(0).state == AndroidFileUploadQueue.State.SAVED;
                 String message = savedPackage ? batch.summary() + "\n\n" + AccountLoginPackage.IMPORT_HINT : batch.summary();
                 runOnUiThread(() -> {
+                    boolean visible = progress.isShowing();
                     progress.dismiss();
+                    owner.fileProgress = null;
+                    owner.fileBusy.set(false);
                     if (!isFinishing() && !isDestroyed() && isCurrentConnectionOwner(owner)) {
+                        owner.fileResult = message;
                         updateStatus(owner, batch.statusLine());
-                        showFileMessage(owner, batch.resultTitle(), message);
+                        if (visible) showFileMessage(owner, batch.resultTitle(), message);
+                        else if (clipboardForeground) toast(batch.resultTitle() + "，请在“更多”中查看");
                     }
                 });
             });
-        } catch (RuntimeException closed) { batch.cancel(); progress.dismiss(); owner.fileBusy.set(false); owner.fileSender = null; }
+        } catch (RuntimeException closed) {
+            batch.cancel(); progress.dismiss(); owner.fileProgress = null;
+            owner.fileBusy.set(false); owner.fileSender = null;
+            showFileError(owner, "连接已结束，未开始传输。");
+        }
+    }
+
+    private void onFileProgressHidden(ViewerConnectionOwner owner) {
+        if (owner.fileProgress != null && isCurrentConnectionOwner(owner))
+            updateStatus(owner, owner.fileBatch.cancelled() ? "正在处理取消请求" : "传输中 · 在“更多”查看进度");
     }
 
     private void showFileError(ViewerConnectionOwner owner, String message) {
@@ -789,6 +832,7 @@ public final class RemoteDeskViewerActivity extends Activity {
     }
 
     private void showFileDialog(ViewerConnectionOwner owner, android.app.AlertDialog dialog) {
+        if (viewerToast != null) viewerToast.cancel();
         if (owner.fileDialog != null) owner.fileDialog.dismiss();
         owner.fileDialog = dialog;
         dialog.setOnDismissListener(ignored -> { if (owner.fileDialog == dialog) owner.fileDialog = null; });
@@ -1102,7 +1146,12 @@ public final class RemoteDeskViewerActivity extends Activity {
         finish();
     }
 
-    private void toast(String message) { android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show(); }
+    private android.widget.Toast viewerToast;
+    private void toast(String message) {
+        if (viewerToast != null) viewerToast.cancel();
+        viewerToast = android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT);
+        viewerToast.show();
+    }
 
     private final class CursorOverlay extends View {
         private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
@@ -1277,6 +1326,7 @@ public final class RemoteDeskViewerActivity extends Activity {
     @Override
     protected void onDestroy() {
         releaseFilePicker();
+        if (viewerToast != null) viewerToast.cancel();
         privacyHandler.removeCallbacks(privacyPoll);
         if (localClipboard != null) localClipboard.removePrimaryClipChangedListener(clipboardChanged);
         backHandler.setEnabled(false);
@@ -3145,6 +3195,8 @@ public final class RemoteDeskViewerActivity extends Activity {
         final ExecutorService clipboardExecutor = Executors.newSingleThreadExecutor();
         final ExecutorService fileExecutor = Executors.newSingleThreadExecutor();
         android.app.AlertDialog fileDialog; // Only accessed on the UI thread for this connection.
+        android.app.AlertDialog fileProgress;
+        String fileResult;
         final AtomicBoolean fileBusy = new AtomicBoolean();
         volatile AndroidFileSender fileSender;
         volatile AndroidFileUploadQueue<android.net.Uri> fileBatch;

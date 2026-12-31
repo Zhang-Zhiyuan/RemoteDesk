@@ -5,6 +5,77 @@ namespace RemoteDesk.Tests;
 public sealed class ViewerActionOverflowTests
 {
     [Fact]
+    public void FileMenuKeepsLocalActionsWhenDisconnectedAndRequiresTheRightDirection()
+    {
+        using var menu = new ViewerFileMenu();
+        foreach (bool connected in new[] { false, true })
+        foreach (bool watchOnly in new[] { false, true })
+        foreach (bool canSend in new[] { false, true })
+        foreach (bool canPull in new[] { false, true })
+        {
+            var caps = (canSend ? RemoteDeviceCapabilities.FileReceive : 0) |
+                (canPull ? RemoteDeviceCapabilities.FileSend : 0);
+            menu.UpdateState(connected, caps, watchOnly, false, false, RemoteFilePullStatusStage.Other);
+            Assert.True(menu.Tasks.Enabled && menu.Tasks.Available);
+            Assert.True(menu.OpenDirectory.Enabled && menu.OpenDirectory.Available);
+            Assert.Equal(connected && canSend, menu.SendFiles.Enabled);
+            Assert.Equal(menu.SendFiles.Enabled, menu.SendFolder.Enabled);
+            Assert.Equal(menu.SendFiles.Enabled, menu.SendClipboardFiles.Enabled);
+            Assert.Equal(connected && canPull, menu.Pull.Enabled);
+            Assert.Equal(!connected || !canSend || !canPull || watchOnly, menu.Notice.Available);
+            Assert.Equal("Ctrl+V", menu.SendClipboardFiles.ShortcutKeyDisplayString);
+            Assert.Equal(Keys.None, menu.SendClipboardFiles.ShortcutKeys);
+        }
+    }
+
+    [Fact]
+    public void FileMenuTracksActiveDirectionWithoutDisablingUnrelatedActions()
+    {
+        using var menu = new ViewerFileMenu();
+        var both = RemoteDeviceCapabilities.FileReceive | RemoteDeviceCapabilities.FileSend;
+        menu.UpdateState(true, both, false, true, false, RemoteFilePullStatusStage.Other);
+        Assert.False(menu.SendFiles.Enabled || menu.SendFolder.Enabled || menu.SendClipboardFiles.Enabled);
+        Assert.True(menu.Pull.Enabled && menu.Tasks.Enabled);
+        menu.UpdateState(true, both, false, false, true, RemoteFilePullStatusStage.Receiving);
+        Assert.True(menu.SendFiles.Enabled && menu.SendFolder.Enabled && menu.SendClipboardFiles.Enabled);
+        Assert.False(menu.Pull.Enabled);
+        Assert.Contains("正在取回", menu.Pull.Text);
+        menu.UpdateState(false, both, false, false, true, RemoteFilePullStatusStage.Receiving);
+        Assert.Equal(RemoteFilePullUi.DefaultButtonText, menu.Pull.Text);
+        Assert.True(menu.OpenDirectory.Enabled);
+    }
+
+    [Fact]
+    public void EmptyAndInlineCommandSectionsDoNotLeaveOrphanDividers()
+    {
+        using var panel = new FlowLayoutPanel();
+        Button[] actions = new[] { "Input", "Hidden", "Files", "Tasks", "Display", "Other" }
+            .Select(text => new Button { Text = text, AutoSize = true }).ToArray();
+        panel.Controls.AddRange(actions);
+        actions[1].Visible = actions[5].Visible = false;
+        int invoked = 0;
+        using var layout = new ViewerActionOverflow(panel, new Button { Text = "More" },
+            actions.Select(button => (button, (Action)(() => invoked++))).ToArray(),
+            [[actions[2]], [actions[4]]], () => { }, [actions[1], actions[2], actions[4], actions[5]],
+            button => "Tip for " + button.Text);
+        layout.Apply(900, panel.Font);
+        layout.RebuildMenu();
+        var items = layout.MenuForTests.Items;
+        Assert.Equal(3, items.Count);
+        Assert.Equal("Input", items[0].Text);
+        Assert.IsType<ToolStripSeparator>(items[1]);
+        Assert.Equal("Tasks", items[2].Text);
+        Assert.Equal("Tip for Tasks", items[2].ToolTipText);
+        actions[3].Enabled = false;
+        items[2].PerformClick();
+        Assert.Equal(0, invoked);
+        actions[0].Visible = false;
+        layout.RebuildMenu();
+        Assert.IsType<ToolStripMenuItem>(Assert.Single(items.Cast<ToolStripItem>()));
+        Assert.False(items[0].Enabled);
+    }
+
+    [Fact]
     public void SmallPhoneToolbarKeepsBackAndHomeAheadOfDisplayActions()
     {
         using var panel = new FlowLayoutPanel { Width = 215 };

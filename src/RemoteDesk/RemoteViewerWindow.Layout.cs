@@ -17,20 +17,22 @@ internal sealed partial class RemoteViewerWindow
              (_androidHomeButton, async () => await SendAndroidNavigationAsync(Keys.Home)),
              (_androidRecentsButton, async () => await SendAndroidNavigationAsync(Keys.F12)),
              (_inputPauseButton, ToggleLocalInputPause),
+             (_remoteInputMethodButton, async () => await SwitchRemoteInputMethodAsync()),
              (_privacyScreenButton, () => BeginInvoke((Action)(() => ShowFooterMenu(_privacyMenu, _privacyScreenButton)))),
-             (_sendAccountPackageButton, async () => await SendAccountPackageAsync()),
              (_sendFilesButton, async () => await PickOutgoingFilesAsync(folder: false)),
              (_sendFolderButton, async () => await PickOutgoingFilesAsync(folder: true)),
              (_pullRemoteFilesButton, async () => await PullRemoteClipboardFilesAsync()),
              (_transferTasksButton, ShowTransferTasks),
              (_openReceivedFilesButton, OpenReceivedFilesDirectory),
-             (_remoteInputMethodButton, async () => await SwitchRemoteInputMethodAsync()),
              (_switchCaptureTargetButton, async () => await SwitchCaptureTargetAsync()),
              (_additionalScreenButton, async () => await OpenAdditionalScreenAsync()),
              (_displayScaleButton, () => BeginInvoke((Action)ShowDisplayOptions)),
-             (_fullScreenButton, ToggleFullScreen)],
+             (_fullScreenButton, ToggleFullScreen),
+             (_sendAccountPackageButton, async () => await SendAccountPackageAsync())],
             [[_androidBackButton], [_androidHomeButton], [_displayScaleButton], [_fullScreenButton], [_switchCaptureTargetButton]],
-            ReleaseAllRemoteInputs);
+            ReleaseAllRemoteInputs,
+            sectionStarts: [_inputPauseButton, _sendFilesButton, _switchCaptureTargetButton, _sendAccountPackageButton],
+            getHint: button => _toolTip.GetToolTip(button));
         FontChanged += (_, _) => QueueStatusFooterLayout(refreshMetrics: true);
         _statusBar.FontChanged += (_, _) => QueueStatusFooterLayout(refreshMetrics: true);
         ClientSizeChanged += (_, _) => QueueStatusFooterLayout();

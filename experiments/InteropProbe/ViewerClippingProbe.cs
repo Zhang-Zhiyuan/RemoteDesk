@@ -78,7 +78,7 @@ internal static class ViewerClippingProbe
                 foreach (var button in inline.Where(b => !primary.Contains(b)))
                     problems.Add($"Secondary command '{button.Text}' reappeared in the primary toolbar");
                 overflow.RebuildMenu();
-                if (!overflow.MenuForTests.Items.Cast<ToolStripItem>().Select(item => (item.Text ?? string.Empty, item.Enabled))
+                if (!overflow.MenuForTests.Items.OfType<ToolStripMenuItem>().Select(item => (item.Text ?? string.Empty, item.Enabled))
                         .SequenceEqual(overflow.OverflowButtons.Select(button => (button.Text, button.Enabled))))
                     problems.Add("Overflow menu does not match the available commands or their enabled state");
                 using var bitmap = new Bitmap(viewer.Width, viewer.Height);

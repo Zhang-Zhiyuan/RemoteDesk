@@ -2021,7 +2021,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
         await RunOutgoingFileTransferTaskAsync(plan, InputConnectionGeneration, async (task, owner) =>
         {
             var result = await SendTransferItemToRemoteCoreAsync(item, owner, task);
-            UpdateFileTransferTask(task, value => value with { CompletedItems = 1, Status = result.Message });
+            UpdateFileTransferTask(task, value => value with
+            {
+                CompletedItems = 1, ConfirmedItems = result.SaveConfirmed ? 1 : 0, Status = result.Message
+            });
             return result;
         });
     }
@@ -2238,7 +2241,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 sentFiles++;
                 UpdateFileTransferTask(task, value => value with
                 {
-                    CompletedItems = sentFiles, Status = savedMessage
+                    CompletedItems = sentFiles, ConfirmedItems = value.ConfirmedItems + (saveConfirmed ? 1 : 0),
+                    Status = savedMessage
                 });
                 if (archivedDirectory)
                 {

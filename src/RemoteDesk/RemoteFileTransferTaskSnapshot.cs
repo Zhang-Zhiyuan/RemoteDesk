@@ -30,6 +30,8 @@ internal sealed record RemoteFileTransferTaskSnapshot(
     string? CancellationUnavailableReason = null,
     string? Destination = null)
 {
+    // Upload byte counts include data written before the peer replies.
+    internal int ConfirmedItems { get; init; }
     // Only paths returned by our local receiver. Never derive file operations
     // from Destination: it can contain an untrusted peer's receipt or status.
     internal IReadOnlyList<ReceivedFileStamp> LocalFiles { get; init; } = [];

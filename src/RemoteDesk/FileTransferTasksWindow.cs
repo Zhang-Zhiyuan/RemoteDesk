@@ -21,6 +21,7 @@ internal sealed class FileTransferTasksWindow : Form
     private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 250 };
     private readonly HashSet<Guid> _cancellationPending = [];
     private string? _actionNotice;
+    private bool _noticeIsCancellation;
     private Guid? _actionNoticeTask;
     private Guid? _detailsTask;
     private static readonly int[] DefaultColumnWidths = [70, 240, 230, 150];
@@ -28,11 +29,46 @@ internal sealed class FileTransferTasksWindow : Form
     private bool _applyingColumnWidths;
     private bool _compactColumns;
     private bool _reconcilingTasks;
+    private bool _openInBackground;
+    protected override bool ShowWithoutActivation => _openInBackground;
 
-    internal static void ShowFor(RemoteViewerClient client)
+    // A short transfer already has its own result. Never open a second
+    // window over the confirmation dialog, or unminimize an existing panel.
+    internal static void ShowIfSlow(Form owner, RemoteViewerClient client, RemoteFileTransferDirection direction)
+    {
+        if (!owner.IsHandleCreated || owner.IsDisposed || Windows.TryGetValue(client, out _)) return;
+        long generation = client.InputConnectionGeneration;
+        // The single pull already exists when its preview is confirmed.
+        // Uploads are queued immediately after their local confirmation.
+        var tasks = client.FileTransferTasks;
+        var pull = direction == RemoteFileTransferDirection.Download;
+        Guid? confirmed = pull ? tasks.LastOrDefault(task => task.Direction == direction &&
+            task.ConnectionGeneration == generation && task.State == RemoteFileTransferTaskState.AwaitingConfirmation)?.TaskId : null;
+        if (pull && confirmed is null) return;
+        var previous = pull ? null : tasks.Select(task => task.TaskId).ToHashSet();
+        var timer = new System.Windows.Forms.Timer { Interval = 650 };
+        timer.Tick += (_, _) =>
+        {
+            timer.Dispose();
+            bool current = !owner.IsDisposed && owner.Visible && owner.WindowState != FormWindowState.Minimized &&
+                client.InputConnectionGeneration == generation && client.IsConnected && !Windows.TryGetValue(client, out _);
+            var pending = current ? client.FileTransferTasks.FirstOrDefault(task =>
+                task.Direction == direction && task.ConnectionGeneration == generation &&
+                (pull ? confirmed == task.TaskId : !previous!.Contains(task.TaskId))) : null;
+            if (pending is { IsTerminal: false, State: not RemoteFileTransferTaskState.AwaitingConfirmation }
+                && owner.Enabled && owner.ContainsFocus)
+                Open(client, background: true);
+        };
+        timer.Start();
+    }
+
+    internal static void ShowFor(RemoteViewerClient client) => Open(client, background: false);
+
+    private static void Open(RemoteViewerClient client, bool background)
     {
         if (Windows.TryGetValue(client, out var existing) && !existing.IsDisposed)
         {
+            if (background) return;
             if (existing.WindowState == FormWindowState.Minimized) existing.WindowState = FormWindowState.Normal;
             existing.Show();
             existing.Activate();
@@ -44,6 +80,18 @@ internal sealed class FileTransferTasksWindow : Form
         window.FormClosed += (_, _) => Windows.Remove(client);
         // Independent task window: minimizing the main/viewer window must not
         // hide the user's progress/cancel controls with it.
+        window._openInBackground = background;
+        if (background)
+        {
+            // Setting MinimumSize on an HWND calls SetWindowPos and takes
+            // keyboard focus even before Show. Defer it until user activation.
+            window.Activated += ApplyMinimumOnActivation;
+            void ApplyMinimumOnActivation(object? sender, EventArgs args)
+            {
+                window.Activated -= ApplyMinimumOnActivation;
+                ResponsiveWindowLayout.ApplyMinimumSizeTo(window, new Size(440, 280));
+            }
+        }
         window.Show();
     }
 
@@ -57,18 +105,17 @@ internal sealed class FileTransferTasksWindow : Form
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
         StartPosition = FormStartPosition.CenterScreen;
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 1, RowCount = 5 };
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14, 12, 14, 8), ColumnCount = 1, RowCount = 4 };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _summary = new Label { AutoSize = true, Dock = DockStyle.Top, UseMnemonic = false,
             Text = "暂无传输任务。发送或取回文件后，这里会显示进度和保存回执。", Margin = new Padding(0, 0, 0, 8) };
         _tasks = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
             MultiSelect = false, HideSelection = false, ShowItemToolTips = true,
-            MinimumSize = new Size(0, 140), AccessibleName = "文件传输任务列表" };
+            MinimumSize = new Size(0, 94), AccessibleName = "文件传输任务列表" };
         foreach (string heading in new[] { "方向", "文件 / 任务", "进度", "状态" })
             _tasks.Columns.Add(heading, DefaultColumnWidths[_tasks.Columns.Count]);
         _tasks.HandleCreated += (_, _) => ApplyColumnWidths();
@@ -82,7 +129,8 @@ internal sealed class FileTransferTasksWindow : Form
                 _logicalColumnWidths[e.ColumnIndex] = _tasks.Columns[e.ColumnIndex].Width * 96d / _tasks.DeviceDpi;
         };
         _details = new TextBox { Dock = DockStyle.Top, Multiline = true, ReadOnly = true,
-            ScrollBars = ScrollBars.Vertical, WordWrap = true, Height = 115,
+            BackColor = SystemInformation.HighContrast ? SystemColors.Window : Color.FromArgb(248, 250, 252),
+            ScrollBars = ScrollBars.Vertical, WordWrap = true, Height = 102,
             AccessibleName = "所选传输任务的完整文件名、实际保存位置和状态" };
         _progress = new ProgressBar { Dock = DockStyle.Top, Height = 18, Maximum = 100,
             AccessibleName = "所选任务传输进度" };
@@ -102,13 +150,11 @@ internal sealed class FileTransferTasksWindow : Form
         actions.Controls.Add(_copyFiles);
         actions.Controls.Add(_locateFiles);
         actions.Controls.Add(_close);
-        MainForm.ConfigureWrappingDialogActions(actions);
         root.Controls.Add(_summary, 0, 0);
         root.Controls.Add(_tasks, 0, 1);
         root.Controls.Add(_details, 0, 2);
         root.Controls.Add(_progress, 0, 3);
-        root.Controls.Add(actions, 0, 4);
-        FileTransferDialogLayout.Attach(this, root, _tasks);
+        FileTransferDialogLayout.Attach(this, root, _tasks, actions);
         ResponsiveWindowLayout.TrackDpiAndResizeBounds(this, new Size(900, 560), new Size(440, 280));
         _tasks.SelectedIndexChanged += (_, _) =>
         {
@@ -134,14 +180,21 @@ internal sealed class FileTransferTasksWindow : Form
         _cancel.Click += async (_, _) => await CancelSelectedTaskAsync();
         _close.Click += (_, _) => Close();
         CancelButton = _close;
-        _refreshTimer.Tick += (_, _) => { if (Visible && WindowState != FormWindowState.Minimized) RefreshTasks(); };
-        Shown += (_, _) => { RefreshTasks(); _refreshTimer.Start(); };
+        _refreshTimer.Tick += (_, _) => { if (Visible && WindowState != FormWindowState.Minimized) RefreshTasks(skipUnchanged: true); };
+        Shown += (_, _) =>
+        {
+            RefreshTasks();
+            _refreshTimer.Start();
+            _openInBackground = false;
+        };
     }
 
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        ResponsiveWindowLayout.ApplyTo(this, new Size(900, 560), new Size(440, 280), applyPreferredBounds: true);
+        Size initialSize = _openInBackground ? new Size(740, 410) : new Size(900, 560);
+        ResponsiveWindowLayout.ApplyTo(this, initialSize, new Size(440, 280), applyPreferredBounds: true,
+            applyMinimumSize: !_openInBackground);
     }
 
     protected override void Dispose(bool disposing)
@@ -172,6 +225,7 @@ internal sealed class FileTransferTasksWindow : Form
     {
         if (IsDisposed || Disposing) return;
         _actionNoticeTask = task.TaskId;
+        _noticeIsCancellation = false;
         _actionNotice = message;
         UpdateSelectedTask();
     }
@@ -251,7 +305,7 @@ internal sealed class FileTransferTasksWindow : Form
             // ListView scales its font but not its native column widths. Retain
             // user resizing in logical units rather than repeatedly multiplying
             // rounded physical widths when moving between monitors.
-            string[] samples = ["发送", "文件 / 任务", "1023.99 MB / 1023.99 MB · 32/32 项", "传输结束（见回执）"];
+            string[] samples = ["发送", "文件 / 任务", "1023.99 MB / 1023.99 MB · 32/32 项", "等待保存回执"];
             int Measure(string text) => TextRenderer.MeasureText(text, _tasks.Font).Width +
                 ResponsiveWindowLayout.ScaleLogical(12, _tasks.DeviceDpi);
             int available = Math.Max(0, _tasks.ClientSize.Width - 2);
@@ -274,7 +328,7 @@ internal sealed class FileTransferTasksWindow : Form
                 // even when both have the same file name.
                 widths[0] = Measure("方向");
                 widths[2] = Measure("100%");
-                widths[3] = Math.Min(Measure("等待回执"), available / 2);
+                widths[3] = Math.Min(Measure("保存待核实"), available / 2);
                 int nameMinimum = Measure("文件 / 任务");
                 if (widths[0] + widths[2] + widths[3] + nameMinimum > available) widths[2] = 0;
                 widths[1] = Math.Max(nameMinimum, available - widths[0] - widths[2] - widths[3]);
@@ -295,14 +349,19 @@ internal sealed class FileTransferTasksWindow : Form
         finally { _applyingColumnWidths = false; }
     }
 
-    internal void RefreshTasks()
+    internal void RefreshTasks(bool skipUnchanged = false)
     {
         if (IsDisposed || Disposing) return;
         IReadOnlyList<RemoteFileTransferTaskSnapshot> tasks = _readTasks();
-        var previous = _tasks.Items.Cast<ListViewItem>().ToDictionary(item => ((RemoteFileTransferTaskSnapshot)item.Tag!).TaskId);
         bool sameOrder = _tasks.Items.Count == tasks.Count;
+        bool unchanged = sameOrder && skipUnchanged;
         for (int i = 0; sameOrder && i < tasks.Count; i++)
+        {
             sameOrder = ((RemoteFileTransferTaskSnapshot)_tasks.Items[i].Tag!).TaskId == tasks[i].TaskId;
+            unchanged &= ReferenceEquals(_tasks.Items[i].Tag, tasks[i]);
+        }
+        if (unchanged) return;
+        var previous = _tasks.Items.Cast<ListViewItem>().ToDictionary(item => ((RemoteFileTransferTaskSnapshot)item.Tag!).TaskId);
         Guid? selected = (_tasks.SelectedItems.Count > 0 ? _tasks.SelectedItems[0].Tag as RemoteFileTransferTaskSnapshot : null)?.TaskId;
         Guid? focused = (_tasks.FocusedItem?.Tag as RemoteFileTransferTaskSnapshot)?.TaskId;
         var rows = tasks.Select(task =>
@@ -330,18 +389,21 @@ internal sealed class FileTransferTasksWindow : Form
                 _tasks.Items.Clear();
                 _tasks.Items.AddRange(rows);
                 var selection = rows.FirstOrDefault(row => ((RemoteFileTransferTaskSnapshot)row.Tag!).TaskId == selected)
+                    ?? rows.LastOrDefault(row => row.Tag is RemoteFileTransferTaskSnapshot { IsTerminal: false })
                     ?? rows.LastOrDefault();
                 if (selected.HasValue && (selection?.Tag as RemoteFileTransferTaskSnapshot)?.TaskId != selected)
                     Interlocked.Increment(ref _fileActionRevision);
                 if (selection is not null) selection.Selected = true;
                 var focus = rows.FirstOrDefault(row => ((RemoteFileTransferTaskSnapshot)row.Tag!).TaskId == focused);
                 if (focus is not null) focus.Focused = true;
+                if (selection != null && focus == null) selection.Focused = true;
             }
             finally
             {
                 try { _tasks.EndUpdate(); }
                 finally { _reconcilingTasks = false; }
             }
+            if (_tasks.SelectedItems.Count > 0) _tasks.SelectedItems[0].EnsureVisible();
         }
         int active = tasks.Count(task => !task.IsTerminal);
         string closeText = active == 0 ? "关闭" : "关闭面板（传输继续）";
@@ -360,11 +422,15 @@ internal sealed class FileTransferTasksWindow : Form
         _cancel.Visible = task is { IsTerminal: false };
         _cancel.Enabled = task is { CanCancel: true, IsTerminal: false } && !_cancellationPending.Contains(task.TaskId);
         string details = task is null ? "选择一项任务可查看详情和取消。" :
-            $"任务：{task.DisplayName}\r\n当前文件：{task.CurrentFileName}\r\n{task.Status}" +
+            $"任务：{task.DisplayName}\r\n" +
+            (string.IsNullOrWhiteSpace(task.CurrentFileName) ? "" : $"当前文件：{task.CurrentFileName}\r\n") +
+            task.Status +
             (_compactColumns ? $"\r\n{(task.Direction == RemoteFileTransferDirection.Upload ? "发送" : "取回")}进度：{FormatProgress(task)}" : "") +
             (string.IsNullOrWhiteSpace(task.Destination) ? "" : $"\r\n保存位置：{task.Destination}") +
             (string.IsNullOrWhiteSpace(task.CancellationUnavailableReason) ? "" : $"\r\n取消说明：{task.CancellationUnavailableReason}");
         if (reusable) details = $"拖出此行或按 Ctrl+C 复制 {task!.LocalFiles.Count} 个文件，双击定位。\r\n" + details;
+        if (task is { IsTerminal: true } && task.TaskId == _actionNoticeTask && _noticeIsCancellation)
+            _actionNotice = null;
         if (!string.IsNullOrWhiteSpace(_actionNotice) && task?.TaskId == _actionNoticeTask)
             details = _actionNotice + "\r\n" + details;
         if (_details.Text != details)
@@ -389,7 +455,8 @@ internal sealed class FileTransferTasksWindow : Form
         else if (_detailsTask != task?.TaskId)
             _details.Select(0, 0);
         _detailsTask = task?.TaskId;
-        bool indeterminate = task is { IsTerminal: false, TotalBytes: null };
+        bool indeterminate = task is { IsTerminal: false, TotalBytes: null } or
+            { State: RemoteFileTransferTaskState.AwaitingReceipt };
         ProgressBarStyle style = indeterminate ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
         if (_progress.Style != style) _progress.Style = style;
         if (_progress.MarqueeAnimationSpeed != (indeterminate ? 30 : 0))
@@ -413,26 +480,33 @@ internal sealed class FileTransferTasksWindow : Form
         finally
         {
             _actionNoticeTask = task.TaskId;
+            _noticeIsCancellation = true;
             _cancellationPending.Remove(task.TaskId);
             if (!IsDisposed && !Disposing) RefreshTasks();
         }
     }
 
     internal static string FormatProgress(RemoteFileTransferTaskSnapshot task) =>
-        $"{FormatBytes(task.BytesTransferred)} / {(task.TotalBytes.HasValue ? FormatBytes(task.TotalBytes.Value) : "总量待确认")} · {task.CompletedItems}/{task.TotalItems} 项";
+        $"{FormatBytes(task.BytesTransferred)} / {(task.TotalBytes.HasValue ? FormatBytes(task.TotalBytes.Value) : "总量待确认")}" +
+        (task.TotalItems > 0 ? $" · {task.CompletedItems}/{task.TotalItems} 项" : "");
 
     private static int ProgressPercent(RemoteFileTransferTaskSnapshot task) => task.TotalBytes is > 0
         ? (int)Math.Clamp((decimal)task.BytesTransferred * 100 / task.TotalBytes.Value, 0, 100)
         : task.State == RemoteFileTransferTaskState.Completed ? 100 : 0;
 
     private string ListProgress(RemoteFileTransferTaskSnapshot task) => !_compactColumns ? FormatProgress(task) :
+        task.State == RemoteFileTransferTaskState.AwaitingReceipt ? "—" :
         task.TotalBytes.HasValue ? $"{ProgressPercent(task)}%" : "—";
 
     private string ListState(RemoteFileTransferTaskSnapshot task) => (_compactColumns, task.State) switch
     {
         (true, RemoteFileTransferTaskState.Transferring) => task.Direction == RemoteFileTransferDirection.Upload ? "正在发送" : "正在取回",
         (true, RemoteFileTransferTaskState.AwaitingReceipt) => "等待回执",
-        (true, RemoteFileTransferTaskState.Completed) => "传输结束",
+        (_, RemoteFileTransferTaskState.Completed) when task.Direction == RemoteFileTransferDirection.Download => "已保存",
+        (_, RemoteFileTransferTaskState.Completed) when task.CompletedItems > 0 &&
+            task.ConfirmedItems == task.CompletedItems => _compactColumns ? "已保存" : "远端已保存",
+        (_, RemoteFileTransferTaskState.Completed) => "保存待核实",
+        (_, RemoteFileTransferTaskState.Failed) when task.CompletedItems > 0 => "部分完成",
         _ => FormatState(task.State)
     };
 

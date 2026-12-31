@@ -252,6 +252,31 @@ class RealServerDpiLayoutTests(unittest.TestCase):
             self.evidence(f"tasks-font-{font_size}", panel.window, fontLineHeight=font.metrics("linespace"))
             panel.close()
 
+    def test_shrinking_task_panel_keeps_cancel_target_in_view(self):
+        ui = self.ui
+        ui.viewer = app.ViewerConnection("192.0.2.1", 1, "owned", queue.Queue(), 1)
+        ui.transfer_task_panel = None
+        ui.viewer_window = None
+        for i in range(20):
+            task = ui.viewer.transfer_tasks._new("发送", f"归档-{i}.zip")
+            ui.viewer.transfer_tasks.finish(task, "已完成", "已保存")
+        current = ui.viewer.transfer_tasks._new("取回", "会议记录.pdf")
+        ui.viewer.transfer_tasks.update(current, phase="接收中", completed_bytes=3072, total_bytes=4096)
+        ui._show_transfer_tasks()
+        panel = ui.transfer_task_panel
+        self.settle()
+        panel.window.minsize(1, 1)
+        panel.window.geometry("480x320+0+0")
+        self.settle()
+        self.assertEqual((current.id,), panel.tree.selection())
+        self.assertIn("75%", panel.status["text"])
+        self.assert_control_fits(panel.cancel_button, panel.window)
+        self.assert_control_fits(panel.close_button, panel.window)
+        self.assertLess(panel.cancel_button.winfo_rootx() + panel.cancel_button.winfo_width(),
+                        panel.close_button.winfo_rootx())
+        _, y, _, height = panel.tree.bbox(current.id)
+        self.assertLessEqual(y + height, panel.tree.winfo_height())
+
     def test_confirmation_small_window_keeps_choices_and_selected_paths_reachable(self):
         app.tkfont.nametofont("TkFixedFont").configure(size=14)
         ui = self.ui

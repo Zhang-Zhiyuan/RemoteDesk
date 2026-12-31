@@ -362,6 +362,39 @@ public sealed class SessionToolsUiTests
     });
 
     [Fact]
+    public void NewPanelSelectsNewestLiveTaskButRefreshRespectsManualSelection() => OnSta(() =>
+    {
+        var active = Snapshot();
+        var done = Snapshot() with { State = RemoteFileTransferTaskState.Completed, CompletedItems = 2 };
+        RemoteFileTransferTaskSnapshot[] tasks = [Snapshot(), active, done];
+        using var form = Panel(() => tasks);
+        form.RefreshTasks();
+        var list = form.TasksForTests;
+        Assert.Same(active, list.SelectedItems[0].Tag);
+        Assert.Equal("保存待核实", list.Items[2].SubItems[3].Text);
+        list.Items[1].Selected = false;
+        list.Items[2].Selected = true;
+        tasks = [active, done with { ConfirmedItems = 2 }, Snapshot()];
+        form.RefreshTasks(skipUnchanged: true);
+        Assert.Equal(done.TaskId, ((RemoteFileTransferTaskSnapshot)list.SelectedItems[0].Tag!).TaskId);
+        Assert.Contains("已保存", list.Items[1].SubItems[3].Text);
+    });
+
+    [Fact]
+    public void TerminalStateReplacesCancellationNotice() => OnSta(() =>
+    {
+        var task = Snapshot();
+        using var form = Panel(() => [task], (_, _) => Task.FromResult(true));
+        form.RefreshTasks();
+        Complete(form.CancelSelectedTaskAsync());
+        Assert.Contains("已请求取消", form.DetailsForTests.Text);
+        task = task with { State = RemoteFileTransferTaskState.Cancelled, CanCancel = false, Status = "已取消" };
+        form.RefreshTasks(skipUnchanged: true);
+        Assert.DoesNotContain("已请求取消", form.DetailsForTests.Text);
+        Assert.Contains("已取消", form.DetailsForTests.Text);
+    });
+
+    [Fact]
     public void AllBytesSentStillRequiresReceiptBeforeCompletion()
     {
         var task = Snapshot() with { BytesTransferred = 2048, State = RemoteFileTransferTaskState.AwaitingReceipt };

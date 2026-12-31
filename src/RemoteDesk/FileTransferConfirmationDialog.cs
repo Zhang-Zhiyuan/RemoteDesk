@@ -358,6 +358,7 @@ internal static class FileTransferConfirmation
 internal sealed class FileTransferConfirmationDialog : Form
 {
     private bool _responsiveLayoutReady;
+    private readonly Size _preferredSize;
 
     public FileTransferConfirmationDialog(
         string title,
@@ -366,7 +367,9 @@ internal sealed class FileTransferConfirmationDialog : Form
         string? note)
     {
         SuspendLayout();
+        _preferredSize = items.Count <= 1 ? new Size(760, 415) : new Size(900, 540);
         Text = string.IsNullOrWhiteSpace(title) ? "确认文件传输" : title;
+        Font = new Font("Microsoft YaHei UI", 9.25f);
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = false;
         MaximizeBox = false;
@@ -381,8 +384,8 @@ internal sealed class FileTransferConfirmationDialog : Form
             Dock = DockStyle.Fill,
             AutoScroll = true,
             ColumnCount = 1,
-            RowCount = 5,
-            Padding = new Padding(12)
+            RowCount = 4,
+            Padding = new Padding(14, 12, 14, 4)
         };
         // An implicit AutoSize column retains long paths' preferred width
         // after shrinking the window and pushes the confirmation button out
@@ -392,8 +395,6 @@ internal sealed class FileTransferConfirmationDialog : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
         long totalBytes = items.Sum(item => Math.Max(0, item.SizeBytes));
         bool hasDeferredDirectorySize = items.Any(item =>
             string.Equals(item.Kind, "文件夹", StringComparison.Ordinal) &&
@@ -405,6 +406,7 @@ internal sealed class FileTransferConfirmationDialog : Form
         {
             AutoSize = true,
             Dock = DockStyle.Fill,
+            UseMnemonic = false,
             Text = $"{actionText}{Environment.NewLine}共 {items.Count} 项，{totalText}。",
             Padding = new Padding(0, 0, 0, 8)
         };
@@ -421,12 +423,26 @@ internal sealed class FileTransferConfirmationDialog : Form
             BackgroundColor = SystemColors.Window,
             BorderStyle = BorderStyle.FixedSingle,
             Dock = DockStyle.Fill,
-            MinimumSize = new Size(0, 120),
+            MinimumSize = new Size(0, items.Count <= 1 ? 66 : 108),
+            AccessibleName = "要传输的全部文件，选择一行可查看完整位置",
             MultiSelect = false,
             ReadOnly = true,
             RowHeadersVisible = false,
             SelectionMode = DataGridViewSelectionMode.FullRowSelect
         };
+        if (!SystemInformation.HighContrast)
+        {
+            grid.EnableHeadersVisualStyles = false;
+            grid.GridColor = Color.FromArgb(219, 228, 239);
+            grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(243, 246, 251);
+            grid.ColumnHeadersDefaultCellStyle.ForeColor = Color.FromArgb(51, 65, 85);
+            grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = grid.ColumnHeadersDefaultCellStyle.BackColor;
+            grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = grid.ColumnHeadersDefaultCellStyle.ForeColor;
+            grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(219, 234, 254);
+            grid.DefaultCellStyle.SelectionForeColor = Color.FromArgb(30, 64, 175);
+        }
+        grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(4, 3, 4, 3);
+        grid.DefaultCellStyle.Padding = new Padding(4, 3, 4, 3);
         grid.Columns.Add(new DataGridViewTextBoxColumn
         {
             HeaderText = "类型",
@@ -462,7 +478,7 @@ internal sealed class FileTransferConfirmationDialog : Form
         });
         grid.Columns.Add(new DataGridViewTextBoxColumn
         {
-            HeaderText = "传输后位置",
+            HeaderText = "预计接收位置",
             DataPropertyName = nameof(FileTransferConfirmationItem.DestinationPath),
             AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
             FillWeight = 55,
@@ -483,20 +499,36 @@ internal sealed class FileTransferConfirmationDialog : Form
             }
         };
         grid.DataSource = items.ToArray();
+        grid.TabIndex = 0;
+        // In narrow windows the paths are more useful in the wrapping
+        // details box. Size and name must not require horizontal scrolling.
+        void FitColumns()
+        {
+            if (!grid.IsHandleCreated || grid.IsDisposed || grid.ClientSize.Width < 1) return;
+            int width = grid.ClientSize.Width;
+            bool source = width >= ResponsiveWindowLayout.ScaleLogical(810, grid.DeviceDpi);
+            bool destination = width >= ResponsiveWindowLayout.ScaleLogical(620, grid.DeviceDpi);
+            if (grid.Columns[3].Visible != source) grid.Columns[3].Visible = source;
+            if (grid.Columns[4].Visible != destination) grid.Columns[4].Visible = destination;
+        }
+        grid.ClientSizeChanged += (_, _) => FitColumns();
+        grid.DpiChangedAfterParent += (_, _) => FitColumns();
+        Shown += (_, _) => FitColumns();
         root.Controls.Add(grid, 0, 1);
 
         var selectedDetails = new TextBox
         {
-            Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
-            WordWrap = true, ScrollBars = ScrollBars.Vertical, Height = 84,
+            Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, TabIndex = 1,
+            WordWrap = true, ScrollBars = ScrollBars.Vertical, Height = 82,
+            BackColor = SystemInformation.HighContrast ? SystemColors.Window : Color.FromArgb(248, 250, 252),
             Margin = new Padding(0, 8, 0, 0), AccessibleName = "所选文件的完整路径"
         };
         void UpdateSelectedDetails()
         {
             if (grid.CurrentRow?.DataBoundItem is FileTransferConfirmationItem item)
-                selectedDetails.Text = $"文件名：{item.TransferName}\r\n原始位置：{item.SourcePath}\r\n接收位置：{item.DestinationPath}";
+                selectedDetails.Text = $"文件名：{item.TransferName}\r\n原始位置：{item.SourcePath}\r\n预计接收：{item.DestinationPath}";
         }
-        grid.SelectionChanged += (_, _) => UpdateSelectedDetails();
+        grid.CurrentCellChanged += (_, _) => UpdateSelectedDetails();
         Shown += (_, _) => UpdateSelectedDetails();
         root.Controls.Add(selectedDetails, 0, 2);
 
@@ -504,9 +536,11 @@ internal sealed class FileTransferConfirmationDialog : Form
         {
             AutoSize = true,
             Dock = DockStyle.Fill,
-            ForeColor = SystemColors.GrayText,
+            ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(71, 85, 105),
+            UseMnemonic = false,
             Padding = new Padding(0, 8, 0, 8),
-            Text = string.IsNullOrWhiteSpace(note) ? "确认后才会开始实际传输。" : $"确认后才会开始实际传输。{Environment.NewLine}{note}"
+            Text = string.IsNullOrWhiteSpace(note) ? "" : note,
+            Visible = !string.IsNullOrWhiteSpace(note)
         };
         root.Controls.Add(noteLabel, 0, 3);
 
@@ -521,7 +555,7 @@ internal sealed class FileTransferConfirmationDialog : Form
         {
             AutoSize = true,
             DialogResult = DialogResult.OK,
-            Text = "开始传输"
+            Text = items.Count > 1 ? $"传输全部 {items.Count} 项" : "开始传输"
         };
         var cancelButton = new Button
         {
@@ -531,11 +565,17 @@ internal sealed class FileTransferConfirmationDialog : Form
         };
         buttons.Controls.Add(confirmButton);
         buttons.Controls.Add(cancelButton);
-        root.Controls.Add(buttons, 0, 4);
+        string fullCaption = confirmButton.Text;
+        buttons.ClientSizeChanged += (_, _) =>
+        {
+            bool compact = buttons.ClientSize.Width < ResponsiveWindowLayout.ScaleLogical(355, buttons.DeviceDpi);
+            confirmButton.Text = !compact ? fullCaption : items.Count > 1 ? $"传 {items.Count} 项" : "传输";
+        };
 
         AcceptButton = confirmButton;
         CancelButton = cancelButton;
-        FileTransferDialogLayout.Attach(this, root, grid);
+        FileTransferDialogLayout.Attach(this, root, grid, buttons, confirmButton);
+        ActiveControl = grid;
 
         void UpdateWrappingWidths()
         {
@@ -556,8 +596,8 @@ internal sealed class FileTransferConfirmationDialog : Form
         base.OnLoad(args);
         ResponsiveWindowLayout.ApplyTo(
             this,
-            logicalPreferredSize: new Size(960, 560),
-            logicalMinimumSize: new Size(600, 360),
+            logicalPreferredSize: _preferredSize,
+            logicalMinimumSize: new Size(450, 310),
             applyPreferredBounds: true);
         _responsiveLayoutReady = true;
     }
@@ -567,8 +607,8 @@ internal sealed class FileTransferConfirmationDialog : Form
         base.OnDpiChanged(args);
         ResponsiveWindowLayout.ApplyTo(
             this,
-            logicalPreferredSize: new Size(960, 560),
-            logicalMinimumSize: new Size(600, 360),
+            logicalPreferredSize: _preferredSize,
+            logicalMinimumSize: new Size(450, 310),
             applyPreferredBounds: false,
             suggestedBounds: args.SuggestedRectangle);
     }
@@ -583,8 +623,8 @@ internal sealed class FileTransferConfirmationDialog : Form
 
         ResponsiveWindowLayout.ApplyTo(
             this,
-            logicalPreferredSize: new Size(960, 560),
-            logicalMinimumSize: new Size(600, 360),
+            logicalPreferredSize: _preferredSize,
+            logicalMinimumSize: new Size(450, 310),
             applyPreferredBounds: false);
     }
 }

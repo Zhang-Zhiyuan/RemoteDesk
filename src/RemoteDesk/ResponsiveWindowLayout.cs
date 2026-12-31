@@ -182,7 +182,8 @@ internal static class ResponsiveWindowLayout
         Size logicalPreferredSize,
         Size logicalMinimumSize,
         bool applyPreferredBounds,
-        Rectangle? suggestedBounds = null)
+        Rectangle? suggestedBounds = null,
+        bool applyMinimumSize = true)
     {
         Screen targetScreen;
         if (applyPreferredBounds && form.Owner is { IsDisposed: false, Visible: true } owner)
@@ -204,7 +205,7 @@ internal static class ResponsiveWindowLayout
             form.DeviceDpi,
             logicalPreferredSize,
             logicalMinimumSize);
-        form.MinimumSize = metrics.MinimumSize;
+        if (applyMinimumSize) form.MinimumSize = metrics.MinimumSize;
 
         if (!applyPreferredBounds)
         {

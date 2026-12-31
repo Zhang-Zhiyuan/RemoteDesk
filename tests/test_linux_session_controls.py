@@ -247,6 +247,8 @@ class SessionControlTests(unittest.TestCase):
             self.assertFalse(attempts[0][0])
             self.assertIn("旧版", attempts[0][1])
             self.assertIn("未返回保存确认", viewer.transfer_tasks.upload.detail)
+            self.assertEqual("保存未确认", viewer.transfer_tasks.upload.phase)
+            self.assertIn("已发送，保存未确认", viewer.transfer_tasks.upload.detail)
             self.assertFalse(viewer.stop_event.is_set())
 
     def test_file_frames_waiting_for_write_lock_recheck_cancel_but_cancel_frame_passes(self):
@@ -897,6 +899,9 @@ class SessionPanelTests(unittest.TestCase):
             panel.copy_button.invoke()
             self.assertEqual(list(uris), self.root.clipboard_get(type="text/uri-list").splitlines())
             self.assertEqual(["copy", *uris], self.root.clipboard_get(type="x-special/gnome-copied-files").splitlines())
+            another = self.viewer.transfer_tasks._new("发送", "other")
+            panel.update(self.viewer, another)
+            self.assertIn("已复制 2 个文件", panel.detail_text)
             self.root.clipboard_clear()
             self.root.clipboard_append("before")
             panel.tree.focus_force()
@@ -912,8 +917,59 @@ class SessionPanelTests(unittest.TestCase):
             panel.copy_button.invoke()
             self.assertEqual("preserved", self.root.clipboard_get())
 
+    def test_reopened_panel_selects_active_batch_but_progress_keeps_manual_selection(self):
+        tasks = self.viewer.transfer_tasks
+        older = tasks._new("发送", "旧项目")
+        tasks.finish(older, "已完成", "已保存")
+        current = tasks._new("取回", "现在的文件")
+        tasks.update(current, total_bytes=4096, completed_bytes=1024, phase="接收中")
+        self.ui.viewer_window = None
+        app.RemoteDeskLinuxApp._show_transfer_tasks(self.ui)
+        panel = self.ui.transfer_task_panel
+        self.root.update()
+        self.assertEqual((current.id,), panel.tree.selection())
+        self.assertIn("25%", panel.status["text"])
+        self.assertIn("1.0 KB", panel.tree.item(current.id, "values")[2])
+        self.assertTrue(panel.cancel_button.winfo_ismapped())
+        self.assertFalse(panel.copy_button.winfo_ismapped())
+        panel.tree.selection_set(older.id)
+        current.completed_bytes = 2048
+        panel.update(self.viewer, current)
+        self.root.update()
+        self.assertEqual((older.id,), panel.tree.selection())
+        self.assertFalse(panel.cancel_button.winfo_ismapped())
+        panel.tree.selection_set(current.id)
+        self.root.update()
+        panel.cancel_button.invoke()
+        self.root.update()
+        self.assertTrue(panel.cancel_button.instate(("disabled",)))
+        self.assertIn("正在取消", panel.status["text"])
+        self.assertTrue(current.cancel.is_set())
+        self.assertFalse(older.cancel.is_set())
+        panel.close_button.invoke()
+        self.assertIsNone(self.ui.transfer_task_panel)
+        self.assertFalse(self.viewer.stop_event.is_set())
+
+    def test_empty_file_and_cleared_selection_have_distinct_progress_states(self):
+        panel = self.ui.transfer_task_panel = TransferTaskPanel(self.ui)
+        task = self.viewer.transfer_tasks._new("取回", "空.txt")
+        task.total_bytes = 0
+        task.detail = "接收中"
+        panel.update(self.viewer, task)
+        self.assertEqual(0, panel.progress["value"])
+        self.assertNotIn("100%", panel.status["text"])
+        self.viewer.transfer_tasks.finish(task, "已完成", "已保存")
+        panel.update(self.viewer, task)
+        self.assertEqual(panel.progress["maximum"], panel.progress["value"])
+        self.assertIn("100%", panel.status["text"])
+        panel.tree.selection_remove(task.id)
+        self.root.update()
+        self.assertEqual(0, panel.progress["value"])
+        self.assertNotIn("已保存", panel.detail_text)
+
     def test_task_panel_is_nonmodal_scrollable_and_old_owner_cannot_cancel_new_task(self):
         panel = self.ui.transfer_task_panel = TransferTaskPanel(self.ui)
+        self.addCleanup(self.root.tk.call, "tk", "scaling", self.root.tk.call("tk", "scaling"))
         self.root.tk.call("tk", "scaling", 192 / 72)
         panel.window.geometry("480x320")
         tasks = [self.viewer.transfer_tasks._new("发送", f"文件-{index}" * 10) for index in range(20)]
