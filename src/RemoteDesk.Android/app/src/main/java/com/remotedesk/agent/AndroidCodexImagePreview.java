@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapRegionDecoder;
 import android.graphics.drawable.ColorDrawable;
 import android.view.Gravity;
 import android.view.View;
@@ -20,14 +21,27 @@ final class AndroidCodexImagePreview {
     private final Activity activity;
     private AlertDialog dialog;
     private Thread reader;
+    private AndroidCodexImageView displayed;
 
     AndroidCodexImagePreview(Activity activity) { this.activity = activity; }
 
-    void close() {
+    void linkLost() {
+        // Only completed previews are independent of the SSH connection.
+        if (displayed == null) close();
+    }
+
+    private void release() {
         if (reader != null) reader.interrupt();
         reader = null;
-        if (dialog != null) dialog.dismiss();
+        if (displayed != null) displayed.release();
+        displayed = null;
         dialog = null;
+    }
+
+    void close() {
+        AlertDialog active = dialog;
+        release();
+        if (active != null) active.dismiss();
     }
 
     void confirm(String host, String requested, AndroidSshConnection owner, BooleanSupplier current) {
@@ -42,10 +56,7 @@ final class AndroidCodexImagePreview {
             .setNegativeButton("取消", null).setPositiveButton("读取并预览", null).create();
         dialog = prompt;
         prompt.setOnDismissListener(d -> {
-            if (dialog != prompt) return;
-            dialog = null;
-            if (reader != null) reader.interrupt();
-            reader = null;
+            if (dialog == prompt) release();
         });
         prompt.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         prompt.show();
@@ -53,6 +64,7 @@ final class AndroidCodexImagePreview {
         accept.setFilterTouchesWhenObscured(true);
         accept.setOnClickListener(v -> {
             if (dialog != prompt || reader != null || !current.getAsBoolean()) return;
+            accept.setOnClickListener(null);
             accept.setVisibility(View.GONE);
             prompt.setTitle("正在读取图片…");
             prompt.setMessage(path);
@@ -62,9 +74,13 @@ final class AndroidCodexImagePreview {
                     if (Thread.currentThread().isInterrupted()) return;
                     Preview preview = decode(data);
                     activity.runOnUiThread(() -> {
-                        if (dialog == prompt && current.getAsBoolean() && !activity.isFinishing() && !activity.isDestroyed())
+                        if (dialog == prompt && prompt.isShowing() && current.getAsBoolean() &&
+                                !activity.isFinishing() && !activity.isDestroyed())
                             display(prompt, preview, path.substring(path.lastIndexOf('/') + 1));
-                        else preview.bitmap.recycle();
+                        else {
+                            preview.bitmap.recycle();
+                            if (preview.decoder != null) preview.decoder.recycle();
+                        }
                     });
                 } catch (IOException | RuntimeException | OutOfMemoryError error) {
                     activity.runOnUiThread(() -> {
@@ -79,7 +95,7 @@ final class AndroidCodexImagePreview {
         });
     }
 
-    private record Preview(Bitmap bitmap, int width, int height) { }
+    private record Preview(Bitmap bitmap, int width, int height, int sample, BitmapRegionDecoder decoder) { }
 
     static int sampleSize(int w, int h) throws IOException {
         if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (long)w * h > 64L * 1024 * 1024)
@@ -103,10 +119,31 @@ final class AndroidCodexImagePreview {
         options.inSampleSize = sampleSize(w, h);
         Bitmap result = BitmapFactory.decodeByteArray(data, 0, data.length, options);
         if (result == null) throw new IOException("无法解码此图片。");
-        return new Preview(result, w, h);
+        BitmapRegionDecoder decoder = null;
+        if (options.inSampleSize > 1 && !"image/gif".equals(options.outMimeType)) {
+            // The decoder retains the compressed source in memory for this dialog only.
+            try {
+                decoder = regionDecoder(data);
+                if (decoder != null && (decoder.getWidth() != w || decoder.getHeight() != h)) {
+                    decoder.recycle();
+                    decoder = null;
+                }
+            } catch (IOException | RuntimeException | OutOfMemoryError unavailable) {
+                // Unsupported formats and low-memory devices keep the sampled preview.
+                decoder = null;
+            }
+        }
+        return new Preview(result, w, h, options.inSampleSize, decoder);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static BitmapRegionDecoder regionDecoder(byte[] data) throws IOException {
+        if (android.os.Build.VERSION.SDK_INT >= 31) return BitmapRegionDecoder.newInstance(data, 0, data.length);
+        return BitmapRegionDecoder.newInstance(data, 0, data.length, false);
     }
 
     private void display(AlertDialog prompt, Preview preview, String fileName) {
+        reader = null;
         LinearLayout layout = new LinearLayout(activity);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -115,10 +152,6 @@ final class AndroidCodexImagePreview {
             return insets;
         });
         Bitmap bitmap = preview.bitmap;
-        AndroidCodexImageView image = new AndroidCodexImageView(activity, bitmap);
-        image.setContentDescription(fileName);
-        layout.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
-
         int w = bitmap.getWidth(), h = bitmap.getHeight();
         String dimensions = w == preview.width && h == preview.height
             ? activity.getString(R.string.ssh_codex_image_dimensions, w, h)
@@ -126,6 +159,12 @@ final class AndroidCodexImagePreview {
         TextView size = AndroidUiTheme.createSectionSubtitle(activity, dimensions);
         size.setGravity(Gravity.CENTER);
         size.setMaxLines(2);
+        String detail = activity.getString(R.string.ssh_codex_image_detail, preview.width, preview.height);
+        AndroidCodexImageView image = new AndroidCodexImageView(activity, bitmap, preview.decoder,
+            preview.sample, original -> size.setText(original ? detail : dimensions));
+        displayed = image;
+        image.setContentDescription(fileName);
+        layout.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
         layout.addView(size);
         LinearLayout bar = new LinearLayout(activity);
         addButton(bar, R.string.ssh_codex_image_pixels, v -> image.originalSize());

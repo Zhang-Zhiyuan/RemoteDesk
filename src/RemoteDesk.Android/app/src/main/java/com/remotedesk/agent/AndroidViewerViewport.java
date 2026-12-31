@@ -3,6 +3,13 @@ package com.remotedesk.agent;
 /** Shared JPEG/Surface transform and inverse input mapping, in device pixels. */
 final class AndroidViewerViewport {
     static final float MAX_ZOOM = 8f;
+    private final float reachablePixelScale;
+    AndroidViewerViewport() { this(1f); }
+    private AndroidViewerViewport(float reachablePixelScale) { this.reachablePixelScale = reachablePixelScale; }
+
+    // A very tall screenshot may already exceed 8x fit at original size.
+    // Keep enough magnification for reading small text without changing desktop input.
+    static AndroidViewerViewport forImage() { return new AndroidViewerViewport(4f); }
     int viewWidth, viewHeight, frameWidth, frameHeight;
     float zoom = 1f, panX, panY;
     private boolean keyboardOpen, restoreFitAfterKeyboard;
@@ -52,7 +59,7 @@ final class AndroidViewerViewport {
         // native pixels and an already selected magnification reachable;
         // this changes only the local transform, never the source resolution.
         float gestureLimit = MAX_ZOOM / Math.max(1f, base);
-        return Math.max(1f, Math.max(gestureLimit, Math.max(1f, retainedScale) / base));
+        return Math.max(1f, Math.max(gestureLimit, Math.max(reachablePixelScale, retainedScale) / base));
     }
     boolean canZoomIn() { return scale() > 0 && zoom < maximumZoom() - .0001f; }
     boolean canZoomOut() { return scale() > 0 && zoom > minimumZoom() + .0001f; }

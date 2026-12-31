@@ -251,6 +251,7 @@ function readImages() {
 }
 function enqueueImage(card) {
     if (!card.isConnected || imageReads.has(card) || imageTasks.has(card)) return;
+    card.imageFailed = false;
     if (closed || imageOffline) return card.offline();
     card.onclick = null;
     card.disabled = true;
@@ -292,6 +293,7 @@ function imageCard(source, index) {
     card.disabled = true;
     card.textContent = card.placeholder = '图片 ' + (index + 1);
     function failed(message, retry = false) {
+        card.imageFailed = true;
         // A retained reference may have expired. A fallback must still wait
         // for the user to tap it and confirm the exact file in native UI.
         if (pathButton(imagePath(card.imageSource?.path),card)) return;
@@ -368,8 +370,12 @@ function sameImage(card, entry) {
     // exact slot even before lazy decoding, but never mix two different keys.
     if (!entry.attachment || (prev.params && entry.params && !sameRef)) return false;
     const pixels = prev.url || card.firstElementChild?.src;
-    if (!pixels || (entry.url && entry.url !== pixels) || (!entry.url && !entry.params && !entry.path && !entry.fileId)) return false;
-    if (!card.firstElementChild && !card.observing) return false;
+    if ((entry.url && entry.url !== pixels) || (!entry.url && !entry.params && !entry.path && !entry.fileId)) return false;
+    // A deferred reference can still supply the pixels after scrolling or
+    // reconnecting. Once it fails, let a newly supplied path offer a preview.
+    const canRead = prev.params && !entry.url && !card.imageFailed;
+    const canDisplay = pixels && (card.firstElementChild || card.observing);
+    if (!canRead && !canDisplay) return false;
     card.imageSource = {...prev, params:entry.params || prev.params, path:entry.path || prev.path, fileId:entry.fileId || prev.fileId};
     return true;
 }

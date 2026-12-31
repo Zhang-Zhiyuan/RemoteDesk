@@ -336,6 +336,98 @@ test('the same image survives path-only history before and after lazy decoding',
     }
 });
 
+test('path-only history preserves a deferred read before visibility, in flight and across reconnect', async () => {
+    for (const stage of ['lazy','reading','offline','retry','microtask']) {
+        const p = panel(stage !== 'microtask');
+        const imageRef = {turnId:'turn',itemId:'i',index:0,sourceKey:'original'};
+        const item = {type:'imageGeneration',id:'i',savedPath:'/work/plot.png'};
+        const source = entry => p.ctx.itemContent(entry,'a','turn').images[0];
+        const [card] = p.render(source({...item,imageRef}));
+        if (stage === 'reading' || stage === 'offline' || stage === 'retry') p.show(card);
+        if (stage === 'offline') p.ctx.disconnectImages();
+        if (stage === 'retry') {
+            p.requests[0].reject(Error('temporary failure'));
+            await tick();
+            card.onclick();
+        }
+        assert.equal(p.render(source(item))[0],card,stage);
+        if (stage === 'lazy') assert.equal(p.requests.length,0);
+        if (stage === 'offline') p.ctx.resumeImages();
+        if (stage !== 'microtask') p.show(card);
+        await tick();
+        assert.equal(p.requests.length,stage === 'offline' || stage === 'retry' ? 2 : 1);
+        if (stage === 'offline') {
+            p.requests[0].resolve({url:png});
+            await tick();
+            assert.deepEqual(p.writes,[]);
+        }
+        const request = p.requests.at(-1);
+        assert.deepEqual({...request.params},{threadId:'a',...imageRef});
+        request.resolve({url:png});
+        await tick();
+        assert.deepEqual(p.writes,[png]);
+        card.firstElementChild.onload();
+        assert.equal(card.disabled,false);
+    }
+});
+
+test('waiting references keep their queue position and use a later path only for confirmed fallback', async () => {
+    const p = panel(), paths = [];
+    p.ctx.read = value => paths.push(value);
+    vm.runInContext('requestImagePreview = read',p.ctx);
+    const source = fields => p.ctx.itemContent({type:'imageGeneration',id:'i',...fields},'a','turn').images[0];
+    const imageRef = {turnId:'turn',itemId:'i',index:0};
+    const others = [ref('first'),ref('second')];
+    const cards = p.render(...others,source({imageRef}),ref('fourth'));
+    p.show(...cards);
+    const pathOnly = source({savedPath:'/work/plot.png'});
+    assert.equal(p.render(...others,pathOnly,ref('fourth'))[2],cards[2]);
+    p.requests[0].resolve({url:png});
+    await tick();
+    assert.deepEqual({...p.requests[2].params},{threadId:'a',...imageRef});
+    p.requests[2].reject({code:-32601});
+    await tick();
+    assert.deepEqual(paths,[]);
+    cards[2].onclick({isTrusted:true});
+    assert.deepEqual(paths,['/work/plot.png']);
+});
+
+test('a path arriving after a failed read replaces the error without retrying the reference', async () => {
+    const p = panel(), paths = [];
+    p.ctx.read = value => paths.push(value);
+    vm.runInContext('requestImagePreview = read',p.ctx);
+    const source = fields => p.ctx.itemContent({type:'imageView',id:'i',...fields},'a','turn').images[0];
+    const [card] = p.render(source({imageRef:{turnId:'turn',itemId:'i',index:0}}));
+    p.show(card);
+    p.requests[0].reject({code:-32601});
+    await tick();
+    const [fallback] = p.render(source({path:'/work/later.png'}));
+    assert.equal(fallback.className,'pathPreview');
+    assert.deepEqual(paths,[]);
+    fallback.onclick({isTrusted:true});
+    assert.deepEqual(paths,['/work/later.png']);
+    assert.equal(p.requests.length,1);
+});
+
+test('a superseded deferred read cannot write pixels after a path-only refresh', async () => {
+    const imageRef = {turnId:'turn',itemId:'i',index:0,sourceKey:'first'};
+    const item = {type:'imageGeneration',id:'i',savedPath:'/work/plot.png',fileId:'f'};
+    for (const change of [
+        {savedPath:'/other/plot.png'}, {fileId:'new'}, {imageRef:{...imageRef,sourceKey:'second'}},
+        {imageRef:{...imageRef,index:2}}, {result:'data:image/png;base64,AAAA'}
+    ]) {
+        const p = panel();
+        const source = fields => p.ctx.itemContent({...item,...fields},'a','turn').images[0];
+        const [card] = p.render(source({imageRef}));
+        p.show(card);
+        assert.equal(p.render(source({}))[0],card);
+        assert.notEqual(p.render(source(change))[0],card);
+        p.requests[0].resolve({url:png});
+        await tick();
+        assert.deepEqual(p.writes,[]);
+    }
+});
+
 test('file IDs, turns, item types, content slots and malformed references cannot alias a decoded image', () => {
     const p = panel(false);
     const live = {id:'gen',type:'imageGeneration',fileId:'old',savedPath:'/a.png',result:png};

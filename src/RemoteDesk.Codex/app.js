@@ -81,7 +81,7 @@ function renderTasks() {
 function trackTurn(thread, turnId) {
     const previous = tasks.get(thread.id);
     if (previous?.turnId === turnId && !previous.done) return previous;
-    const task = {thread, turnId, live:true, approvals:new Map(), output:new Map()};
+    const task = {thread, turnId, live:true, approvals:new Map(), output:new Map(), generated:new Map()};
     // A request can precede both turn/started and the turn/start reply.
     for (const card of el('approvals').children) {
         const msg = card.request;
@@ -94,6 +94,7 @@ function trackTurn(thread, turnId) {
 function finishTask(task, result) {
     if (!task || task.done) return;
     task.done = result || 'unknown';
+    if (result === 'failed' || result === 'interrupted') task.generated.clear();
     task.asyncItem = null;
     task.approvals.clear();
     // While turn/start is pending, an earlier turn on this same thread can
@@ -114,17 +115,55 @@ function backgroundEvent(task, method, p) {
     else if (method === 'thread/name/updated') task.thread.name = p.threadName;
     else if (method === 'thread/status/changed') task.thread.status = p.status;
     else if (method === 'turn/completed' && task.turnId === p.turn?.id) {
-        // The history reader can lag the final notification. Keep the final
-        // text with its turn, even if the stream sent only partial deltas.
-        for (const item of p.turn.items || []) cacheOutput(task,'item/completed',{item});
+        // The history reader can lag the final notification.
+        for (const item of p.turn.items || [])
+            cacheOutput(task,'item/completed',{threadId:p.threadId,turnId:p.turn.id,item});
         finishTask(task, p.turn.status); return;
     } else return;
     renderTasks();
+}
+// An image can be reduced to a path or a reference in the final turn or
+// history. Only fill an existing generation slot with compatible metadata.
+function fillGeneration(image, previous) {
+    if (!image?.attachment || image.attachment.length > 4096 || (image.path && !imagePath(image.path)) ||
+        (image.fileId != null && (typeof image.fileId !== 'string' || image.fileId.length > 1024))) return;
+    if (image.url) return image;
+    if (!previous || image.attachment !== previous.attachment || !(image.path || image.fileId || image.params) ||
+        (image.path && previous.path && image.path !== previous.path) ||
+        (image.fileId && previous.fileId && image.fileId !== previous.fileId) ||
+        (image.params && previous.params && image.params.sourceKey !== previous.params.sourceKey)) return;
+    return {...image, url:previous.url, path:image.path || previous.path, fileId:image.fileId || previous.fileId,
+        params:image.params || previous.params};
+}
+let generationOrder = 0;
+function cacheGeneration(task, item, completed) {
+    const prior = task.generated.get(item.id);
+    task.generated.delete(item.id);
+    if (!completed || typeof item.id !== 'string' || item.id.length > 1024 ||
+        item.type !== 'imageGeneration' || (item.status && item.status !== 'completed')) return;
+    const [source] = itemContent(item,task.thread.id,task.turnId,task.thread.cwd).images;
+    const image = fillGeneration(source, prior?.image);
+    if (!image) return;
+    task.generated.set(item.id,{image, order:++generationOrder});
+    // Across all live and unread tasks keep at most four rasters and 8 MiB
+    // of encoded data. The task owns them, so eviction of a task frees them too.
+    const held = [];
+    for (const t of tasks.values()) for (const [id,entry] of t.generated) held.push({t,id,...entry});
+    held.sort((a,b) => b.order - a.order);
+    let size = 0;
+    for (const [i,entry] of held.entries()) {
+        size += entry.image.url.length;
+        if (i >= 4 || size > 8 * 1024 * 1024) entry.t.generated.delete(entry.id);
+    }
 }
 // Some app-server versions persist only completed items. Cache a bounded
 // text tail for a running turn so switching away cannot split a live reply.
 function cacheOutput(task, method, p) {
     if (task.done || (p.turnId && task.turnId !== p.turnId)) return;
+    if (p.threadId === task.thread.id && p.turnId === task.turnId && p.item?.id &&
+        (method === 'item/started' || method === 'item/completed') &&
+        (p.item.type === 'imageGeneration' || task.generated.has(p.item.id)))
+        cacheGeneration(task,p.item,method === 'item/completed');
     const delta = method === 'item/agentMessage/delta';
     if (!delta && (p.item?.type !== 'agentMessage' || !['item/started','item/completed'].includes(method))) return;
     const id = delta ? p.itemId : p.item.id;
@@ -150,6 +189,23 @@ function restoreTask(task, last) {
         const sameTurn = last?.id === task.turnId;
         if (text && (!history || ((show || sameTurn) && text.length > history.length && text.startsWith(history))))
             message(id,'agentMessage',text,true,el('messages'));
+    }
+    if (last && last.id === task.turnId && !['failed','interrupted'].includes(last.status)) {
+        for (const [id,entry] of task.generated) {
+            const item = last.items?.find(i => i?.id === id);
+            const body = rows.get(id), card = body?.gallery?.children[0];
+            if (item?.type !== 'imageGeneration' || (item.status && item.status !== 'completed') ||
+                body?.imageTurn !== task.turnId || body.imageKind !== item.type ||
+                card?.imageSource?.url || card?.firstElementChild?.src) {
+                task.generated.delete(id);
+                continue;
+            }
+            const image = fillGeneration(card?.imageSource,entry.image);
+            if (!image) { task.generated.delete(id); continue; }
+            // Preserve any identity fields first supplied by this history page.
+            entry.image = image;
+            renderImages(body,[image]);
+        }
     }
     if (pinned) box.scrollTop = box.scrollHeight;
     if (show) {
@@ -569,7 +625,10 @@ document.addEventListener('keydown', event => {
 });
 mobile.addEventListener('change', () => showHistory(!mobile.matches));
 showHistory(!el('history').hidden);
+let previewThread, dismissImagePreview;
 function setHeading(thread) {
+    if (previewThread && previewThread !== thread?.id) dismissImagePreview?.();
+    previewThread = thread?.id;
     el('defaultModel').textContent = thread ? '跟随对话' : '远端默认';
     el('threadInfo').hidden = !thread;
     el('welcome').hidden = Boolean(thread);
@@ -1192,6 +1251,19 @@ async function resumeThread(params) {
         return attachThread('thread/resume', params);
     }
 }
+async function replaceForkHistory(thread, generation) {
+    // A branch has its own cursors and image keys. Never read an inherited
+    // lazy card using the parent thread's reference, even during rollback.
+    resetTranscript();
+    try { await loadTurns(thread, false, generation); }
+    catch {
+        if (!closed && generation === view && current?.id === thread.id) {
+            const note = document.createElement('small');
+            note.textContent = '暂时无法读取历史。请稍后重新打开这条对话。';
+            el('messages').append(note);
+        }
+    }
+}
 async function sendTurn(fork = false) {
     const input = el('prompt').value;
     if (attachments.busy || (!input.trim() && !attachments.count) ||
@@ -1202,6 +1274,7 @@ async function sendTurn(fork = false) {
         status('当前模型不支持图片，请切换模型或移除图片。'); return;
     }
     const source = current, generation = view, conflict = writerConflict;
+    const reloadHistory = fork && (rows.size > 0 || turnCursor || historyHead || queuedItems.size > 0);
     sending = true; controls();
     try {
         await release;
@@ -1231,6 +1304,11 @@ async function sendTurn(fork = false) {
             }
             current = result.thread; resumed = true; writerConflict = false; threadBusy = false;
             setHeading(current); el('cwdRow').hidden = true;
+            if (reloadHistory) {
+                status('正在载入新分支的历史…');
+                await replaceForkHistory(current, generation);
+                if (closed || generation !== view || current !== result.thread) return;
+            }
         }
         stopFollowing();
         const params = {threadId:current.id, input:attachments.input(input,files)};
@@ -1258,6 +1336,10 @@ async function sendTurn(fork = false) {
                     current = source; writerConflict = conflict;
                     setHeading(source); el('cwdRow').hidden = Boolean(source);
                     threadBusy = source?.status?.type === 'active';
+                    if (reloadHistory) {
+                        await replaceForkHistory(source, generation);
+                        if (closed || generation !== view || current !== source) return;
+                    }
                     if (threadBusy) followThread(source.id, generation);
                 }
                 throw e;
@@ -1764,6 +1846,9 @@ function connectWire(label, accept, pong) {
 }
 if (window.RemoteCodex) {
     let session = '', lastChunk = -1;
+    if (typeof window.RemoteCodex.dismissImagePreview === 'function') {
+        dismissImagePreview = () => { if (session) window.RemoteCodex.dismissImagePreview(session); };
+    }
     if (typeof window.RemoteCodex.previewImageFile === 'function') {
         requestImagePreview = path => {
             if (session) window.RemoteCodex.previewImageFile(path,session);

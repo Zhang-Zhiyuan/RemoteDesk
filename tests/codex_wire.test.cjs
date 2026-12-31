@@ -1192,6 +1192,32 @@ test('a rejected first turn restores the new-chat or fork source instead of stra
     }
 });
 
+test('forking rebuilds lazy cards from the branch and restores the source on rejection', async () => {
+    for (const rejected of [false,true]) {
+        const {run,type,turns,ctx} = submissionPanel();
+        run("newView({id:'original',status:{type:'active'}},false); rows.set('lazy',{}); turnCursor='source-cursor'");
+        type('fork with images');
+        if (rejected) ctx.onSubmit = () => { throw Object.assign(Error('rejected'),{code:-32602}); };
+        const reads = [], closed = [];
+        ctx.readHistory = (thread,cursor) => reads.push([thread,cursor]);
+        ctx.dismiss = () => closed.push(true);
+        await run(String.raw`
+            const normal = rpc;
+            dismissImagePreview = dismiss;
+            rpc = async (method,p) => {
+                if (method === 'thread/turns/list') readHistory(p.threadId,p.cursor);
+                return normal(method,p);
+            };
+            sendTurn(true)
+        `);
+        assert.equal(run("rows.has('lazy')"),false);
+        assert.equal(run('current.id'),rejected ? 'original' : 'created');
+        assert.deepEqual(reads,rejected ? [['created',null],['original',null]] : [['created',null]]);
+        assert.equal(closed.length,rejected ? 2 : 1);
+        assert.deepEqual(turns,[{thread:'created',text:'fork with images'}]);
+    }
+});
+
 test('a successful fork consumes the restored draft only in its source thread', async () => {
     const {run,type,turns,element} = submissionPanel();
     run("const source = {id:'a',status:{type:'active'}}; newView(source,false)");
@@ -2040,4 +2066,122 @@ test('a background completion supplies the final text even when the history page
     assert.match(element('status').textContent,/已完成/);
     assert.equal(run("tasks.has('a')"),false);
     assert.equal(run("tasks.get('b').turnId"),'turn-b');
+});
+
+async function generationPanel() {
+    const panel = multitaskPanel(), {run} = panel;
+    await run("start('a')");
+    await run("start('b')");
+    run(`
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+        const slot = {type:'imageGeneration',id:'plot',savedPath:'/work/plot.png'};
+        const live = {...slot,result:png,fileId:'one',imageRef:{turnId:'turn-a',itemId:'plot',index:0,sourceKey:'first'}};
+        const history = {id:'turn-a', status:'completed', items:[slot]};
+        const notify = (item,turnId='turn-a',threadId='a') =>
+            receive({method:'item/completed',params:{threadId,turnId,item}});
+        const complete = (...items) =>
+            receive({method:'turn/completed',params:{threadId:'a',turn:{id:'turn-a',status:'completed',items}}});
+        const normal = rpc, paths = [];
+        rpc = async (method,p) => method === 'thread/turns/list' ? {data:[history]} : normal(method,p);
+        requestImagePreview = path => paths.push(path);
+        // Keep the real gallery and lazy cards. No remote reads or browser decoder.
+        globalThis.IntersectionObserver = class { observe(){} unobserve(){} disconnect(){} };
+        const make = document.createElement;
+        document.createElement = () => ({
+            ...make(),
+            append(...nodes) {
+                for (const n of nodes) if (typeof n === 'object') n.parentElement = this;
+                this.children.push(...nodes);
+            },
+            replaceWith(node) {
+                const siblings = this.parentElement.children;
+                siblings[siblings.indexOf(this)] = node;
+                node.parentElement = this.parentElement;
+                this.remove();
+            },
+            replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+            get firstElementChild() { return this.children[0]; }
+        });
+        message = (id,kind,text) => {
+            const row = rows.get(id) || {after(){}};
+            row.mdSource = text;
+            rows.set(id,row);
+            return row;
+        };
+        const card = () => rows.get('plot')?.gallery?.firstElementChild;
+    `);
+    return panel;
+}
+
+test('returning to a completed background turn fills only its matching path with the received raster', async () => {
+    for (const event of ['notify(live); complete()', 'complete(live)', 'notify(live); complete(slot)']) {
+        const {run} = await generationPanel();
+        run(event);
+        assert.equal(run("rows.has('plot')"),false);
+        await run("openThread({id:'a'},false)");
+        assert.equal(run("readFailed || tasks.has('a')"),false);
+        assert.equal(run("card().imageSource.url === 'data:image/png;base64,' + png"),true);
+        assert.equal(run("card().showLocal(); card().firstElementChild.src === 'data:image/png;base64,' + png"),true);
+        assert.equal(run("paths.length || calls.filter(([m]) => m === 'thread/images/read').length"),0);
+    }
+});
+
+test('a running generation remembers the first path supplied by history across repeated switches', async () => {
+    const {run} = await generationPanel();
+    await run(`
+        notify({type:'imageGeneration',id:'plot',result:png});
+        history.status = 'inProgress';
+        openThread({id:'a'},false)
+    `);
+    assert.equal(run("card().imageSource.url === 'data:image/png;base64,' + png"),true);
+    await run("openThread({id:'b'},false)");
+    await run("history.items = [{...slot,savedPath:'/other/plot.png'}]; openThread({id:'a'},false)");
+    assert.equal(run('readFailed'),false);
+    assert.equal(run("card().imageSource.url"),'');
+    assert.equal(run('paths.length'),0);
+});
+
+test('a cached generation cannot replace a newer image, another slot, a failure or a retraction', async () => {
+    for (const change of [
+        "history.id = 'other'", "history.items = []", "history.items = [{...slot,id:'different'}]",
+        "history.items = [{...slot,savedPath:'/other/plot.png'}]", "history.items = [{...slot,fileId:'two'}]",
+        "history.items = [{...slot,imageRef:{...live.imageRef,sourceKey:'different'}}]",
+        "history.items = [{...slot,imageRef:{...live.imageRef,index:1}}]",
+        "history.items = [{...slot,type:'imageView',path:slot.savedPath}]",
+        "history.items = [{...slot,result:'invalid'}]", "history.items = [{...slot,status:'failed'}]",
+        "history.items = [{...slot,savedPath:''}]", "history.items = [{...slot,result:'iVBORw0KGgoAAA'}]",
+        "complete({...slot,status:'failed'})", "complete({...slot,savedPath:''})",
+        "complete({...slot,fileId:'different'})"
+    ]) {
+        const {run} = await generationPanel();
+        run('notify(live); ' + change + '; complete()');
+        await run("openThread({id:'a'},false)");
+        assert.equal(run('readFailed'),false,change);
+        assert.equal(run("card()?.imageSource.url === 'data:image/png;base64,' + png"),false,change);
+        if (change.includes('iVBOR')) assert.equal(run('card().imageSource.url'),'data:image/png;base64,iVBORw0KGgoAAA');
+        assert.equal(run('paths.length'),0,change);
+    }
+});
+
+test('generated rasters have one bounded budget across tasks and never retain arbitrary output', async () => {
+    const {run} = await generationPanel();
+    await run("openThread({id:'c'},false)");
+    run(`
+        notify(live,'wrong'); notify(live,'turn-a','b');
+        notify({id:'cmd',type:'functionCallOutput',output:[{type:'image',data:png}]});
+        notify({...slot,result:'https://example.invalid/image.png'});
+    `);
+    assert.equal(run("tasks.get('a').generated.size + tasks.get('b').generated.size"),0);
+    run(`
+        for (let i=0;i<5;i++) notify({...slot,id:'g'+i,result:png,extra:'unrelated'});
+    `);
+    assert.deepEqual(Array.from(run("tasks.get('a').generated.keys()")),['g1','g2','g3','g4']);
+    assert.equal(run("JSON.stringify([...tasks.get('a').generated]).includes('unrelated')"),false);
+    run(`
+        const large = {...slot,result:'iVBORw0KGgo' + 'A'.repeat(4*1024*1024)};
+        notify(large);
+        notify(large,'turn-b','b');
+    `);
+    assert.equal(run("tasks.get('a').generated.size"),0);
+    assert.equal(run("tasks.get('b').generated.size"),1);
 });

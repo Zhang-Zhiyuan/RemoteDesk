@@ -205,7 +205,7 @@ final class AndroidCodexView {
     void connected(String label) { this.label = label; initialize(); }
     private synchronized void resetLink() {
         activeAccept = null;
-        preview.close();
+        preview.linkLost();
         label = null;
         initialized = receivedTransport = stdio = false;
     }
@@ -314,6 +314,11 @@ final class AndroidCodexView {
     }
 
     private final class Bridge {
+        @JavascriptInterface public void dismissImagePreview(String accept) {
+            activity.runOnUiThread(() -> {
+                if (current(accept) && isTrustedPage(web)) preview.close();
+            });
+        }
         @JavascriptInterface public void previewImageFile(String path, String accept) {
             if (!current(accept) || path == null || path.length() > 4096) return;
             activity.runOnUiThread(() -> {
@@ -363,6 +368,7 @@ final class AndroidCodexView {
 
     void destroy() {
         closed = true;
+        preview.close();
         resetLink();
         cancelConfirmation();
         finishImageSelection(null);
