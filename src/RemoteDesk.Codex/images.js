@@ -15,25 +15,37 @@ function rasterUrl(value) {
 }
 
 let requestImagePreview;
-function imagePath(value, encoded = false) {
+function imagePath(value, encoded = false, cwd = '') {
     if (typeof value !== 'string' || !value || value.length > 4096) return '';
     if (/^file:\/\/\/(?!\/)/i.test(value)) {
         value = value.slice(7);
         encoded = true;
     }
     if (encoded) {
-        if (!/^(?:\/(?!\/)|[a-z]:)/i.test(value) || /[?#]/.test(value)) return '';
+        if (/[?#]|^%(?:2f|5c)/i.test(value)) return '';
         try { value = decodeURIComponent(value); } catch { return ''; }
     }
+    // A relative link is meaningful only in the project that produced it.
+    // Never use the page origin, a local directory or a different thread.
+    if (!/^(?:\/|[a-z]:[\\/])/i.test(value)) {
+        if (typeof cwd !== 'string' || !cwd || cwd.length > 2048 || /^[\\~]|:/.test(value)) return '';
+        if (/^\/?[a-z]:[\\/]/i.test(cwd)) {
+            cwd = cwd.replace(/\\/g,'/');
+            value = value.replace(/\\/g,'/');
+        } else if (!cwd.startsWith('/') || cwd.includes(':')) return '';
+        value = value.replace(/^\.\//,'');
+        if (!value || value.startsWith('/')) return '';
+        value = cwd.replace(/\/$/,'') + '/' + value;
+    }
     if (/^\/?[a-z]:[\\/]/i.test(value)) value = value.replace(/\\/g,'/');
-    if (!/^(?:\/(?!\/)|[a-z]:\/).+\.(?:png|jpe?g|gif|webp)$/i.test(value) ||
+    if (value.length > 2048 || !/^(?:\/?[a-z]:)?\/[^:]+\.(?:png|jpe?g|gif|webp)$/i.test(value) ||
         /[\\*?%#\[\]\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|\/\/|\/\.{1,2}\//.test(value)) return '';
     return value;
 }
 function pathButton(path, existing) {
     if (!path || !requestImagePreview) return null;
     const button = existing || document.createElement('button');
-    button.disabled = false;
+    button.disabled = closed || imageOffline;
     button.type = 'button';
     button.className = 'pathPreview';
     button.textContent = '查看远端图片 · ' + path.split('/').pop();
@@ -43,7 +55,7 @@ function pathButton(path, existing) {
     return button;
 }
 
-function itemContent(item, threadId, turnId) {
+function itemContent(item, threadId, turnId, cwd) {
     const images = [];
     let text = '';
     function add(part, index, value, label, path) {
@@ -55,9 +67,11 @@ function itemContent(item, threadId, turnId) {
             if (ref.sourceKey != null) params.sourceKey = ref.sourceKey;
         }
         const url = rasterUrl(value);
-        if (!path && !url && imagePath(value)) path = value;
+        const fileValue = !url && imagePath(value,false,cwd);
+        if (path) path = imagePath(path,false,cwd) || path;
+        else if (fileValue) path = fileValue;
         const file = typeof path === 'string' ? path.split(/[\\/]/).pop() : '';
-        const attachment = threadId && turnId && item.id && (!ref || params) ?
+        const attachment = threadId && turnId && item.id && (!ref || params) && (!value || url || fileValue) ?
             JSON.stringify([threadId, turnId, item.type, item.id, index]) : null;
         images.push({url, params, label, file, attachment, path, fileId:part.fileId});
     }
@@ -69,7 +83,7 @@ function itemContent(item, threadId, turnId) {
             else text += '〔附件〕';
         }
     } else if (item.type === 'imageGeneration') {
-        if (item.result || item.imageRef || item.savedPath || item.fileId)
+        if (item.status !== 'failed' && (item.result || item.imageRef || item.savedPath || item.fileId))
             add(item,0,item.result,'生成的图片',item.savedPath);
     } else if (item.type === 'imageView') {
         add(item,0,item.url,'查看的图片',item.path);
@@ -104,6 +118,7 @@ function resetImages() {
 }
 function disconnectImages() {
     imageOffline = true;
+    for (const button of el('transcript').querySelectorAll?.('button.pathPreview') || []) button.disabled = true;
     ++imageEpoch;
     for (const card of imageTasks) card.offline();
     for (const card of imageReads) card.offline();
@@ -112,6 +127,7 @@ function disconnectImages() {
 }
 function resumeImages() {
     imageOffline = false;
+    for (const button of el('transcript').querySelectorAll?.('button.pathPreview') || []) button.disabled = false;
     for (const card of offlineCards) {
         if (!card.isConnected) continue;
         card.textContent = card.placeholder;
@@ -132,12 +148,82 @@ function closeImage() {
 }
 function imageScale(actual) {
     const img = el('original');
+    if (img.style) { img.style.width = ''; img.style.height = ''; }
     img.classList.toggle('actual', actual);
     if (!actual) img.parentElement.scrollLeft = img.parentElement.scrollTop = 0;
     el('scaleImage').textContent = actual ? '适应窗口' : '原始尺寸';
 }
+
+// Zoom just the picture, keeping the same image point under the fingers.
+// The history, compose controls and the WebView itself stay at their normal scale.
+function enableImageGestures(img) {
+    const canvas = img.parentElement;
+    if (!canvas) return;
+    const fingers = new Map();
+    let lastTap, tap;
+    function focus() {
+        const [a,b] = fingers.values();
+        return b ? {x:(a.x+b.x)/2,y:(a.y+b.y)/2,span:Math.hypot(a.x-b.x,a.y-b.y)} : a;
+    }
+    function zoom(before, after, ratio) {
+        const w = img.naturalWidth, h = img.naturalHeight;
+        const cw = canvas.clientWidth, ch = canvas.clientHeight;
+        if (!w || !h || !cw || !ch || !Number.isFinite(ratio)) return;
+        const fit = Math.min(cw/w,ch/h);
+        const scale = img.classList.contains('actual') ? img.clientWidth / w : fit;
+        const next = Math.max(Math.min(1,fit),Math.min(Math.max(4,fit*4),scale*ratio));
+        if (next <= fit && fit <= 1) return imageScale(false);
+        const x = (before.x + canvas.scrollLeft - Math.max(0,(cw-w*scale)/2)) / scale;
+        const y = (before.y + canvas.scrollTop - Math.max(0,(ch-h*scale)/2)) / scale;
+        img.classList.add('actual');
+        img.style.width = w * next + 'px';
+        img.style.height = h * next + 'px';
+        canvas.scrollLeft = x * next - after.x;
+        canvas.scrollTop = y * next - after.y;
+        el('scaleImage').textContent = '适应窗口';
+    }
+    const point = event => {
+        const box = canvas.getBoundingClientRect();
+        return {x:event.clientX-box.left,y:event.clientY-box.top};
+    };
+    canvas.onpointerdown = event => {
+        if (event.pointerType !== 'touch' || fingers.size >= 2) return;
+        canvas.setPointerCapture(event.pointerId);
+        const p = point(event);
+        fingers.set(event.pointerId,p);
+        tap = fingers.size === 1 ? {...p,time:event.timeStamp} : null;
+        if (!tap) lastTap = null;
+    };
+    canvas.onpointermove = event => {
+        if (!fingers.has(event.pointerId)) return;
+        const before = focus(), p = point(event);
+        fingers.set(event.pointerId,p);
+        if (tap && Math.hypot(p.x-tap.x,p.y-tap.y) > 8) tap = null;
+        if (fingers.size === 2) {
+            const after = focus();
+            if (before.span > 4 && after.span > 4) zoom(before,after,after.span/before.span);
+        } else {
+            canvas.scrollLeft += before.x - p.x;
+            canvas.scrollTop += before.y - p.y;
+        }
+    };
+    canvas.onpointerup = event => {
+        if (!fingers.delete(event.pointerId) || !tap || event.timeStamp - tap.time > 300) return;
+        if (lastTap && tap.time - lastTap.time < 350 && Math.hypot(tap.x-lastTap.x,tap.y-lastTap.y) < 32) {
+            if (img.classList.contains('actual')) imageScale(false);
+            else zoom(tap,tap,Math.max(2,img.naturalWidth/canvas.clientWidth,img.naturalHeight/canvas.clientHeight));
+            lastTap = null;
+        } else lastTap = tap;
+        tap = null;
+    };
+    canvas.onpointercancel = canvas.onlostpointercapture = event => {
+        if (fingers.delete(event.pointerId)) tap = lastTap = null;
+    };
+    img.resetGestures = () => { fingers.clear(); tap = lastTap = null; };
+}
 function previewImage(img) {
     const original = el('original');
+    original.resetGestures?.();
     previewTarget = img;
     original.src = img.src;
     original.alt = img.alt;
@@ -201,13 +287,14 @@ function imageCard(source, index) {
         return note;
     }
     const card = document.createElement('button');
+    card.imageSource = source;
     card.type = 'button';
     card.disabled = true;
     card.textContent = card.placeholder = '图片 ' + (index + 1);
     function failed(message, retry = false) {
         // A retained reference may have expired. A fallback must still wait
         // for the user to tap it and confirm the exact file in native UI.
-        if (!closed && !imageOffline && pathButton(imagePath(card.imageSource?.path),card)) return;
+        if (pathButton(imagePath(card.imageSource?.path),card)) return;
         card.disabled = !retry;
         card.textContent = message + (retry ? ' · 点击重试' : '');
         card.onclick = retry ? () => enqueueImage(card) : null;
@@ -224,14 +311,25 @@ function imageCard(source, index) {
             card.onclick = () => previewImage(img);
         };
         img.onerror = () => {
-            if (img.parentElement === card) failed('图片解码失败', Boolean(params) && !closed);
+            if (img.parentElement !== card) return;
+            if (card.imageSource?.params && !card.loadImage) enableRead();
+            if (card.loadImage && (closed || imageOffline)) return card.offline();
+            failed('图片解码失败', Boolean(card.loadImage));
         };
         card.replaceChildren(img);
         img.src = data;
     }
-    if (params) {
-        card.offline = () => { offlineCards.add(card); unwatchImage(card); failed('连接已断开'); };
+    function enableRead() {
+        card.offline = () => {
+            offlineCards.add(card);
+            unwatchImage(card);
+            card.showLocal = null;
+            card.disabled = true;
+            card.onclick = null;
+            card.textContent = '连接已断开';
+        };
         card.loadImage = async () => {
+            const params = card.imageSource.params;
             const epoch = imageEpoch;
             const valid = () => epoch === imageEpoch && imageReads.has(card) && card.isConnected && current?.id === params.threadId;
             try {
@@ -250,9 +348,10 @@ function imageCard(source, index) {
             }
         };
     }
+    if (params) enableRead();
     // Browsers can decode data URLs eagerly even with loading="lazy".
     if (typeof IntersectionObserver !== 'undefined') {
-        if (url) card.showLocal = () => show(url);
+        if (url) card.showLocal = () => { card.showLocal = null; show(url); };
         observeImage(card);
     } else if (url) show(url);
     else queueMicrotask(() => enqueueImage(card));

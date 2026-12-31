@@ -44,6 +44,12 @@
     <string name="ssh_repair_unix">重新登记这台手机</string>
     <string name="ssh_codex_auto_reconnect">Codex 断线后自动重连</string>
     <string name="ssh_codex_reconnecting">Codex 正在重连 · %1$d/%2$d</string>
+    <string name="ssh_codex_image_confirm">%1$s\n\n%2$s\n\n将通过当前 SSH 连接读取这一个文件（最多 8 MiB）。请核对路径。</string>
+    <string name="ssh_codex_image_dimensions">%1$d × %2$d</string>
+    <string name="ssh_codex_image_sampled">缩小预览 %1$d × %2$d · 原图 %3$d × %4$d</string>
+    <string name="ssh_codex_image_pixels">1:1 查看</string>
+    <string name="ssh_codex_image_fit">适应窗口</string>
+    <string name="ssh_codex_image_close">关闭</string>
     <string name="ssh_command_ready">命令已填入。确认处于 shell 提示符后按回车。</string>
     <string name="ssh_password_mode">将使用目标 SSH 账号密码登录。</string>
     <string name="ssh_key_reading">正在读取所选 SSH 私钥……</string>

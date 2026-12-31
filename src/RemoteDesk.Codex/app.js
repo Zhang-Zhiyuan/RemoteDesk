@@ -560,6 +560,7 @@ function panelBack() {
     return true;
 }
 el('closeImage').onclick = closeImage;
+enableImageGestures(el('original'));
 el('preview').oncancel = e => { e.preventDefault(); closeImage(); };
 el('scaleImage').onclick = () => imageScale(!el('original').classList.contains('actual'));
 el('historyBackdrop').onclick = closeHistoryOverlay;
@@ -843,7 +844,7 @@ function message(id, kind, text, replace = true, parent = el('messages')) {
     }
     const source = replace ? text : (body.mdSource || '') + text;
     body.copyButton.hidden = !source;
-    renderMarkdown(body, source);
+    renderMarkdown(body, source, current?.cwd || '');
     return body;
 }
 function atLatest(box) { return box.scrollHeight - box.scrollTop - box.clientHeight < 70; }
@@ -883,9 +884,19 @@ function queueItem(id, kind, text, replace) {
 }
 function renderItem(item, parent, turnId) {
     if (!item?.id) return;
-    const {text, images} = itemContent(item, current?.id, turnId);
-    if (!images.length && !['userMessage','agentMessage'].includes(item.type)) return;
+    const {text, images} = itemContent(item, current?.id, turnId, current?.cwd);
+    if (!images.length && !['userMessage','agentMessage'].includes(item.type)) {
+        // A failed generation or updated tool result can retract a live image.
+        const previous = rows.get(item.id);
+        if (previous?.gallery && previous.imageTurn === turnId && previous.imageKind === item.type) {
+            renderImages(previous,[]);
+            previous.parentElement.remove();
+            rows.delete(item.id);
+        }
+        return;
+    }
     const body = message(item.id, item.type === 'userMessage' ? 'userMessage' : 'agentMessage', text, true, parent);
+    if (images.length) { body.imageTurn = turnId; body.imageKind = item.type; }
     renderImages(body, images);
 }
 let omitItemsView = false;

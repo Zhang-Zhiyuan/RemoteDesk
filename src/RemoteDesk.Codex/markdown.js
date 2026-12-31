@@ -15,7 +15,7 @@ function retryBundledParser() {
         script.remove();
         if (typeof markdownit !== 'function') return;
         for (const body of document.querySelectorAll('.markdown')) {
-            if (body.mdWaiting) renderMarkdown(body,body.mdSource);
+            if (body.mdWaiting) renderMarkdown(body,body.mdSource,body.mdImageRoot);
         }
     };
     script.onerror = () => script.remove();
@@ -220,10 +220,10 @@ function webAddress(value) {
     return '';
 }
 
-function mdLink(raw) {
+function mdLink(raw, cwd) {
     const href = webAddress(raw);
     if (!href) {
-        const preview = pathButton(imagePath(raw,true));
+        const preview = pathButton(imagePath(raw,true,cwd));
         if (preview) {
             preview.textContent = '查看远端图片 · ';
             return preview;
@@ -251,11 +251,11 @@ function mdLink(raw) {
     return link;
 }
 
-function inlinePicture(token, inLink) {
+function inlinePicture(token, inLink, cwd) {
     const src = token.attrGet('src') || '', alt = token.content || '图片';
     const url = rasterUrl(src);
     if (!inLink && !url) {
-        const preview = pathButton(imagePath(src,true));
+        const preview = pathButton(imagePath(src,true,cwd));
         if (preview) return preview;
     }
     if (!url || inLink) return mdElement('span','imageAlt',alt);
@@ -266,7 +266,7 @@ function inlinePicture(token, inLink) {
 
 const mdTags = new Set(['p','h1','h2','h3','h4','h5','h6','blockquote','ol','ul','li','em','strong','s',
     'table','thead','tbody','tr','th','td']);
-function appendMarkdown(container, tokens, task = false) {
+function appendMarkdown(container, tokens, task = false, cwd) {
     const stack = [container];
     let inLink = false;
     for (const token of tokens) {
@@ -278,7 +278,7 @@ function appendMarkdown(container, tokens, task = false) {
             const tag = token.tag;
             let node;
             if (token.type === 'link_open') {
-                node = mdLink(token.attrGet('href') || '');
+                node = mdLink(token.attrGet('href') || '',cwd);
                 inLink = true;
             } else {
                 if (!mdTags.has(tag)) throw Error('Unsupported Markdown element');
@@ -299,12 +299,12 @@ function appendMarkdown(container, tokens, task = false) {
             stack.push(node);
         } else if (token.type === 'inline') {
             const listItem = stack[stack.length-2];
-            appendMarkdown(parent,token.children,listItem?.tagName === 'LI' && listItem.firstElementChild === parent);
+            appendMarkdown(parent,token.children,listItem?.tagName === 'LI' && listItem.firstElementChild === parent,cwd);
         } else if (token.type === 'fence' || token.type === 'code_block') parent.append(codeFrame(token));
         else if (token.type === 'code_inline') parent.append(mdElement('code','',token.content));
         else if (token.type === 'softbreak' || token.type === 'hardbreak') parent.append(mdElement('br'));
         else if (token.type === 'hr') parent.append(mdElement('hr'));
-        else if (token.type === 'image') parent.append(inlinePicture(token,inLink));
+        else if (token.type === 'image') parent.append(inlinePicture(token,inLink,cwd));
         else if (token.content) {
             const check = task && token === tokens[0] && /^\[([ xX])\](?:\s+|$)/.exec(token.content);
             if (check) {
@@ -334,8 +334,12 @@ function boundedMarkdown(text) {
     return text.replace(/data:image\/[a-z]+;base64,[a-z0-9+/=]+/gi,'').length <= markdownLimit;
 }
 
-function renderMarkdown(body, text) {
-    if (body.mdSource === text && !(body.mdWaiting && typeof markdownit === 'function')) return;
+function renderMarkdown(body, text, cwd = '') {
+    const root = requestImagePreview ? cwd : '';
+    if (body.mdImageRoot !== root) {
+        body.mdImageRoot = root;
+        body.mdOpenFence = body.mdBlocks = null;
+    } else if (body.mdSource === text && !(body.mdWaiting && typeof markdownit === 'function')) return;
     body.mdWaiting = false;
     try {
         // Only a plain, unindented, unclosed top-level fence can take this
@@ -391,7 +395,7 @@ function renderMarkdown(body, text) {
             // links can change earlier paragraphs, so always re-render those.
             const key = token.map && !env.references ? token.type + '\n' + lines.slice(...token.map).join('\n') : null;
             if (key && common === blocks.length && previous[common] === key) common++;
-            else appendMarkdown(fragment, tokens.slice(i,end));
+            else appendMarkdown(fragment, tokens.slice(i,end),false,root);
             blocks.push(key);
             i = end;
         }

@@ -199,14 +199,15 @@ article.user { background: var(--bubble); border-radius: .9rem; padding: .6rem .
     max-width: 100%; min-height: 44px; height: auto; padding: .55rem .8rem; white-space: normal;
     overflow-wrap: anywhere; text-align: start; color: var(--accent); background: var(--pane);
 }
+.pathPreview:disabled::after { content: "（连接已断开）"; }
 #preview { width: 96vw; height: 94vh; height: 94dvh; border: 1px solid var(--line); border-radius: .8rem;
     padding: .65rem; background: var(--bg); color: var(--ink); }
 #preview[open] { display: flex; flex-direction: column; gap: .5rem; }
 #preview::backdrop { background: rgb(0 0 0 / 65%); }
 .previewBar { display: flex; align-items: center; gap: .5rem; }
 .previewBar strong { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .9rem; }
-.imageCanvas { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--pane); }
-#original { display: block; width: 100%; height: 100%; object-fit: contain; }
+.imageCanvas { display: flex; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--pane); touch-action: none; }
+#original { display: block; flex: none; width: 100%; height: 100%; object-fit: contain; user-select: none; }
 #original.actual { width: auto; height: auto; margin: auto; }
 #compose {
     display: grid; grid-template-columns: minmax(0,1fr); gap: .45rem;

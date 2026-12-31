@@ -279,6 +279,41 @@ test('Android path previews handle file names safely and remain inert until tapp
     assert.deepEqual(sources,[]);
 });
 
+test('Android relative image links are scoped to the displayed project, including cached markup', () => {
+    const paths = [];
+    const {body, sources, ctx} = panel(true,{closed:false,read:value => paths.push(value)});
+    vm.runInContext('requestImagePreview = read',ctx);
+    const md = '![图](./plots/图%201.png) [截图](<shots/my image.webp>)';
+    const render = root => ctx.renderMarkdown(body,md,root);
+    render('');
+    assert.deepEqual(body.all('button'),[]);
+    render('/home/a/实验/');
+    const first = body.all('button');
+    assert.equal(first.length,2);
+    for (const b of first) b.onclick({isTrusted:true});
+    render('D:\\other project');
+    first[0].onclick({isTrusted:true});
+    for (const b of body.all('button')) b.onclick({isTrusted:true});
+    assert.deepEqual(paths,['/home/a/实验/plots/图 1.png','/home/a/实验/shots/my image.webp',
+        'D:/other project/plots/图 1.png','D:/other project/shots/my image.webp']);
+    assert.deepEqual(sources,[]);
+});
+
+test('relative preview does not turn traversal, network locations or ambiguous paths into local images', () => {
+    const {ctx} = panel();
+    for (const cwd of ['/work','C:\\work']) {
+        for (const input of ['../a.png','x/%2E%2E/a.png','%2Fexternal.png','./../a.png','..\\a.png',
+            '\\\\host\\share\\a.png','//cdn/x.png','file://host/a.png','data:image/png,a.png',
+            'C:foo.jpeg','https://example.com/image.jpg','~/a.png','x.png#fragment','file.png?x=.jpeg',
+            'item%00.png','a/%2Fbad.png','./C:/new.png','a.svg','a%2520b.png']) {
+            assert.equal(ctx.imagePath(input,true,cwd),'',input);
+        }
+    }
+    assert.equal(ctx.imagePath('.\\sub\\a.png',true,'C:\\work'),'C:/work/sub/a.png');
+    assert.equal(ctx.imagePath('shot.png',true,'relative/base'),'');
+    assert.equal(ctx.imagePath('shot.png',true,'\\\\host\\share'),'');
+});
+
 test('stream updates replace incomplete text and repeated history does not accumulate duplicates', () => {
     const {body, render} = panel();
     render('**正在');

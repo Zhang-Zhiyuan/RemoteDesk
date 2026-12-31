@@ -4,15 +4,12 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.drawable.ColorDrawable;
 import android.view.Gravity;
-import android.view.ViewGroup;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
-import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.IOException;
@@ -41,7 +38,7 @@ final class AndroidCodexImagePreview {
             return;
         }
         AlertDialog prompt = new AlertDialog.Builder(activity).setTitle("查看远端图片")
-            .setMessage(host + "\n\n" + path + "\n\n将通过当前 SSH 连接读取这一个文件（最多 8 MB）。请核对路径。")
+            .setMessage(activity.getString(R.string.ssh_codex_image_confirm, host, path))
             .setNegativeButton("取消", null).setPositiveButton("读取并预览", null).create();
         dialog = prompt;
         prompt.setOnDismissListener(d -> {
@@ -56,25 +53,25 @@ final class AndroidCodexImagePreview {
         accept.setFilterTouchesWhenObscured(true);
         accept.setOnClickListener(v -> {
             if (dialog != prompt || reader != null || !current.getAsBoolean()) return;
-            accept.setVisibility(android.view.View.GONE);
+            accept.setVisibility(View.GONE);
             prompt.setTitle("正在读取图片…");
             prompt.setMessage(path);
             reader = new Thread(() -> {
                 try {
                     byte[] data = owner.readCodexImage(path);
                     if (Thread.currentThread().isInterrupted()) return;
-                    Bitmap bitmap = decode(data);
+                    Preview preview = decode(data);
                     activity.runOnUiThread(() -> {
                         if (dialog == prompt && current.getAsBoolean() && !activity.isFinishing() && !activity.isDestroyed())
-                            display(prompt, bitmap, path.substring(path.lastIndexOf('/') + 1));
-                        else bitmap.recycle();
+                            display(prompt, preview, path.substring(path.lastIndexOf('/') + 1));
+                        else preview.bitmap.recycle();
                     });
                 } catch (IOException | RuntimeException | OutOfMemoryError error) {
                     activity.runOnUiThread(() -> {
                         if (dialog != prompt || !current.getAsBoolean()) return;
                         prompt.setTitle("无法预览图片");
                         prompt.setMessage(error instanceof IOException ? error.getMessage() : "图片过大或无法解码。");
-                        prompt.getButton(AlertDialog.BUTTON_NEGATIVE).setText("关闭");
+                        prompt.getButton(AlertDialog.BUTTON_NEGATIVE).setText(R.string.ssh_codex_image_close);
                     });
                 }
             }, "RemoteDesk-image-preview");
@@ -82,60 +79,69 @@ final class AndroidCodexImagePreview {
         });
     }
 
-    private static Bitmap decode(byte[] data) throws IOException {
+    private record Preview(Bitmap bitmap, int width, int height) { }
+
+    static int sampleSize(int w, int h) throws IOException {
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (long)w * h > 64L * 1024 * 1024)
+            throw new IOException("图片尺寸过大或文件损坏。");
+        int sample = 1;
+        while ((long)w * h > 8L * 1024 * 1024 || Math.max(w, h) > 4096) {
+            // Some decoders round odd dimensions up.
+            w = (w + 1) / 2;
+            h = (h + 1) / 2;
+            sample *= 2;
+        }
+        return sample;
+    }
+
+    private static Preview decode(byte[] data) throws IOException {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, options);
         int w = options.outWidth, h = options.outHeight;
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (long)w * h > 64L * 1024 * 1024)
-            throw new IOException("图片尺寸过大或文件损坏。");
         options.inJustDecodeBounds = false;
-        options.inSampleSize = 1;
-        while ((long) w * h / options.inSampleSize / options.inSampleSize > 8L * 1024 * 1024 ||
-                Math.max(w, h) / options.inSampleSize > 4096) options.inSampleSize *= 2;
+        options.inSampleSize = sampleSize(w, h);
         Bitmap result = BitmapFactory.decodeByteArray(data, 0, data.length, options);
         if (result == null) throw new IOException("无法解码此图片。");
-        return result;
+        return new Preview(result, w, h);
     }
 
-    private void display(AlertDialog prompt, Bitmap bitmap, String fileName) {
+    private void display(AlertDialog prompt, Preview preview, String fileName) {
         LinearLayout layout = new LinearLayout(activity);
         layout.setOrientation(LinearLayout.VERTICAL);
-        FrameLayout canvas = new FrameLayout(activity);
-        ImageView image = new ImageView(activity);
-        image.setContentDescription(fileName);
-        image.setImageBitmap(bitmap);
-        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        canvas.addView(image);
-        layout.addView(canvas, new LinearLayout.LayoutParams(-1, 0, 1));
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        TextView size = new TextView(activity);
-        size.setGravity(Gravity.CENTER);
-        size.setText(bitmap.getWidth() + " × " + bitmap.getHeight());
-        bar.addView(size, new LinearLayout.LayoutParams(0, -2, 1));
-        Button zoom = new Button(activity);
-        zoom.setText("1:1 查看");
-        zoom.setOnClickListener(v -> {
-            boolean fit = image.getParent() == canvas;
-            ((ViewGroup)image.getParent()).removeView(image);
-            canvas.removeAllViews();
-            if (fit) {
-                ScrollView vertical = new ScrollView(activity);
-                HorizontalScrollView horizontal = new HorizontalScrollView(activity);
-                horizontal.addView(image, new FrameLayout.LayoutParams(bitmap.getWidth(), bitmap.getHeight()));
-                vertical.addView(horizontal);
-                canvas.addView(vertical);
-            } else canvas.addView(image, new FrameLayout.LayoutParams(-1, -1));
-            zoom.setText(fit ? "适应窗口" : "1:1 查看");
+        layout.setOnApplyWindowInsetsListener((v, insets) -> {
+            AndroidDisplay.SafeInsets safe = AndroidDisplay.safeInsets(insets, true);
+            v.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            return insets;
         });
-        bar.addView(zoom);
-        Button done = new Button(activity);
-        done.setText("关闭");
-        done.setOnClickListener(v -> prompt.dismiss());
-        bar.addView(done);
+        Bitmap bitmap = preview.bitmap;
+        AndroidCodexImageView image = new AndroidCodexImageView(activity, bitmap);
+        image.setContentDescription(fileName);
+        layout.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        int w = bitmap.getWidth(), h = bitmap.getHeight();
+        String dimensions = w == preview.width && h == preview.height
+            ? activity.getString(R.string.ssh_codex_image_dimensions, w, h)
+            : activity.getString(R.string.ssh_codex_image_sampled, w, h, preview.width, preview.height);
+        TextView size = AndroidUiTheme.createSectionSubtitle(activity, dimensions);
+        size.setGravity(Gravity.CENTER);
+        size.setMaxLines(2);
+        layout.addView(size);
+        LinearLayout bar = new LinearLayout(activity);
+        addButton(bar, R.string.ssh_codex_image_pixels, v -> image.originalSize());
+        addButton(bar, R.string.ssh_codex_image_fit, v -> image.fit());
+        addButton(bar, R.string.ssh_codex_image_close, v -> prompt.dismiss());
         layout.addView(bar);
+        prompt.getWindow().setBackgroundDrawable(new ColorDrawable(AndroidUiTheme.SURFACE));
         prompt.setContentView(layout);
         prompt.getWindow().setLayout(-1, -1);
+    }
+
+    private void addButton(LinearLayout bar, int label, View.OnClickListener action) {
+        Button button = new Button(activity);
+        AndroidUiTheme.styleButton(activity, button, AndroidUiTheme.ButtonRole.SECONDARY);
+        button.setText(label);
+        button.setOnClickListener(action);
+        bar.addView(button, new LinearLayout.LayoutParams(0, -2, 1));
     }
 }

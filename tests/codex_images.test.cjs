@@ -362,17 +362,77 @@ test('path-only previews require a trusted click on a connected Android card and
     const slot = url => p.ctx.itemContent({id:'u',type:'userMessage',content:[{type:'image',url}]},'a','turn').images;
     const [card] = p.render(...slot('file:///C:/work/shot%201.png'));
     assert.equal(card.tagName,'button');
+    p.elements.transcript.querySelectorAll = selector => selector === 'button.pathPreview' ? [card] : [];
     card.onclick({isTrusted:false});
     p.ctx.disconnectImages();
+    assert.equal(card.disabled,true);
     card.onclick({isTrusted:true});
     assert.deepEqual(paths,[]);
     p.ctx.resumeImages();
+    assert.equal(card.disabled,false);
     card.onclick({isTrusted:true});
     assert.equal(p.render(...slot('file://remote/work/shot.png'))[0].tagName,'small');
     card.onclick({isTrusted:true});
     assert.deepEqual(paths,['/C:/work/shot 1.png']);
     assert.deepEqual(p.requests,[]);
     assert.deepEqual(p.writes,[]);
+});
+
+test('project-relative attachments resolve against their own conversation directory', () => {
+    const p = panel();
+    const item = {type:'imageGeneration',id:'i',savedPath:'./figs/chart.png'};
+    const source = cwd => p.ctx.itemContent(item,'a','turn',cwd).images[0];
+    assert.equal(source('/home/me/project').path,'/home/me/project/figs/chart.png');
+    assert.equal(source('C:\\project\\').path,'C:/project/figs/chart.png');
+    assert.equal(source('/').path,'/figs/chart.png');
+    const [card] = p.render(source('/project'));
+    assert.notEqual(p.render(source('/changed'))[0],card);
+    assert.deepEqual(p.requests,[]);
+    assert.deepEqual(p.writes,[]);
+});
+
+test('a newer reference replaces an undecodable live image even across reconnect', async () => {
+    const p = panel(), part = entry => p.ctx.itemContent({id:'u',type:'userMessage',
+        content:[{type:'image',...entry}]},'a','turn').images[0];
+    const [card] = p.render(part({url:'iVBORw0KGgoAAA'}));
+    p.show(card);
+    const imageRef = {turnId:'turn',itemId:'u',index:0,sourceKey:'recovered'};
+    assert.equal(p.render(part({imageRef}))[0],card);
+    card.firstElementChild.onerror();
+    card.onclick();
+    assert.deepEqual({...p.requests[0].params},{threadId:'a',...imageRef});
+    p.ctx.disconnectImages();
+    p.ctx.resumeImages();
+    p.show(card);
+    assert.equal(p.requests.length,2);
+    p.requests[1].resolve({url:png});
+    await tick();
+    card.firstElementChild.onload();
+    assert.equal(card.firstElementChild.src,png);
+    assert.equal(card.disabled,false);
+});
+
+test('a path can recover after offline decoding fails and a bad replacement cannot keep showing old pixels', () => {
+    const p = panel(), paths = [];
+    p.ctx.read = value => paths.push(value);
+    vm.runInContext('requestImagePreview = read',p.ctx);
+    const gen = result => p.ctx.itemContent({type:'imageGeneration',id:'i',result,savedPath:'/plot.png'},'a','turn').images[0];
+    const [first] = p.render(gen(png));
+    p.show(first);
+    first.firstElementChild.onload();
+    first.onclick();
+    const [next] = p.render(gen('data:image/png;base64,AAAA'));
+    assert.notEqual(next,first);
+    assert.equal(p.elements.preview.open,false);
+    const [broken] = p.render(gen('iVBORw0KGgoAAA'));
+    p.show(broken);
+    p.elements.transcript.querySelectorAll = () => [broken];
+    p.ctx.disconnectImages();
+    broken.firstElementChild.onerror();
+    assert.equal(broken.disabled,true);
+    p.ctx.resumeImages();
+    broken.onclick({isTrusted:true});
+    assert.deepEqual(paths,['/plot.png']);
 });
 
 test('an expired Codex reference offers a separate manual preview without sending paths in RPC', async () => {
@@ -416,6 +476,44 @@ test('an invalid response and a decode failure both allow a single manual retry'
     assert.equal(card.disabled,false);
     assert.equal(p.requests.length,3);
     assert.equal(card.firstElementChild,image);
+});
+
+test('touch zoom retains the focal pixel, handles finger changes and resets between images', () => {
+    const p = panel(false), img = p.elements.original, canvas = p.canvas;
+    img.naturalWidth = 1600;
+    img.naturalHeight = 1200;
+    img.style = {};
+    Object.defineProperty(img, 'clientWidth', {get:() => parseFloat(img.style.width) || img.naturalWidth});
+    img.classList.add = () => {img.actual = true;};
+    img.classList.contains = () => img.actual;
+    canvas.getBoundingClientRect = () => ({left:10,top:40});
+    canvas.setPointerCapture = () => {};
+    canvas.clientWidth = 400;
+    canvas.clientHeight = 300;
+    p.ctx.enableImageGestures(img);
+    p.ctx.imageScale(false);
+    const event = (pointerId,x,y,timeStamp) => ({pointerId,clientX:x+10,clientY:y+40,timeStamp,pointerType:'touch'});
+    canvas.onpointerdown(event(1,100,150,0));
+    canvas.onpointerdown(event(2,300,150,0));
+    canvas.onpointermove(event(2,400,150,10));
+    assert.equal(img.style.width,'600px');
+    assert.equal(canvas.scrollLeft,50);
+    assert.equal(canvas.scrollTop,75);
+    canvas.onpointerup(event(2,400,150,20));
+    canvas.onpointermove(event(1,80,100,30));
+    assert.equal(canvas.scrollLeft,70);
+    assert.equal(canvas.scrollTop,125);
+    canvas.onpointercancel(event(1,80,100,31));
+    for (const t of [120,260]) {
+        canvas.onpointerdown(event(3,200,150,t));
+        canvas.onpointerup(event(3,200,150,t+20));
+    }
+    assert.equal(img.actual,false);
+    assert.equal(img.style.width,'');
+    canvas.onpointerdown(event(4,80,150,300));
+    img.resetGestures();
+    canvas.onpointermove(event(4,30,150,320));
+    assert.equal(canvas.scrollLeft,0);
 });
 
 test('opening a different preview resets zoom and scroll, replacing its card closes it', () => {

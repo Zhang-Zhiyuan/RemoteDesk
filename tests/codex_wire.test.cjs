@@ -633,6 +633,16 @@ test('switching away or losing transport does not retry a large page on the next
     })()`,ctx);
 });
 
+test('a failed generation clears its own image and row without retracting a different turn', () => {
+    const {ctx} = loadPanel();
+    vm.runInContext('current={id:"a"};let removed=0,cleared=0;const row={gallery:{},imageKind:"imageGeneration",imageTurn:"t",parentElement:{remove(){removed++}}};rows.set("i",row);renderImages=(body,images)=>{if(body===row&&!images.length)cleared++}',ctx);
+    const failed = {id:'i',type:'imageGeneration',status:'failed',savedPath:'plot.png',result:''};
+    ctx.renderItem(failed,null,'other');
+    assert.equal(vm.runInContext('rows.has("i")',ctx),true);
+    ctx.renderItem(failed,null,'t');
+    assert.equal(vm.runInContext('!rows.has("i") && removed===1 && cleared===1',ctx),true);
+});
+
 test('a deferred image that arrives after switching conversations is discarded', async () => {
     const {ctx} = loadPanel();
     await vm.runInContext("(async()=>{current={id:'a'};let done; rpc=()=>new Promise(r=>done=r); document.createElement=()=>({isConnected:true,replaceChildren(){throw Error('stale image')}}); const card=imageCard({label:'photo',params:{threadId:'a'}},0);await Promise.resolve();current={id:'b'};done({result:'iVBORw0KGgo='});await Promise.resolve(); if(card.textContent!=='正在读取图片…') throw Error('stale update')})()",ctx);
