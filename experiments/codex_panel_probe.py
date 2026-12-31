@@ -56,7 +56,7 @@ class Model(BaseHTTPRequestHandler):
         self.end_headers()
         ident = "msg_" + secrets.token_hex(4)
         rid = "resp_" + secrets.token_hex(4)
-        answer = "远端会话验证通过。"
+        answer = self.server.answer
         part = {"type":"output_text","text":answer,"annotations":[]}
         item = {"id":ident,"type":"message","role":"assistant","status":"completed","content":[part]}
         response = {"id":rid,"object":"response","model":request.get("model"),"status":"in_progress","output":[]}
@@ -73,7 +73,7 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.flush()
 
 
-async def run(destination, disconnect_test=False):
+async def run(destination, disconnect_test=False, preview_image=None):
     import owned_ssh_fixture
     import remotedesk_codex as panel
     import remotedesk_linux_relay as relay
@@ -81,12 +81,18 @@ async def run(destination, disconnect_test=False):
     destination.mkdir(parents=True, exist_ok=True)
     cache = Path.home() / ".cache"
     cache.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="rd-codex-probe-", dir=cache) as private, ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+    # Hidden directories are deliberately ineligible for file previews.
+    with tempfile.TemporaryDirectory(prefix="rd-codex-probe-", dir=Path.home() if preview_image else cache) as private, ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
         root = Path(private)
         home = root / "account"
         home.mkdir()
         workspace = root / "project"
         workspace.mkdir()
+        model.answer = "远端会话验证通过。"
+        if preview_image:
+            shutil.copyfile(preview_image, workspace / "图 1.png")
+            model.answer += (f"\n\n![相对路径](图%201.png)\n\n[绝对路径]({workspace}/图%201.png)"
+                             f"\n\n[缺失图片]({workspace}/missing.png)")
         (home / "config.toml").write_text(f'''model = "gpt-5.4"
 model_provider = "test"
 model_reasoning_effort = "medium"
@@ -192,5 +198,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--disconnect-test", action="store_true", help="Open the relay only on request, after detaching the first viewer")
+    parser.add_argument("--preview-image", type=Path, help="Use a test PNG for relative and absolute SSH preview links")
     options = parser.parse_args()
-    asyncio.run(run(options.output.resolve(), options.disconnect_test))
+    asyncio.run(run(options.output.resolve(), options.disconnect_test, options.preview_image))

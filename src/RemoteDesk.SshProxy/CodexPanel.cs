@@ -103,6 +103,13 @@ internal static class CodexPanel
         int opened = 0;
         var turns = new CodexTurnLifetime();
         var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sftp = CodexImagePreview.SftpStart(start);
+        var imageGate = new object();
+        CancellationTokenSource? activeImage = null;
+        void CancelImage()
+        {
+            lock (imageGate) _ = activeImage?.CancelAsync();
+        }
         bool stdio = start.ArgumentList.LastOrDefault() == UnknownSystemCommand;
         bool knownStdio = stdio;
         bool MatchesSession(string session) => session == accept || (session.Length == 0 && previousAccept.Length == 0);
@@ -155,6 +162,57 @@ internal static class CodexPanel
                 if (Volatile.Read(ref opened) == 0) { res.StatusCode = 409; return; }
                 var msg = incoming.RootElement;
                 string session = req.Headers["X-RemoteDesk-Session"].ToString();
+                if (path == "/api/image-preview")
+                {
+                    async Task Error(int status, string error)
+                    {
+                        res.StatusCode = status;
+                        await JsonSerializer.SerializeAsync(res.Body, new { error }, cancellationToken: ct);
+                    }
+                    // A file read requires the current nonce, even on the first
+                    // connection. It cannot share a slot or outlive a reconnect.
+                    if (session != accept) { await Error(409, "会话已变更，请重新打开图片。"); return; }
+                    var file = CodexImagePreview.RequestedPath(msg);
+                    if (file == null) { await Error(400, "不支持此图片路径。"); return; }
+                    if (sftp == null) { await Error(502, "无法打开 SFTP 通道。"); return; }
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    bool Disconnected() => detached.Task.IsCompleted || Interlocked.Read(ref endedAt) != 0 ||
+                        session != accept || !Volatile.Read(ref initialized);
+                    bool acquired;
+                    lock (imageGate)
+                    {
+                        acquired = !Disconnected() && activeImage == null;
+                        if (acquired) activeImage = timeout;
+                    }
+                    if (!acquired)
+                    {
+                        if (Disconnected()) await Error(410, "SSH 已断开，请重新连接后再试。");
+                        else await Error(409, "正在读取另一张图片，请稍后重试。");
+                        return;
+                    }
+                    try
+                    {
+                        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                        (byte[] Data, string Mime) image;
+                        try { image = await CodexImagePreview.ReadAsync(sftp, file, timeout.Token); }
+                        catch (Exception e) when (e is IOException or OperationCanceledException or System.ComponentModel.Win32Exception)
+                        {
+                            if (ct.IsCancellationRequested) return;
+                            if (Disconnected()) await Error(410, "SSH 已断开，请重新连接后再试。");
+                            else if (timeout.IsCancellationRequested) await Error(504, "读取远端图片超时。");
+                            else if (e is CodexImagePreview.Rejected) await Error(422, e.Message);
+                            else await Error(502, "无法通过 SFTP 读取图片。请确认远端已启用 SFTP 并可通过 SSH 密钥免密连接。");
+                            return;
+                        }
+                        if (Disconnected()) { await Error(410, "SSH 已断开，请重新连接后再试。"); return; }
+                        res.ContentType = image.Mime;
+                        res.ContentLength = image.Data.Length;
+                        try { await res.Body.WriteAsync(image.Data, timeout.Token); }
+                        catch (OperationCanceledException) when (timeout.IsCancellationRequested) { context.Abort(); }
+                    }
+                    finally { lock (imageGate) activeImage = null; }
+                    return;
+                }
                 if (path == "/api/reconnect")
                 {
                     if (msg.ValueKind != JsonValueKind.Object || !msg.TryGetProperty("accept", out var challenge) ||
@@ -314,6 +372,7 @@ internal static class CodexPanel
             finally
             {
                 Interlocked.Exchange(ref endedAt, Environment.TickCount64);
+                CancelImage();
                 frames.Writer.TryComplete();
             }
         }
@@ -370,6 +429,7 @@ internal static class CodexPanel
                 await Task.WhenAny(detached.Task, Task.Delay(500, lifetime.Token));
             }
             detached.TrySetResult();
+            CancelImage();
             // A vanished tab can strand the reader on a full channel.
             while (frames.Reader.TryRead(out _)) { }
             var elapsed = Stopwatch.StartNew();

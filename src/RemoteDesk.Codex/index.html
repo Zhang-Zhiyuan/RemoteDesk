@@ -76,8 +76,17 @@
 </div></div>
 <p id="quotaStamp"></p>
 </div></dialog>
+<dialog id="filePreview" aria-labelledby="filePreviewTitle" aria-describedby="fileDevice filePath fileNotice">
+<h2 id="filePreviewTitle">查看远端图片</h2>
+<div class="fileInfo"><bdi id="fileDevice"></bdi><code id="filePath" dir="ltr"></code></div>
+<p id="fileNotice">请核对设备和路径。只读取这张图片进行预览，不会发送给模型。支持 8 MiB 以内的 PNG、JPEG、WebP 和 GIF。</p>
+<p id="fileStatus" role="status" hidden></p>
+<div class="fileActions"><button type="button" id="fileCancel" autofocus>取消</button>
+<button type="button" id="fileRead" class="primary">读取并预览</button></div>
+</dialog>
 <dialog id="preview" aria-labelledby="imageTitle">
-<div class="previewBar"><strong id="imageTitle"></strong><button id="scaleImage" type="button">原始尺寸</button><button id="closeImage" type="button" autofocus>关闭</button></div>
-<div class="imageCanvas"><img id="original" alt=""></div>
+<div class="previewBar"><strong id="imageTitle"></strong><span class="zoomHelp">滚轮缩放 · 拖动查看 · 双击切换大小</span>
+<button id="scaleImage" type="button">原始尺寸</button><button id="closeImage" type="button" autofocus>关闭</button></div>
+<div class="imageCanvas" tabindex="0" aria-label="预览图片，滚轮缩放，双击切换大小，放大后可拖动"><img id="original" draggable="false" alt=""></div>
 </dialog>
 </body></html>

@@ -336,6 +336,106 @@ test('the same image survives path-only history before and after lazy decoding',
     }
 });
 
+test('Windows drive spellings preserve the original pixels without equating different filenames', () => {
+    const p = panel();
+    const slot = (path,result) => p.ctx.itemContent({id:'g',type:'imageGeneration',savedPath:path,result},'a','t').images[0];
+    const [card] = p.render(slot('C:\\work\\Chart A.png',png));
+    for (const path of ['/C:/work/Chart A.png','file:///C:/work/Chart%20A.png','c:/work/Chart A.png'])
+        assert.equal(p.render(slot(path))[0],card);
+    p.show(card);
+    assert.equal(card.firstElementChild.src,png);
+    assert.notEqual(p.render(slot('/C:/work/chart A.png'))[0],card);
+});
+
+function desktopPanel() {
+    const p = panel(), reads = [];
+    for (const id of ['filePreview','fileDevice','filePath','hostName','fileCancel','fileRead','fileStatus'])
+        p.elements[id] = p.ctx.document.createElement('div');
+    p.elements.hostName.textContent = 'Test desktop';
+    p.ctx.AbortController = AbortController;
+    p.ctx.Image = class {
+        naturalWidth = 1;
+        naturalHeight = 1;
+        async decode() { assert.equal(this.src,png); }
+    };
+    p.ctx.uploadData = async (blob, header) => header ? blob.arrayBuffer() : png;
+    p.ctx.read = (path,request) => new Promise((resolve,reject) => reads.push({path,request,resolve,reject}));
+    vm.runInContext('requestImagePreview = path => confirmFilePreview(path,read)',p.ctx);
+    const [button] = p.render({path:'c:/work/chart.png'});
+    return {...p, reads, button, open:() => button.onclick({isTrusted:true}),
+        confirm:() => p.elements.fileRead.onclick({isTrusted:true}),
+        png: () => new Blob([Buffer.from(png.split(',')[1],'base64')],{type:'image/png'})};
+}
+
+test('desktop path reads require exact-path confirmation, never run on arrival and keep the decoded preview offline', async () => {
+    const p = desktopPanel(), e = p.elements;
+    p.button.onclick({isTrusted:false});
+    assert.ok(!e.filePreview.open);
+    p.open();
+    assert.equal(e.fileDevice.textContent,'Test desktop');
+    assert.equal(e.filePath.textContent,'/C:/work/chart.png');
+    await e.fileRead.onclick({isTrusted:false});
+    e.fileCancel.onclick();
+    assert.equal(p.reads.length,0);
+    p.open();
+    const transfer = p.confirm();
+    await p.confirm();
+    assert.equal(p.reads.length,1);
+    assert.equal(p.reads[0].path,e.filePath.textContent);
+    p.reads[0].resolve(p.png());
+    await transfer;
+    assert.equal(e.filePreview.open,false);
+    assert.equal(e.filePath.textContent,'');
+    assert.equal(e.preview.open,true);
+    assert.equal(e.original.src,png);
+    p.ctx.disconnectImages();
+    p.ctx.resumeImages();
+    assert.equal(e.preview.open,true);
+    assert.equal(p.reads.length,1);
+    p.ctx.resetImages();
+    assert.equal(e.preview.open,false);
+    assert.equal(e.original.src,undefined);
+    assert.deepEqual(p.requests,[]);
+});
+
+test('closing, changing thread and disconnecting cancel pending reads and ignore late desktop pixels', async () => {
+    for (const stop of ['resetImages','disconnectImages','closeImage']) {
+        const p = desktopPanel();
+        p.open();
+        const stale = p.elements.fileRead.onclick;
+        const transfer = p.confirm();
+        p.ctx[stop]();
+        assert.equal(p.reads[0].request.signal.aborted,true);
+        p.ctx.resumeImages();
+        p.open();
+        await stale({isTrusted:true});
+        p.reads[0].resolve(p.png());
+        await transfer;
+        assert.equal(p.reads.length,1);
+        assert.equal(p.elements.filePreview.open,true);
+        assert.deepEqual(p.writes,[]);
+    }
+});
+
+test('unavailable, oversized or unsupported files allow a manual retry without feeding a URL to the decoder', async () => {
+    const p = desktopPanel();
+    p.open();
+    const oversized = Buffer.from(png.split(',')[1],'base64');
+    oversized.writeUInt32BE(0x7fffffff,16);
+    const cases = [null,{size:8*1024*1024+1,type:'image/png'},new Blob([oversized],{type:'image/png'}),
+        new Blob(['<svg/>'],{type:'image/svg+xml'})];
+    for (const item of cases) {
+        const transfer = p.confirm();
+        if (item) p.reads.at(-1).resolve(item);
+        else p.reads.at(-1).reject(new Error('gone'));
+        await transfer;
+        assert.ok(p.elements.fileStatus.textContent);
+        assert.equal(p.elements.fileRead.disabled,false);
+        assert.deepEqual(p.writes,[]);
+    }
+    assert.equal(p.reads.length,cases.length);
+});
+
 test('path-only history preserves a deferred read before visibility, in flight and across reconnect', async () => {
     for (const stage of ['lazy','reading','offline','retry','microtask']) {
         const p = panel(stage !== 'microtask');
@@ -568,6 +668,33 @@ test('an invalid response and a decode failure both allow a single manual retry'
     assert.equal(card.disabled,false);
     assert.equal(p.requests.length,3);
     assert.equal(card.firstElementChild,image);
+});
+
+test('mouse zoom follows the pointer, left drag pans, double click fits or restores original size', () => {
+    const p = panel(false), img = p.elements.original, canvas = p.canvas;
+    Object.assign(img,{naturalWidth:1600,naturalHeight:1200,style:{}});
+    Object.defineProperty(img,'clientWidth',{get:() => parseFloat(img.style.width) || img.naturalWidth});
+    img.classList.add = () => {img.actual = true;};
+    img.classList.contains = () => img.actual;
+    Object.assign(canvas,{clientWidth:400,clientHeight:300,setPointerCapture(){},getBoundingClientRect:()=>({left:0,top:0})});
+    p.ctx.enableImageGestures(img);
+    p.ctx.imageScale(false);
+    const e = {pointerId:1,pointerType:'mouse',target:img,button:0,clientX:100,clientY:100,preventDefault(){}};
+    canvas.onwheel({...e,deltaY:-150});
+    assert.ok(img.clientWidth > 400);
+    assert.ok(Math.abs((canvas.scrollLeft+100)/img.clientWidth - .25) < .001);
+    const before = canvas.scrollLeft;
+    canvas.onpointerdown(e);
+    canvas.onpointermove({...e,clientX:80});
+    canvas.onpointerup(e);
+    canvas.onpointermove({...e,clientX:50});
+    assert.equal(canvas.scrollLeft,before+20);
+    canvas.ondblclick(e);
+    assert.equal(img.actual,false);
+    assert.equal(canvas.scrollLeft,0);
+    canvas.ondblclick(e);
+    assert.equal(img.clientWidth,1600);
+    assert.equal(canvas.scrollLeft,300);
 });
 
 test('touch zoom retains the focal pixel, handles finger changes and resets between images', () => {

@@ -1,7 +1,7 @@
 'use strict';
 
-// Only raster data returned by Codex enters the page. Path previews are
-// confirmed and displayed separately by Android, never fetched by the WebView.
+// Do not use file paths or network URLs as image sources. Path-only images
+// require a separate confirmed read through the panel's SSH connection.
 function rasterUrl(value) {
     if (typeof value !== 'string' || value.length > 8 * 1024 * 1024) return '';
     const payload = value.replace(/^data:image\/(?:png|jpe?g|gif|webp);base64,/i, '');
@@ -42,6 +42,11 @@ function imagePath(value, encoded = false, cwd = '') {
         /[\\*?%#\[\]\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|\/\/|\/\.{1,2}\//.test(value)) return '';
     return value;
 }
+// Codex may use a drive path for a live item and a file URI in history.
+// Compare only the drive prefix case-insensitively, never the rest of a name.
+function imageFileKey(path) {
+    return typeof path === 'string' ? path.replace(/^\/?([a-z]):\//i, (_,drive) => '/' + drive.toUpperCase() + ':/') : path;
+}
 function pathButton(path, existing) {
     if (!path || !requestImagePreview) return null;
     const button = existing || document.createElement('button');
@@ -53,6 +58,67 @@ function pathButton(path, existing) {
         if (event.isTrusted && button.isConnected && !closed && !imageOffline) requestImagePreview(path);
     };
     return button;
+}
+
+// On desktop the browser talks only to its own authenticated loopback panel.
+// Keep confirmation and cancellation separate from the Codex RPC read queue.
+let pendingFile;
+function cancelFilePreview() {
+    if (!pendingFile) return false;
+    pendingFile.abort();
+    pendingFile = null;
+    el('filePreview').close();
+    el('fileRead').onclick = null;
+    for (const id of ['fileDevice','filePath','fileStatus']) el(id).textContent = '';
+    return true;
+}
+function confirmFilePreview(path, read) {
+    if (pendingFile || imageOffline || closed || !imagePath(path) || el('preview').open) return;
+    path = imageFileKey(path);
+    const dialog = el('filePreview'), button = el('fileRead'), note = el('fileStatus');
+    const request = pendingFile = new AbortController();
+    el('fileDevice').textContent = el('hostName').textContent;
+    el('filePath').textContent = path;
+    el('fileCancel').onclick = cancelFilePreview;
+    dialog.oncancel = event => { event.preventDefault(); cancelFilePreview(); };
+    note.hidden = true;
+    button.disabled = false;
+    button.onclick = async event => {
+        if (!event.isTrusted || button.disabled || request !== pendingFile || !dialog.open || imageOffline || closed) return;
+        button.disabled = true;
+        note.hidden = false;
+        note.textContent = '正在读取图片…';
+        try {
+            const blob = await read(path,request);
+            if (request !== pendingFile) return;
+            if (blob.size > 8 * 1024 * 1024 || !/^image\/(?:png|jpeg|webp|gif)$/.test(blob.type))
+                throw Error('远端没有返回支持的图片。');
+            const header = await uploadData(blob,true);
+            const bytes = new DataView(header);
+            const size = blob.type === 'image/gif' && bytes.byteLength >= 10 ?
+                [bytes.getUint16(6,true),bytes.getUint16(8,true)] : uploadDimensions(header);
+            if (!size || !size[0] || !size[1]) throw Error('无法识别图片尺寸。');
+            if (size[0] * size[1] > 64 * 1024 * 1024 || Math.max(...size) > 32768)
+                throw Error('图片分辨率过大，无法安全预览。');
+            if (request !== pendingFile) return;
+            const img = new Image();
+            img.alt = path.split('/').pop();
+            img.src = await uploadData(blob);
+            if (request !== pendingFile) return;
+            await img.decode();
+            if (request !== pendingFile) return;
+            cancelFilePreview();
+            previewImage(img);
+        } catch (error) {
+            if (request !== pendingFile) return;
+            button.disabled = false;
+            note.textContent = request.signal.aborted ? '读取超时。请关闭后重新打开图片。' :
+                (error instanceof Error && error.name === 'Error' ? error.message : '无法预览这张图片，请检查连接和文件内容。');
+            if (request.signal.aborted) button.disabled = true;
+        }
+    };
+    dialog.showModal();
+    el('filePath').scrollTop = 0;
 }
 
 function itemContent(item, threadId, turnId, cwd) {
@@ -118,6 +184,7 @@ function resetImages() {
 }
 function disconnectImages() {
     imageOffline = true;
+    cancelFilePreview();
     for (const button of el('transcript').querySelectorAll?.('button.pathPreview') || []) button.disabled = true;
     ++imageEpoch;
     for (const card of imageTasks) card.offline();
@@ -137,10 +204,12 @@ function resumeImages() {
     offlineCards.clear();
 }
 function closeImage() {
+    if (cancelFilePreview()) return true;
     const dialog = el('preview');
     if (!dialog.open) return false;
     dialog.close();
     previewTarget = null;
+    el('original').resetGestures?.();
     el('original').removeAttribute('src');
     el('original').alt = '';
     el('imageTitle').textContent = '';
@@ -160,7 +229,7 @@ function enableImageGestures(img) {
     const canvas = img.parentElement;
     if (!canvas) return;
     const fingers = new Map();
-    let lastTap, tap;
+    let lastTap, tap, drag;
     function focus() {
         const [a,b] = fingers.values();
         return b ? {x:(a.x+b.x)/2,y:(a.y+b.y)/2,span:Math.hypot(a.x-b.x,a.y-b.y)} : a;
@@ -186,7 +255,28 @@ function enableImageGestures(img) {
         const box = canvas.getBoundingClientRect();
         return {x:event.clientX-box.left,y:event.clientY-box.top};
     };
+    canvas.onwheel = event => {
+        if (!event.deltaY || event.altKey || event.metaKey) return;
+        event.preventDefault();
+        const p = point(event);
+        const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1);
+        zoom(p,p,Math.exp(Math.max(-.5,Math.min(.5,-delta*.002))));
+    };
+    canvas.ondblclick = event => {
+        if (event.button !== 0 || event.sourceCapabilities?.firesTouchEvents) return;
+        event.preventDefault();
+        if (img.classList.contains('actual')) return imageScale(false);
+        const p = point(event);
+        const ratio = Math.max(img.naturalWidth/canvas.clientWidth,img.naturalHeight/canvas.clientHeight);
+        zoom(p,p,ratio > 1 ? ratio : 2);
+    };
     canvas.onpointerdown = event => {
+        if (event.pointerType === 'mouse' && event.button === 0 && img.classList.contains('actual') &&
+            event.target === img) {
+            canvas.setPointerCapture(event.pointerId);
+            drag = {id:event.pointerId,...point(event)};
+            return;
+        }
         if (event.pointerType !== 'touch' || fingers.size >= 2) return;
         canvas.setPointerCapture(event.pointerId);
         const p = point(event);
@@ -195,6 +285,13 @@ function enableImageGestures(img) {
         if (!tap) lastTap = null;
     };
     canvas.onpointermove = event => {
+        if (drag && drag.id === event.pointerId) {
+            const p = point(event);
+            canvas.scrollLeft += drag.x - p.x;
+            canvas.scrollTop += drag.y - p.y;
+            drag = {id:event.pointerId,...p};
+            return;
+        }
         if (!fingers.has(event.pointerId)) return;
         const before = focus(), p = point(event);
         fingers.set(event.pointerId,p);
@@ -208,6 +305,7 @@ function enableImageGestures(img) {
         }
     };
     canvas.onpointerup = event => {
+        if (drag?.id === event.pointerId) drag = null;
         if (!fingers.delete(event.pointerId) || !tap || event.timeStamp - tap.time > 300) return;
         if (lastTap && tap.time - lastTap.time < 350 && Math.hypot(tap.x-lastTap.x,tap.y-lastTap.y) < 32) {
             if (img.classList.contains('actual')) imageScale(false);
@@ -217,9 +315,10 @@ function enableImageGestures(img) {
         tap = null;
     };
     canvas.onpointercancel = canvas.onlostpointercapture = event => {
+        if (drag?.id === event.pointerId) drag = null;
         if (fingers.delete(event.pointerId)) tap = lastTap = null;
     };
-    img.resetGestures = () => { fingers.clear(); tap = lastTap = null; };
+    img.resetGestures = () => { fingers.clear(); tap = lastTap = drag = null; };
 }
 function previewImage(img) {
     const original = el('original');
@@ -295,7 +394,7 @@ function imageCard(source, index) {
     function failed(message, retry = false) {
         card.imageFailed = true;
         // A retained reference may have expired. A fallback must still wait
-        // for the user to tap it and confirm the exact file in native UI.
+        // for the user to select it and confirm the exact file.
         if (pathButton(imagePath(card.imageSource?.path),card)) return;
         card.disabled = !retry;
         card.textContent = message + (retry ? ' · 点击重试' : '');
@@ -362,7 +461,7 @@ function imageCard(source, index) {
 function sameImage(card, entry) {
     const prev = card?.imageSource;
     if (!prev || prev.label !== entry.label || prev.attachment !== entry.attachment) return false;
-    if ((prev.path && entry.path && prev.path !== entry.path) ||
+    if ((prev.path && entry.path && imageFileKey(prev.path) !== imageFileKey(entry.path)) ||
         (prev.fileId && entry.fileId && prev.fileId !== entry.fileId)) return false;
     const sameRef = JSON.stringify(prev.params) === JSON.stringify(entry.params);
     if (sameRef && prev.url === entry.url && prev.path === entry.path && prev.fileId === entry.fileId) return true;

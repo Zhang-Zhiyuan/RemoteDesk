@@ -129,7 +129,7 @@ function fillGeneration(image, previous) {
         (image.fileId != null && (typeof image.fileId !== 'string' || image.fileId.length > 1024))) return;
     if (image.url) return image;
     if (!previous || image.attachment !== previous.attachment || !(image.path || image.fileId || image.params) ||
-        (image.path && previous.path && image.path !== previous.path) ||
+        (image.path && previous.path && imageFileKey(image.path) !== imageFileKey(previous.path)) ||
         (image.fileId && previous.fileId && image.fileId !== previous.fileId) ||
         (image.params && previous.params && image.params.sourceKey !== previous.params.sourceKey)) return;
     return {...image, url:previous.url, path:image.path || previous.path, fileId:image.fileId || previous.fileId,
@@ -1483,7 +1483,7 @@ function showQuestion(msg, questions) {
     if (openingQuestion?.id === threadId && openingQuestion.view === view) {
         const open = openingQuestion;
         openingQuestion = null;
-        if (Date.now() - open.time < 10000 && !el('quotaPanel').open && !el('preview').open)
+        if (Date.now() - open.time < 10000 && !el('quotaPanel').open && !el('preview').open && !el('filePreview').open)
             card.openQuestions();
     }
 }
@@ -1879,10 +1879,9 @@ if (window.RemoteCodex) {
 } else {
     const token = location.hash.slice(1);
     let session = '';
-    const post = async (name, data) => {
+    const post = async (name, data, abort = new AbortController()) => {
         const headers = {Authorization:'Bearer '+token,'Content-Type':'application/json'};
-        if (session && ['send','pong','events'].includes(name)) headers['X-RemoteDesk-Session'] = session;
-        const abort = new AbortController();
+        if (session && ['send','pong','events','image-preview'].includes(name)) headers['X-RemoteDesk-Session'] = session;
         const timeout = setTimeout(() => abort.abort(),name === 'events' ? 35000 : 45000);
         try {
             const response = await fetch('/api/'+name,{method:'POST',cache:'no-store',credentials:'omit',keepalive:name === 'close',
@@ -1894,8 +1893,11 @@ if (window.RemoteCodex) {
                 error.httpStatus = response.status;
                 throw error;
             }
-            return await response.json();
+            return name === 'image-preview' ? await response.blob() : await response.json();
         } finally { clearTimeout(timeout); }
+    };
+    requestImagePreview = path => {
+        if (session && connected) confirmFilePreview(path,(file,abort) => post('image-preview',{path:file},abort));
     };
     transport = msg => post('send',msg);
     closeTransport = () => post('close',{}).catch(() => {});

@@ -2113,6 +2113,14 @@ async function generationPanel() {
     return panel;
 }
 
+test('Windows path to file URI changes still match the background generation in history', async () => {
+    const {run} = await generationPanel();
+    run("live.savedPath='C:/work/plot.png'; slot.savedPath='file:///c:/work/plot.png'; notify(live); complete(slot)");
+    await run("openThread({id:'a'},false)");
+    assert.equal(run("card().imageSource.url === 'data:image/png;base64,' + png"),true);
+    assert.equal(run("paths.length"),0);
+});
+
 test('returning to a completed background turn fills only its matching path with the received raster', async () => {
     for (const event of ['notify(live); complete()', 'complete(live)', 'notify(live); complete(slot)']) {
         const {run} = await generationPanel();

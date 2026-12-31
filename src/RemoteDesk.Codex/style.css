@@ -200,15 +200,31 @@ article.user { background: var(--bubble); border-radius: .9rem; padding: .6rem .
     overflow-wrap: anywhere; text-align: start; color: var(--accent); background: var(--pane);
 }
 .pathPreview:disabled::after { content: "（连接已断开）"; }
+#filePreview { width: min(30rem,94vw); padding: 1.2rem; border: 1px solid var(--line); border-radius: .9rem;
+    background: var(--bg); color: var(--ink); overflow-wrap: anywhere; }
+#filePreview[open] { display: grid; gap: 1rem; grid-template-columns: minmax(0,1fr); }
+.fileInfo { display: grid; gap: .4rem; grid-template-columns: minmax(0,1fr); background: var(--pane); padding: .8rem; border-radius: .6rem; }
+#fileDevice { font-weight: 600; }
+#filePath { white-space: pre-wrap; max-height: 36vh; overflow: auto; }
+#fileNotice,#fileStatus { color: var(--sub); font-size: .9rem; }
+#fileStatus { color: var(--accent); }
+.fileActions { display: flex; gap: .6rem; justify-content: end; flex-wrap: wrap; }
 #preview { width: 96vw; height: 94vh; height: 94dvh; border: 1px solid var(--line); border-radius: .8rem;
     padding: .65rem; background: var(--bg); color: var(--ink); }
 #preview[open] { display: flex; flex-direction: column; gap: .5rem; }
-#preview::backdrop { background: rgb(0 0 0 / 65%); }
+#preview::backdrop,#filePreview::backdrop { background: rgb(0 0 0 / 65%); }
 .previewBar { display: flex; align-items: center; gap: .5rem; }
 .previewBar strong { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .9rem; }
+.zoomHelp { display: none; font-size: .85rem; color: var(--sub); }
+@media (hover:hover) and (min-width:48rem) { .zoomHelp { display: inline; } }
 .imageCanvas { display: flex; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--pane); touch-action: none; }
 #original { display: block; flex: none; width: 100%; height: 100%; object-fit: contain; user-select: none; }
 #original.actual { width: auto; height: auto; margin: auto; }
+@media (hover:hover) {
+    #original { cursor: zoom-in; }
+    #original.actual { cursor: grab; }
+    #original.actual:active { cursor: grabbing; }
+}
 #compose {
     display: grid; grid-template-columns: minmax(0,1fr); gap: .45rem;
     padding: .6rem var(--gutter); border-top: 1px solid var(--line); max-height: 64%; overflow: auto;

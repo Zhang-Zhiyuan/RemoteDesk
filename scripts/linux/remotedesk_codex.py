@@ -8,12 +8,17 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shlex
 import shutil
+import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unicodedata
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
@@ -33,6 +38,8 @@ MAX_FRAME = 8 * 1024 * 1024
 MAX_CONTROL_LINE = 256 * 1024
 MAX_IMAGE_TURN = 2 * 1024 * 1024
 MAX_IMAGE_URL = 448 * 1024
+MAX_PREVIEW = 8 * 1024 * 1024
+PREVIEW_TIMEOUT = 30
 UNREAD_QUEUE_TIMEOUT = 15
 UNKNOWN_SYSTEM_COMMAND = "codex -c thread_unload_delay_secs=1 app-server"
 STDIO_V1 = b"RD-CODEX-STDIO/1\r\n"
@@ -93,6 +100,149 @@ def check_turn_input(parts, size):
         size -= len(url)
     if size > MAX_CONTROL_LINE:
         raise ValueError()
+
+
+def preview_path(value):
+    """Mirror Android's confirmed absolute SFTP path, including /C:/ on Windows."""
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    drive = re.match(r"^/?([a-zA-Z]):[/\\]", value)
+    if not drive and not value.startswith("/"):
+        return None
+    root = "/" + drive[1].upper() + ":/" if drive else "/"
+    rest = value[drive.end():].replace("\\", "/") if drive else value[1:]
+    if (re.search(r'[\\:*?"<>|%#\[\]{}]', rest)
+            or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in rest)
+            or len((root + rest).encode("utf-16-le")) > 4096):
+        return None
+    parts = rest.split("/")
+    if len(parts) > 48 or not re.fullmatch(r".+\.(?:png|jpe?g|gif|webp)", parts[-1], re.I | re.ASCII):
+        return None
+    for i, name in enumerate(parts):
+        if (not name or len(name.encode("utf-16-le")) > 510 or name != name.strip() or name.endswith(".")
+                or (name.startswith(".") and not (name == ".codex" and i + 2 < len(parts)
+                                                  and parts[i + 1] == "generated_images"))
+                or (drive and "~" in name)
+                or re.fullmatch(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\..*)?", name, re.I | re.ASCII)
+                or name.lower() in ("windows", "appdata", "programdata", "system volume information",
+                                    "$recycle.bin", "application data", "system32", "syswow64")
+                or (not drive and i == 0 and name.lower() in ("dev", "proc", "sys", "etc", "run", "boot"))):
+            return None
+    return root + rest
+
+
+class PreviewError(Exception):
+    """Only static, local messages may be returned by the image endpoint."""
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def _inspect_image(sftp, path):
+    # lstat checks only the last component. Reject links at every level.
+    start = 4 if path[2:4] == ":/" else 1
+    for i in range(start, len(path)):
+        if path[i] == "/" and not stat.S_ISDIR(sftp.lstat(path[:i]).st_mode or 0):
+            raise PreviewError(422, "不支持链接或非目录路径。")
+    info = sftp.lstat(path)
+    if not stat.S_ISREG(info.st_mode or 0) or sftp.normalize(path) != path:
+        raise PreviewError(422, "只支持原路径下的普通图片文件。")
+    if info.st_size is None or info.st_size < 16:
+        raise PreviewError(422, "图片内容无效。")
+    if info.st_size > MAX_PREVIEW:
+        raise PreviewError(422, "图片超过 8 MiB。")
+    return info.st_size, info.st_mtime
+
+
+def _read_image(sftp, path):
+    before = _inspect_image(sftp, path)
+    size = before[0]
+    with sftp.open(path, "rb", bufsize=0) as stream:
+        info = stream.stat()
+        if not stat.S_ISREG(info.st_mode or 0) or (info.st_size, info.st_mtime) != before:
+            raise PreviewError(422, "图片已变化，请重新确认。")
+        header = stream.read(16)
+        ext = path.rsplit(".", 1)[1].lower()
+        if ext == "png" and header == b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+            mime = "image/png"
+        elif ext in ("jpg", "jpeg") and header.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        elif ext == "gif" and header.startswith((b"GIF87a", b"GIF89a")):
+            mime = "image/gif"
+        elif ext == "webp" and header[:4] == b"RIFF" and header[8:] in (b"WEBPVP8 ", b"WEBPVP8L", b"WEBPVP8X"):
+            mime = "image/webp"
+        else:
+            raise PreviewError(422, "图片格式与扩展名不符。")
+        data = bytearray(header)
+        while len(data) < size:
+            # Pipeline at most 16 reads even on older packaged Paramiko versions.
+            end = min(len(data) + 512 * 1024, size)
+            if end - len(data) > 32768:
+                stream.prefetch(file_size=end)
+            data.extend(stream.read(end - len(data)))
+            if len(data) != end:
+                raise PreviewError(422, "图片内容不完整。")
+        if stream.read(1):
+            raise PreviewError(422, "图片大小已变化。")
+    # SFTP v3 has no atomic no-follow open. Recheck the path after reading.
+    if _inspect_image(sftp, path) != before:
+        raise PreviewError(422, "图片已变化，请重新确认。")
+    return data, mime
+
+
+class _PreviewChannel:
+    """Adapt the OpenSSH subsystem's private socket to Paramiko's channel API."""
+    def __init__(self, sock, active):
+        self.sock, self.active = sock, active
+        self.deadline = time.monotonic() + PREVIEW_TIMEOUT
+        self.sock.settimeout(0.25)
+
+    def get_name(self):
+        return "image"
+
+    def send(self, data):
+        return self.sock.send(data)
+
+    def recv(self, count):
+        if count > 256 * 1024:
+            raise PreviewError(502, "远端图片响应无效。")
+        while self.active():
+            if time.monotonic() >= self.deadline:
+                raise PreviewError(504, "读取远端图片超时。")
+            try:
+                data = self.sock.recv(count)
+            except socket.timeout:
+                continue
+            # The user may have dismissed the preview while we waited for
+            # a directory or file check. Do not advance to OPEN in that case.
+            if self.active():
+                return data
+            break
+        raise PreviewError(410, "已取消读取图片。")
+
+    def close(self):
+        self.sock.close()
+
+
+def _sftp_preview(binary, control, path, active):
+    import paramiko
+    # The private master owns the authenticated direct/relay route. Never
+    # fall back to a fresh login, another host or a changed user SSH config.
+    command = [binary, "-F", "/dev/null", "-S", control, "-o", "ProxyCommand=/bin/false",
+               "-o", "BatchMode=yes", "-T", "-s", "--", "remotedesk.invalid", "sftp"]
+    local, child = socket.socketpair()
+    with local, child, subprocess.Popen(command, stdin=child, stdout=child, stderr=subprocess.DEVNULL) as process:
+        child.close()
+        try:
+            with paramiko.SFTPClient(_PreviewChannel(local, active)) as sftp:
+                try:
+                    return _read_image(sftp, path)
+                except (FileNotFoundError, PermissionError):
+                    raise PreviewError(422, "远端图片不存在或当前账号无权读取。") from None
+        finally:
+            local.close()
+            if process.poll() is None:
+                process.kill()
 
 
 def remote_command(system):
@@ -193,6 +343,8 @@ class Panel:
         self.condition = threading.Condition()
         self.writer = threading.Lock()
         self.poller = threading.Lock()
+        self.preview_lock = threading.Lock()
+        self.master = None
         self.last_sequence = -1
         self.last_batch = None
         self.retryable = False
@@ -211,7 +363,21 @@ class Panel:
         if previous and Path(command[0]).name in ("ssh", "ssh.exe"):
             # Never repeat interactive prompts or trust a new key on an automatic retry.
             launch = [command[0], "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", *command[1:]]
-        self.process = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        if sys.platform.startswith("linux") and Path(command[0]).name == "ssh":
+            # A unique 0700 directory per login, even across reconnects. Keep
+            # the UNIX socket short and independent of any user ControlPath.
+            try:
+                self.master = tempfile.TemporaryDirectory(prefix="rd-codex-", dir="/tmp", ignore_cleanup_errors=True)
+            except OSError:
+                pass  # A read-only temporary directory need not prevent a conversation.
+            else:
+                self.control = os.path.join(self.master.name, "ssh")
+                launch = [launch[0], "-M", "-S", self.control, "-o", "ControlPersist=no", *launch[1:]]
+        try:
+            self.process = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        except OSError:
+            self._release_master()
+            raise
         if self.stdio:
             self.messages.append(STDIO_V1)
             self.size = len(STDIO_V1)
@@ -224,6 +390,11 @@ class Panel:
         except OSError:
             pass  # read_output reports SSH's specific exit status.
 
+    def _release_master(self):
+        if self.master is not None:
+            self.master.cleanup()
+            self.master = None
+
     def end(self, reason, retryable=False):
         with self.condition:
             if self.closed:
@@ -231,6 +402,7 @@ class Panel:
             self.closed_at = time.monotonic()
             self.retryable = retryable and (self.initialized or self.previous_accept is not None)
             self.closed, self.reason = True, reason
+            self._release_master()
             self.condition.notify_all()
         if self.process.poll() is None:
             self.process.terminate()
@@ -238,9 +410,37 @@ class Panel:
     def detach(self):
         with self.condition:
             self.detached = True
+            self._release_master()
             self.messages.clear()
             self.size = 0
             self.condition.notify_all()
+
+    def preview(self, msg, connected):
+        path = preview_path(msg["path"]) if isinstance(msg, dict) and set(msg) == {"path"} else None
+        if not path:
+            raise PreviewError(400, "不支持此图片路径。")
+
+        def active():
+            return not self.detached and not self.closed and connected()
+
+        try:
+            if not self.initialized or not active():
+                raise PreviewError(410, "当前会话已断开，请重新连接。")
+            if self.master is None:
+                raise PreviewError(502, "无法打开 SFTP 通道。")
+            result = _sftp_preview(self.command[0], self.control, path, active)
+            if not active():
+                raise PreviewError(410, "已取消读取图片。")
+            return result
+        except PreviewError:
+            raise
+        except ImportError:
+            raise PreviewError(502, "缺少 SSH 组件，请安装 python3-paramiko。") from None
+        except Exception:
+            # SFTP status, protocol and launch errors may all include paths.
+            if self.closed or self.detached:
+                raise PreviewError(410, "SSH 已断开，请重新连接后再试。") from None
+            raise PreviewError(502, "无法通过 SFTP 读取图片。请确认远端已启用 SFTP。") from None
 
     def drain(self, pending_timeout=15, timeout=6 * 3600):
         # A daemon or v2 launcher owns its tasks independently. A private
@@ -401,7 +601,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, status, data=b"{}", mime="application/json"):
         self.send_response(status)
-        for name, value in (("Content-Type", mime + "; charset=utf-8"), ("Content-Length", str(len(data))),
+        if not mime.startswith("image/"):
+            mime += "; charset=utf-8"
+        for name, value in (("Content-Type", mime), ("Content-Length", str(len(data))),
                             ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
                             ("Content-Security-Policy", "frame-ancestors 'none'"), ("Referrer-Policy", "no-referrer")):
             self.send_header(name, value)
@@ -467,6 +669,22 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.panel.detach()
                 return self.respond(200)
             session = self.headers.get("X-RemoteDesk-Session")
+            if self.path == "/api/image-preview":
+                if session != panel.accept:
+                    return self.respond(409, json.dumps({"error": "会话已变更，请重新打开图片。"}).encode())
+                # Closing the preview aborts its fetch. Cancel the SFTP channel
+                # independently of the ongoing Codex stream and other turns.
+                def connected():
+                    return self.server.panel is panel and not select.select([self.connection], [], [], 0)[0]
+                if not panel.preview_lock.acquire(blocking=False):
+                    return self.respond(409, json.dumps({"error": "正在读取另一张图片，请稍后重试。"}).encode())
+                try:
+                    data, mime = panel.preview(msg, connected)
+                    return self.respond(200, data, mime)
+                except PreviewError as exc:
+                    return self.respond(exc.status, json.dumps({"error": str(exc)}).encode())
+                finally:
+                    panel.preview_lock.release()
             if ((session is not None or getattr(panel, "previous_accept", None)) and session != panel.accept):
                 return self.respond(409)
             if self.path == "/api/events":
