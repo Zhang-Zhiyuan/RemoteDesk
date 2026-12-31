@@ -293,6 +293,70 @@ public sealed class RemoteViewerClientTransferTaskTests
         Assert.True(peer.Client.IsConnected);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DropChecksTargetAgainWhenWriterBecomesAvailable(bool targetChanged)
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        var client = peer.Client;
+        var plan = RemoteViewerClient.CreateFilePastePlan([peer.CreateFile("waiting.txt", 24)], 1, File.Exists, Directory.Exists);
+        await peer.ClientWriteGate.WaitAsync(peer.Token);
+        Task<RemoteFileDropPasteResult> send;
+        try
+        {
+            send = client.SendFilePastePlanToRemoteDropPasteAsync(plan, client.InputConnectionGeneration, client.DropTargetRevision);
+            if (targetChanged) client.InvalidateDropTarget();
+        }
+        finally { peer.ClientWriteGate.Release(); }
+        var complete = await peer.WaitControlAsync(RemoteControlKind.FileTransferComplete);
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferReceipt(complete.TransferId!, true, "已保存 waiting.txt"));
+        var result = await send.WaitAsync(peer.Token);
+        Assert.Equal(1, result.TransferResult.SentFiles);
+        Assert.Equal(!targetChanged, result.RemotePasteRequested);
+        if (!targetChanged) await peer.WaitControlAsync(RemoteControlKind.FileDropPasteCommit);
+        Assert.Equal(targetChanged ? 0 : 1, peer.Controls.Count(item => item.Kind == RemoteControlKind.FileDropPasteBegin));
+        Assert.Equal(targetChanged ? 0 : 1, peer.Controls.Count(item => item.Kind == RemoteControlKind.FileDropPasteCommit));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfirmedDropSurvivesScreenChangeWithoutPastingIntoTheReplacementScreen(bool switchDuringTransfer)
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        var client = peer.Client;
+        long generation = client.InputConnectionGeneration;
+        long revision = client.DropTargetRevision;
+        var plan = RemoteViewerClient.CreateFilePastePlan([peer.CreateFile("screen.txt", 24)], 1, File.Exists, Directory.Exists);
+        var target = new CaptureTargetInfo("portrait", "Portrait");
+        async Task SwitchScreen()
+        {
+            await client.SelectCaptureTargetAsync(target.Id);
+            await peer.WaitControlAsync(RemoteControlKind.SelectCaptureTarget);
+            Assert.False(client.TryQueueDropFocusClick(new(10, 20), generation, client.DropTargetRevision));
+            await peer.SendAsync(RemoteMessageCodec.EncodeCaptureTargetChanged(target));
+            await peer.WaitUntilAsync(() => !client.ScreenSelectionPending);
+            Assert.False(client.TryQueueDropFocusClick(new(10, 20), generation, revision));
+        }
+        if (!switchDuringTransfer) await SwitchScreen();
+        var send = client.SendFilePastePlanToRemoteDropPasteAsync(plan, generation, revision);
+        var complete = await peer.WaitControlAsync(RemoteControlKind.FileTransferComplete);
+        if (switchDuringTransfer) await SwitchScreen();
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferReceipt(complete.TransferId!, true, "已保存 screen.txt"));
+        var result = await send.WaitAsync(peer.Token);
+        Assert.Equal(1, result.TransferResult.SentFiles);
+        Assert.False(result.RemotePasteRequested);
+        if (switchDuringTransfer) await peer.WaitControlAsync(RemoteControlKind.FileDropPasteCancel);
+        else Assert.DoesNotContain(peer.Controls, item => item.Kind == RemoteControlKind.FileDropPasteBegin);
+        Assert.DoesNotContain(peer.Controls, item => item.Kind == RemoteControlKind.FileDropPasteCommit);
+        Assert.Empty(peer.Inputs);
+        Assert.True(client.TryQueueDropFocusClick(new(33, 44), generation, client.DropTargetRevision));
+        await peer.WaitUntilAsync(() => peer.Inputs.Count >= 2);
+        Assert.Equal(new[] { RemoteInputCommand.MouseDown(RemoteMouseButton.Left, 33, 44),
+            RemoteInputCommand.MouseUp(RemoteMouseButton.Left, 33, 44) }, peer.Inputs.ToArray());
+    }
+
     [Fact]
     public async Task PausingReleasesWireHeldInputsPreservesQueuedUpsAndBlocksTextChordAndClipboard()
     {

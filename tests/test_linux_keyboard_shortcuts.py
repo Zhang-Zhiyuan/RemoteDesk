@@ -109,6 +109,48 @@ class LinuxShortcutX11Tests(unittest.TestCase):
                     self.assertIn((host.INPUT_KEY_UP, key), [(c.kind, c.data) for c in self.commands])
                     self.assertEqual(0, self.controller.viewer_pressed_keys.count)
 
+    def test_copy_and_cut_follow_modifiers_at_key_down_even_if_ctrl_released_first(self) -> None:
+        for key in (0x43, 0x58):
+            with self.subTest(key=key):
+                self.controller.viewer_clipboard.reset_mock()
+                self.inject(host.INPUT_KEY_DOWN, 0xA3)
+                self.inject(host.INPUT_KEY_DOWN, key)
+                self.inject(host.INPUT_KEY_UP, 0xA3)
+                self.inject(host.INPUT_KEY_UP, key)
+                self.controller.viewer_clipboard.assert_called_once_with(read=True, after_copy=True)
+                self.assertEqual(0, self.controller.viewer_pressed_keys.count)
+
+    def test_releasing_alt_first_does_not_turn_ctrl_alt_c_into_copy(self) -> None:
+        self.inject(host.INPUT_KEY_DOWN, 0xA2)
+        self.inject(host.INPUT_KEY_DOWN, 0xA4)
+        self.inject(host.INPUT_KEY_DOWN, 0x43)
+        self.inject(host.INPUT_KEY_UP, 0xA4)
+        self.inject(host.INPUT_KEY_UP, 0x43)
+        self.inject(host.INPUT_KEY_UP, 0xA2)
+        self.controller.viewer_clipboard.assert_not_called()
+
+    def test_focus_loss_cancels_pending_copy_before_physical_release(self) -> None:
+        self.inject(host.INPUT_KEY_DOWN, 0xA2)
+        self.inject(host.INPUT_KEY_DOWN, 0x43)
+        self.controller._viewer_frame_focus_out(None)
+        self.inject(host.INPUT_KEY_UP, 0x43)
+        self.inject(host.INPUT_KEY_UP, 0xA2)
+        self.controller.viewer_clipboard.assert_not_called()
+        self.assertEqual([(host.INPUT_KEY_DOWN, 0xA2), (host.INPUT_KEY_DOWN, 0x43),
+                          (host.INPUT_KEY_UP, 0x43), (host.INPUT_KEY_UP, 0xA2)],
+                         [(c.kind, c.data) for c in self.commands])
+
+    def test_auto_repeat_does_not_convert_a_held_v_to_paste_or_swallow_its_release(self) -> None:
+        self.inject(host.INPUT_KEY_DOWN, 0x56)
+        self.inject(host.INPUT_KEY_DOWN, 0xA2)
+        self.label.event_generate("<KeyPress>", keysym="v", state=0x4)
+        self.inject(host.INPUT_KEY_UP, 0x56)
+        self.inject(host.INPUT_KEY_UP, 0xA2)
+        self.controller.viewer_clipboard.assert_not_called()
+        self.assertEqual([(host.INPUT_KEY_DOWN, 0x56), (host.INPUT_KEY_DOWN, 0xA2),
+                          (host.INPUT_KEY_UP, 0x56), (host.INPUT_KEY_UP, 0xA2)],
+                         [(c.kind, c.data) for c in self.commands])
+
     def test_keyboard_paste_keeps_physically_held_control_for_next_shortcut(self) -> None:
         self.controller.viewer_clipboard = MethodType(app.RemoteDeskLinuxApp.viewer_clipboard, self.controller)
         self.controller._local_clipboard_text = mock.Mock(return_value="Owned synthetic text")

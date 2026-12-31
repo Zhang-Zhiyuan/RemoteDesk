@@ -116,6 +116,27 @@ class SessionControlTests(unittest.TestCase):
                 _paste_revision=old_revision, _input_epoch=old_epoch, _queued_deadline=time.monotonic() + 2))
             send.assert_not_called()
 
+    def test_pause_invalidates_copy_reads_but_allows_explicit_read_while_paused(self):
+        viewer = self.viewer()
+        with mock.patch.object(viewer, "_send_control") as send:
+            def reply(_payload):
+                viewer._receive_clipboard_reply(text_reply=True, success=True, text="remote")
+            send.side_effect = reply
+            with viewer.write_lock:
+                self.assertTrue(viewer.request_clipboard(read=True, after_copy=True, baseline="local"))
+                previous = viewer.clipboard_latest
+                viewer.set_read_only(True)
+                viewer.set_read_only(False)
+            self.wait(lambda: viewer.clipboard_pending is None)
+            send.assert_not_called()
+            self.assertFalse(viewer.can_apply_clipboard(previous, "local"))
+
+            viewer.set_read_only(True)
+            self.assertTrue(viewer.request_clipboard(read=True, baseline="local"))
+            self.wait(lambda: viewer.clipboard_pending is None)
+            send.assert_called_once()
+            self.assertTrue(viewer.can_apply_clipboard(viewer.clipboard_latest, "local"))
+
     def test_pending_clipboard_write_is_fenced_at_transport_after_pause(self):
         viewer = self.viewer()
         request = app.ViewerClipboardRequest(False, "old", input_epoch=viewer.input_epoch)

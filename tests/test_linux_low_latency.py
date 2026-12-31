@@ -30,7 +30,7 @@ class LinuxLowLatencyPolicyTests(unittest.TestCase):
             self.assertTrue(host.uses_legacy_nvenc("ffmpeg"))
             result.stdout += "    p4  15  default\n"
             self.assertFalse(host.uses_legacy_nvenc("ffmpeg"))
-        cmd = host.build_h264_hardware_encoder_commands("ffmpeg", ":91", 1920, 1080,
+        cmd = host.build_h264_encoder_commands("ffmpeg", ":91", 1920, 1080,
             1920, 1080, 30, {"h264_nvenc"}, legacy_nvenc=True)[0].command
         self.assertEqual("llhq", cmd[cmd.index("-preset") + 1])
         self.assertNotIn("-tune", cmd)
@@ -309,11 +309,13 @@ class LinuxLowLatencyPolicyTests(unittest.TestCase):
         session.video_lock = threading.Lock()
         session.h264_stream_active = False
         session.continuous_capture = SimpleNamespace(fps=12.0)
-        session.hardware_h264_capture = SimpleNamespace(fps=60.0)
+        session.hardware_h264_capture = SimpleNamespace(fps=60.0, selected_encoder_name="h264_nvenc")
 
         self.assertAlmostEqual(1.0 / 12.0, session._frame_interval_seconds())
         session.h264_stream_active = True
         self.assertAlmostEqual(1.0 / 60.0, session._frame_interval_seconds())
+        session.hardware_h264_capture.selected_encoder_name = "libx264"
+        self.assertAlmostEqual(1.0 / 30.0, session._frame_interval_seconds())
 
     def test_host_applies_runtime_high_frame_rate_capability_update(self) -> None:
         session = host.LinuxHostSession.__new__(host.LinuxHostSession)
@@ -763,7 +765,7 @@ class LinuxLowLatencyPolicyTests(unittest.TestCase):
         )
 
     def test_hardware_encoder_commands_are_all_idr_and_low_latency(self) -> None:
-        commands = host.build_h264_hardware_encoder_commands(
+        commands = host.build_h264_encoder_commands(
             "/usr/bin/ffmpeg",
             ":0",
             1920,
@@ -812,7 +814,7 @@ class LinuxLowLatencyPolicyTests(unittest.TestCase):
 
     def test_4k60_hardware_command_uses_60fps_and_lan_bitrate_budget(self) -> None:
         command = list(
-            host.build_h264_hardware_encoder_commands(
+            host.build_h264_encoder_commands(
                 "/usr/bin/ffmpeg",
                 ":0",
                 3840,
@@ -908,6 +910,33 @@ class LinuxLowLatencyPolicyTests(unittest.TestCase):
             encoders = host.detect_ffmpeg_h264_encoders("/usr/bin/ffmpeg")
 
         self.assertEqual({"h264_qsv", "h264_vaapi"}, encoders)
+
+    def test_cpu_h264_is_last_and_preserves_independent_frames_and_bitrate_cap(self) -> None:
+        completed = SimpleNamespace(returncode=0, stdout=(
+            " V....D libx264rgb x264 RGB\n V....D libx264 x264\n V....D h264_nvenc NVIDIA\n"
+        ))
+        with mock.patch.object(host.subprocess, "run", return_value=completed):
+            encoders = host.detect_ffmpeg_h264_encoders("ffmpeg")
+        candidates = host.build_h264_encoder_commands(
+            "ffmpeg", ":77", 1920, 1080, 1280, 720, 60, encoders, max_bitrate_bps=8_000_000)
+        self.assertEqual(["h264_nvenc", "libx264"], [c.encoder_name for c in candidates])
+        hardware, cpu = (c.command for c in candidates)
+        self.assertEqual("60", hardware[hardware.index("-framerate") + 1])
+        self.assertNotIn("-crf", hardware)
+        for flag, expected in (("-framerate", "30"), ("-threads:v", "4"), ("-tune", "zerolatency"),
+                               ("-bf", "0"), ("-g", "1"), ("-bsf:v", "h264_metadata=aud=insert")):
+            self.assertEqual(expected, cpu[cpu.index(flag) + 1])
+        self.assertLessEqual(int(cpu[cpu.index("-maxrate") + 1]), 8_000_000)
+        self.assertNotIn("-b:v", cpu)
+        self.assertIn("scale=1280:720", cpu[cpu.index("-vf") + 1])
+        self.assertTrue(cpu[cpu.index("-vf") + 1].endswith("format=yuv420p"))
+
+    def test_cpu_h264_respects_low_requested_fps_and_missing_encoder(self) -> None:
+        args = ("ffmpeg", ":77", 1920, 1080, 1920, 1080, 15)
+        self.assertEqual([], host.build_h264_encoder_commands(*args, set()))
+        (cpu,) = host.build_h264_encoder_commands(*args, {"libx264"})
+        self.assertEqual("15", cpu.command[cpu.command.index("-framerate") + 1])
+        self.assertEqual("format=yuv420p", cpu.command[cpu.command.index("-vf") + 1])
 
     def test_stalled_hardware_encoder_is_detached_and_terminated_for_failover(self) -> None:
         capture = host.ContinuousHardwareH264Capture(1280, 720, 30.0, "x11")

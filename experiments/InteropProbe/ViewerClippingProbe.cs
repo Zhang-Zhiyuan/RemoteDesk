@@ -15,6 +15,14 @@ internal static class ViewerClippingProbe
         var status = Get<Control>(viewer, "_statusBar");
         var picture = viewer.Controls.OfType<PictureBox>().Single();
         var overflow = Get<ViewerActionOverflow>(viewer, "_statusActionOverflow");
+        // The clipping stress case forces phone navigation and multi-monitor
+        // controls on simultaneously. Check identities, not a platform's count.
+        var display = Get<Button>(viewer, "_displayScaleButton");
+        var fullScreen = Get<Button>(viewer, "_fullScreenButton");
+        var switchScreen = Get<Button>(viewer, "_switchCaptureTargetButton");
+        var back = Get<Button>(viewer, "_androidBackButton");
+        var home = Get<Button>(viewer, "_androidHomeButton");
+        var primary = new HashSet<Button> { back, home, display, fullScreen, switchScreen };
         var expectedActions = new[] {
             "_androidBackButton", "_androidHomeButton", "_androidRecentsButton",
             "_inputPauseButton", "_transferTasksButton",
@@ -63,12 +71,15 @@ internal static class ViewerClippingProbe
                 if (bounds.StatusBounds.Height < lineHeight || (hasDetails && bounds.DetailsBounds.Height < lineHeight))
                     problems.Add($"Status text height {lineHeight} (measured {RemoteViewerWindow.MeasureStatusTextHeight(status.Font)}) > rows {bounds.StatusBounds.Height}/{bounds.DetailsBounds.Height}");
                 var inline = actions.Controls.OfType<Button>().Where(b => b.Visible && b != overflow.MoreButton).ToArray();
-                if (!expectedActions.SetEquals(inline.Concat(overflow.OverflowButtons)))
+                if (inline.Length + overflow.OverflowButtons.Count != expectedActions.Count ||
+                    !expectedActions.SetEquals(inline.Concat(overflow.OverflowButtons)))
                     problems.Add("Inline + overflow actions do not cover the exact expected commands, including Android navigation and independent screens");
-                if (inline.Length > 4) problems.Add("Secondary commands reappeared in the primary toolbar");
+                foreach (var button in inline.Where(b => !primary.Contains(b)))
+                    problems.Add($"Secondary command '{button.Text}' reappeared in the primary toolbar");
                 overflow.RebuildMenu();
-                if (overflow.MenuForTests.Items.Count != overflow.OverflowButtons.Count)
-                    problems.Add("Overflow menu loses an available action");
+                if (!overflow.MenuForTests.Items.Cast<ToolStripItem>().Select(item => (item.Text ?? string.Empty, item.Enabled))
+                        .SequenceEqual(overflow.OverflowButtons.Select(button => (button.Text, button.Enabled))))
+                    problems.Add("Overflow menu does not match the available commands or their enabled state");
                 using var bitmap = new Bitmap(viewer.Width, viewer.Height);
                 viewer.DrawToBitmap(bitmap, new Rectangle(Point.Empty, viewer.Size));
                 string image = $"viewer-{fontSize}-{size.Width}-{cases.Count}.png";
@@ -155,6 +166,29 @@ internal static class ViewerClippingProbe
             for (int i = 0; i < 5; i++) Application.DoEvents();
             bool passed = picture.Height >= 80 && viewer.ClientRectangle.Contains(footer.Bounds);
             cases.Add(new { scenario = "Height-only resize", height, passed });
+            if (!passed) failures++;
+        }
+        // At a generous width the toolbar must also regain every applicable
+        // primary action after capability changes, without an extra resize.
+        viewer.Font = fonts[0];
+        viewer.ClientSize = new Size(1400, 800);
+        foreach (var (platform, multiScreen) in new[] {
+            (RemoteDevicePlatforms.Android, false), (RemoteDevicePlatforms.Windows, true),
+            (RemoteDevicePlatforms.Linux, false), (RemoteDevicePlatforms.Android, false) })
+        {
+            bool phone = platform == RemoteDevicePlatforms.Android;
+            viewer.SetRemotePlatform(platform);
+            viewer.SetCaptureTargets(multiScreen ? [new("first", "主屏"), new("second", "副屏")] : [new("first", "主屏")], "first");
+            viewer.SetCaptureTargetSelectionEnabled(multiScreen);
+            for (int i = 0; i < 5; i++) Application.DoEvents();
+            var expected = new HashSet<Button> { display, fullScreen };
+            if (phone) { expected.Add(back); expected.Add(home); }
+            if (multiScreen) expected.Add(switchScreen);
+            var inline = actions.Controls.OfType<Button>().Where(b => b.Visible && b != overflow.MoreButton).ToArray();
+            bool passed = expected.SetEquals(inline) &&
+                overflow.OverflowButtons.Contains(Get<Button>(viewer, "_androidRecentsButton")) == phone;
+            cases.Add(new { scenario = "Platform-specific primary commands", platform, multiScreen,
+                expected = expected.Select(b => b.Text).ToArray(), inline = inline.Select(b => b.Text).ToArray(), passed });
             if (!passed) failures++;
         }
         viewer.Close();

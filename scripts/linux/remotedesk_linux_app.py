@@ -1587,8 +1587,9 @@ def is_clipboard_shortcut_state(state: int) -> bool:
 
 class ViewerPressedKeyState:
     def __init__(self) -> None:
-        self._pressed_keys: list[int] = []
-        self._pressed_key_set: set[int] = set()
+        # Keep insertion order for releases and remember the original shortcut.
+        # Ctrl/Alt may be released before C/X, changing the Tk key-up modifiers.
+        self._pressed_keys: dict[int, bool] = {}
         self._pressed_mouse_buttons: list[int] = []
         self._pressed_mouse_button_set: set[int] = set()
         self._last_pointer_x = 0
@@ -1596,22 +1597,21 @@ class ViewerPressedKeyState:
 
     @property
     def count(self) -> int:
-        return len(self._pressed_key_set)
+        return len(self._pressed_keys)
 
     @property
     def mouse_button_count(self) -> int:
         return len(self._pressed_mouse_button_set)
 
-    def observe_down(self, virtual_key: int) -> None:
-        if virtual_key not in self._pressed_key_set:
-            self._pressed_key_set.add(virtual_key)
-            self._pressed_keys.append(virtual_key)
+    def is_down(self, virtual_key: int) -> bool:
+        return virtual_key in self._pressed_keys
 
-    def observe_up(self, virtual_key: int) -> None:
-        if virtual_key not in self._pressed_key_set:
-            return
-        self._pressed_key_set.remove(virtual_key)
-        self._pressed_keys.remove(virtual_key)
+    def observe_down(self, virtual_key: int, *, copy_shortcut: bool = False) -> None:
+        self._pressed_keys.setdefault(virtual_key, copy_shortcut)
+
+    def observe_up(self, virtual_key: int) -> bool:
+        """Return whether this release completes a copy or cut shortcut."""
+        return self._pressed_keys.pop(virtual_key, False)
 
     def keys_in_release_order(self) -> tuple[int, ...]:
         return tuple(reversed(self._pressed_keys))
@@ -1650,7 +1650,6 @@ class ViewerPressedKeyState:
 
     def clear(self) -> None:
         self._pressed_keys.clear()
-        self._pressed_key_set.clear()
         self._pressed_mouse_buttons.clear()
         self._pressed_mouse_button_set.clear()
 
@@ -4283,7 +4282,8 @@ class ViewerConnection:
                 self._put_event("viewer_status", message)
         def cancelled() -> bool:
             return (self.stop_event.is_set() or (request.automatic and self.clipboard_auto_stop.is_set())
-                    or (not request.read and (self.read_only or request.input_epoch != self.input_epoch)))
+                    or request.input_epoch != self.input_epoch
+                    or (self.read_only and (not request.read or after_copy)))
         try:
             if not self.flush_pending_inputs(1.5):
                 status("输入队列仍忙，未执行剪贴板操作，请重试。")
@@ -4373,7 +4373,8 @@ class ViewerConnection:
 
     def can_apply_clipboard(self, request: ViewerClipboardRequest, current_text: str | None) -> bool:
         return (not self.stop_event.is_set() and self.clipboard_latest is request and
-                time.monotonic() < request.deadline and request.baseline == current_text)
+                request.input_epoch == self.input_epoch and time.monotonic() < request.deadline
+                and request.baseline == current_text)
 
     def queue_capture_target_selection(self, target_id: str) -> bool:
         target_id = str(target_id or "")
@@ -9927,18 +9928,24 @@ class RemoteDeskLinuxApp:
 
     def _viewer_key_press(self, event: tk.Event[Any]) -> str:
         virtual_key = tk_event_to_windows_virtual_key(event)
-        if virtual_key == 0x56 and is_clipboard_shortcut_state(getattr(event, "state", 0)):
-            if not getattr(self, "viewer_clipboard_paste_key", False):
-                self.viewer_clipboard(paste=True, paste_shift=bool(event.state & 0x1))
-            self.viewer_clipboard_paste_key = True
-            return "break"
+        state = getattr(event, "state", 0)
         if virtual_key == 0x56:
-            self.viewer_clipboard_paste_key = False
+            # Repeats must not change which side owns the eventual V release.
+            if getattr(self, "viewer_clipboard_paste_key", False):
+                return "break"
+            if is_clipboard_shortcut_state(state):
+                if not self.viewer_pressed_keys.is_down(virtual_key):
+                    self.viewer_clipboard_paste_key = True
+                    self.viewer_clipboard(paste=True, paste_shift=bool(state & 0x1))
+                return "break"
         if virtual_key is not None and self._send_virtual_key_input(
             INPUT_KEY_DOWN,
             virtual_key,
         ):
-            self.viewer_pressed_keys.observe_down(virtual_key)
+            self.viewer_pressed_keys.observe_down(
+                virtual_key,
+                copy_shortcut=virtual_key in (0x43, 0x58) and is_clipboard_shortcut_state(state),
+            )
         return "break"
 
     def _viewer_key_release(self, event: tk.Event[Any]) -> str:
@@ -9946,13 +9953,12 @@ class RemoteDeskLinuxApp:
         if virtual_key == 0x56 and getattr(self, "viewer_clipboard_paste_key", False):
             self.viewer_clipboard_paste_key = False
             return "break"
-        if virtual_key is not None and self._send_virtual_key_input(
-            INPUT_KEY_UP,
-            virtual_key,
-        ):
-            self.viewer_pressed_keys.observe_up(virtual_key)
-            if virtual_key in (0x43, 0x58) and is_clipboard_shortcut_state(getattr(event, "state", 0)):
-                self.viewer_clipboard(read=True, after_copy=True)
+        # A key released after focus loss, pause or reconnect may already have
+        # been balanced, or may have belonged to a different session.
+        if virtual_key is None or not self.viewer_pressed_keys.is_down(virtual_key):
+            return "break"
+        if self._send_virtual_key_input(INPUT_KEY_UP, virtual_key) and self.viewer_pressed_keys.observe_up(virtual_key):
+            self.viewer_clipboard(read=True, after_copy=True)
         return "break"
 
     def _viewer_frame_focus_out(self, _event: tk.Event[Any]) -> None:

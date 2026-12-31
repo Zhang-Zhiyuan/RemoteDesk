@@ -12,6 +12,43 @@ public class AndroidViewerGesturesTest {
         g.centerCursor(); return g;
     }
     private long count(int kind) { return events.stream().filter(e->e[0]==kind).count(); }
+    @Test public void gradualPadMotionPreservesTheSameDistanceAsOneFastSwipe() {
+        AndroidViewerGestures g = gestures();
+        g.down(300, 500, 0);
+        g.up(316, 500, 20);
+        float expected = g.cursorX;
+        g.centerCursor();
+        g.down(300, 500, 100);
+        for (int x = 301; x <= 315; x++) g.move(x, 500);
+        g.up(316, 500, 120);
+        assertEquals(expected, g.cursorX, .001f);
+        assertEquals(0, count(RemoteDeskProtocol.INPUT_MOUSE_DOWN));
+    }
+    @Test public void repeatedStationarySampleAtZoomedEdgeDoesNotWalkTheDragAcrossTheScreen() {
+        AndroidViewerGestures g = gestures();
+        g.mode(false);
+        g.viewport.zoomAt(3, 500, 500);
+        g.down(400, 500, 0);
+        g.move(10, 500);
+        float x = g.cursorX;
+        for (int i = 0; i < 10; i++) g.move(10, 500);
+        g.up(10, 500, 200);
+        assertEquals(x, g.cursorX, .001f);
+        assertEquals(1, count(RemoteDeskProtocol.INPUT_MOUSE_UP));
+        assertEquals(2, count(RemoteDeskProtocol.INPUT_MOUSE_MOVE));
+    }
+    @Test public void directVerticalDragAlongZoomedEdgeKeepsItsHorizontalTarget() {
+        AndroidViewerGestures g = gestures();
+        g.mode(false);
+        g.viewport.zoomAt(3, 500, 500);
+        int[] target = g.viewport.point(10, 560, true);
+        g.down(10, 500, 0);
+        for (int y = 505; y <= 560; y += 5) g.move(10, y);
+        g.up(10, 560, 200);
+        assertEquals(target[0], g.cursorX, .001f);
+        assertEquals(target[1], g.cursorY, .001f);
+        assertEquals(0, g.viewport.panX, .001f);
+    }
     @Test public void quickTwoFingerSwipeOnPointerUpScrollsInsteadOfRightClicking() {
         AndroidViewerGestures g = gestures();
         g.down(300,500,0);

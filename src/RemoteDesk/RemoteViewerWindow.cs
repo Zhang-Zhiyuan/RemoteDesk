@@ -2340,6 +2340,7 @@ internal sealed partial class RemoteViewerWindow : Form
                 return;
             }
 
+            _client.InvalidateDropTarget();
             _captureTargetStatusConnectionGeneration =
                 update.ConnectionGeneration;
             _captureTargetId = update.Target.Id;
@@ -2430,6 +2431,7 @@ internal sealed partial class RemoteViewerWindow : Form
 
             _captureTargetStatusConnectionGeneration =
                 update.ConnectionGeneration;
+            _client.InvalidateDropTarget();
             _captureTargetHostGeneration = int.MinValue;
             _captureTargetId = update.Target.Id;
             Volatile.Write(
@@ -7371,6 +7373,7 @@ internal sealed partial class RemoteViewerWindow : Form
     private async Task DropFilesToRemoteAsync(IReadOnlyList<string> files, Point? remotePoint)
     {
         long fileGeneration = _client.InputConnectionGeneration;
+        long targetRevision = _client.DropTargetRevision;
         if (_dragFileTransferInProgress)
         {
             return;
@@ -7406,13 +7409,15 @@ internal sealed partial class RemoteViewerWindow : Form
                 return;
             }
 
-            pasteAtRemoteDropTarget &= _inputEnabled;
             OnUi(ShowTransferTasks);
-            if (_inputEnabled && remotePoint is { } point)
+            if (_inputEnabled && remotePoint is { } point && Volatile.Read(ref _captureTargetAvailable) != 0 &&
+                _client.IsDropTargetCurrent(targetRevision))
             {
-                await FocusRemoteDropTargetAsync(point, pasteAtRemoteDropTarget);
+                bool focused = await FocusRemoteDropTargetAsync(point, pasteAtRemoteDropTarget, fileGeneration, targetRevision);
                 EnsureFileTargetCurrent(fileGeneration);
+                pasteAtRemoteDropTarget &= focused && _client.IsDropTargetCurrent(targetRevision);
             }
+            else pasteAtRemoteDropTarget = false;
 
             OnUi(() => SetStatus(
                 pasteAtRemoteDropTarget
@@ -7422,7 +7427,7 @@ internal sealed partial class RemoteViewerWindow : Form
             RemoteFilePasteResult result;
             if (pasteAtRemoteDropTarget)
             {
-                RemoteFileDropPasteResult dropPasteResult = await _client.SendFilePastePlanToRemoteDropPasteAsync(preview.Plan, fileGeneration);
+                RemoteFileDropPasteResult dropPasteResult = await _client.SendFilePastePlanToRemoteDropPasteAsync(preview.Plan, fileGeneration, targetRevision);
                 result = dropPasteResult.TransferResult;
                 remoteTargetPasteRequested = dropPasteResult.RemotePasteRequested;
             }
@@ -7461,8 +7466,21 @@ internal sealed partial class RemoteViewerWindow : Form
         }
     }
 
-    private async Task FocusRemoteDropTargetAsync(Point point, bool clickToFocus)
+    private async Task<bool> FocusRemoteDropTargetAsync(Point point, bool clickToFocus, long generation, long targetRevision)
     {
+        if (clickToFocus)
+        {
+            // MouseDown already positions the pointer. Keep the click together
+            // and wait for the input writer before starting the paste batch.
+            if (_remoteInputOwnership.HasPendingReleases(generation) ||
+                !_client.TryQueueDropFocusClick(point, generation, targetRevision)) return false;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            try { await _client.FlushInputAsync(deadline.Token); }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { return false; }
+            await Task.Delay(RemoteDropFocusDelayMs);
+            return true;
+        }
+
         if (ShouldRefreshRemoteDropPoint(
             point,
             _lastMouseMovePoint,
@@ -7470,19 +7488,12 @@ internal sealed partial class RemoteViewerWindow : Form
             _lastMouseMoveAt,
             RemoteDropMouseMoveFreshMs))
         {
-            await _client.SendInputAsync(RemoteInputCommand.MouseMove(point.X, point.Y));
+            _client.TryQueueOwnedInput(RemoteInputCommand.MouseMove(point.X, point.Y), generation);
             _lastMouseMoveAt = Environment.TickCount64;
             _lastMouseMovePoint = point;
         }
 
-        if (!clickToFocus)
-        {
-            return;
-        }
-
-        await _client.SendInputAsync(RemoteInputCommand.MouseDown(RemoteMouseButton.Left, point.X, point.Y));
-        await _client.SendInputAsync(RemoteInputCommand.MouseUp(RemoteMouseButton.Left, point.X, point.Y));
-        await Task.Delay(RemoteDropFocusDelayMs);
+        return false;
     }
 
     private bool TryHandleClipboardPasteKey(RemoteInputKind kind, KeyEventArgs args)
@@ -7681,6 +7692,7 @@ internal sealed partial class RemoteViewerWindow : Form
     private async Task PasteClipboardFilesToRemoteAsync(IReadOnlyList<string> clipboardFiles)
     {
         long fileGeneration = _client.InputConnectionGeneration;
+        long targetRevision = _client.DropTargetRevision;
         if (!_filePasteEnabled)
         {
             OnUi(() => SetStatus("远程设备未声明文件接收能力，无法粘贴文件", MutedTextColor));
@@ -7690,7 +7702,8 @@ internal sealed partial class RemoteViewerWindow : Form
         try
         {
             EnsureFileTargetCurrent(fileGeneration);
-            bool pasteAtRemoteTarget = _fileDropPasteEnabled && !_isAndroidRemote && _inputEnabled;
+            bool pasteAtRemoteTarget = _fileDropPasteEnabled && !_isAndroidRemote && _inputEnabled &&
+                Volatile.Read(ref _captureTargetAvailable) != 0 && _client.IsDropTargetCurrent(targetRevision);
             OnUi(() => SetStatus("正在读取剪贴板文件信息...", MutedTextColor));
             FileTransferConfirmationPreview preview = await _client.PrepareFileTransferPreviewAsync(
                 clipboardFiles,
@@ -7709,7 +7722,7 @@ internal sealed partial class RemoteViewerWindow : Form
                 return;
             }
 
-            pasteAtRemoteTarget &= _inputEnabled;
+            pasteAtRemoteTarget &= _inputEnabled && _client.IsDropTargetCurrent(targetRevision);
             OnUi(ShowTransferTasks);
             OnUi(() => SetStatus(
                 pasteAtRemoteTarget
@@ -7720,7 +7733,7 @@ internal sealed partial class RemoteViewerWindow : Form
             RemoteFilePasteResult result;
             if (pasteAtRemoteTarget)
             {
-                RemoteFileDropPasteResult dropPasteResult = await _client.SendFilePastePlanToRemoteDropPasteAsync(preview.Plan, fileGeneration);
+                RemoteFileDropPasteResult dropPasteResult = await _client.SendFilePastePlanToRemoteDropPasteAsync(preview.Plan, fileGeneration, targetRevision);
                 result = dropPasteResult.TransferResult;
                 remoteTargetPasteRequested = dropPasteResult.RemotePasteRequested;
             }

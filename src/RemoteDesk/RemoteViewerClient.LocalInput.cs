@@ -7,6 +7,11 @@ internal sealed partial class RemoteViewerClient
     private readonly HashSet<RemoteViewerClient> _inputScreens;
     private int _localInputPaused;
     private long _localInputIntentRevision;
+    private long _dropTargetRevision;
+    internal long DropTargetRevision => Interlocked.Read(ref _dropTargetRevision);
+    internal void InvalidateDropTarget() => Interlocked.Increment(ref _dropTargetRevision);
+    internal bool IsDropTargetCurrent(long revision) =>
+        !IsLocalInputPaused && !ScreenSelectionPending && DropTargetRevision == revision;
     // Only commands admitted to the encrypted writer are held. Queue-only downs are
     // discarded on pause; an already encoded down gets a matching reliable up next.
     private readonly Dictionary<RemotePhysicalKey, RemoteInputCommand> _localHeldKeys = [];
@@ -37,6 +42,7 @@ internal sealed partial class RemoteViewerClient
         {
             Volatile.Write(ref _localInputPaused, paused ? 1 : 0);
             Interlocked.Increment(ref _localInputIntentRevision);
+            InvalidateDropTarget();
             if (paused)
             {
                 Volatile.Read(ref _idleH264Refresh)?.CancelInput();
@@ -87,6 +93,26 @@ internal sealed partial class RemoteViewerClient
 
     private bool IsLocalInputIntentCurrent(long revision) =>
         !IsLocalInputPaused && Interlocked.Read(ref _localInputIntentRevision) == revision;
+
+    internal bool TryQueueDropFocusClick(Point point, long expectedGeneration, long targetRevision)
+    {
+        CancellationTokenSource? owner = _cancellationTokenSource;
+        lock (_inputLock)
+        {
+            // Do not send a lone MouseUp (which also moves the pointer) if
+            // selection is pending or the queue cannot accept a full click.
+            if (_inputConnectionGeneration != expectedGeneration || !CanQueueInput(owner) ||
+                !IsDropTargetCurrent(targetRevision) ||
+                _inputQueue.Count > MaxQueuedInputs - 2 ||
+                !TryQueueInputLocked(RemoteInputCommand.MouseDown(RemoteMouseButton.Left, point.X, point.Y)))
+                return false;
+
+            // The same lock fences pause, screen selection and queue capacity.
+            TryQueueInputLocked(RemoteInputCommand.MouseUp(RemoteMouseButton.Left, point.X, point.Y));
+        }
+        ReleaseInputLoop();
+        return true;
+    }
 
     private bool AdmitInputToWire(RemoteInputCommand command, long generation,
         long intentRevision, long mouseRouteGeneration)

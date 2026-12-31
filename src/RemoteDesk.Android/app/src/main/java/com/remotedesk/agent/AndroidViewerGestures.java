@@ -46,21 +46,26 @@ final class AndroidViewerGestures {
     }
 
     void move(float x, float y) {
-        if (!active || multi || !singleAllowed) return;
+        if (!active || multi || !singleAllowed || (x == lastX && y == lastY)) return;
         boolean crossed = Math.hypot(x - downX, y - downY) > slop;
-        if (crossed && !moved && !trackpad && !lockedDrag) beginDrag();
+        boolean started = crossed && !moved && !dragging && !lockedDrag;
+        if (started && !trackpad) beginDrag();
         moved |= crossed;
         if (moved || dragging || lockedDrag) {
             if (trackpad) {
-                cursorX += (x - lastX) / viewport.scale();
-                cursorY += (y - lastY) / viewport.scale();
+                // Slop distinguishes taps from swipes. Once a swipe is known,
+                // include its initial samples regardless of the touch report rate.
+                cursorX += (x - (started ? downX : lastX)) / viewport.scale();
+                cursorY += (y - (started ? downY : lastY)) / viewport.scale();
             } else {
                 int[] point = viewport.point(x, y, false);
                 if (point != null) { cursorX = point[0]; cursorY = point[1]; }
             }
             cursorX = AndroidViewerViewport.clamp(cursorX, 0, viewport.frameWidth - 1);
             cursorY = AndroidViewerViewport.clamp(cursorY, 0, viewport.frameHeight - 1);
-            viewport.reveal(cursorX, cursorY);
+            // Only relative motion needs to chase the cursor. Moving the
+            // viewport under a direct touch changes its target on every sample.
+            if (trackpad) viewport.reveal(cursorX, cursorY);
             movePointer();
         }
         lastX = x; lastY = y;

@@ -55,6 +55,9 @@ internal sealed class ClipboardAutoSyncCoordinator(
             long epoch;
             lock (_gate)
             {
+                // Starting on a locked desktop can yield sequence zero. The first
+                // readable value is a baseline, not evidence of a new local copy.
+                if (_observedSequence == 0) _observedSequence = sequence;
                 observed = _observedSequence;
                 revision = _remoteRevision;
                 baseline = _baselined;
@@ -124,6 +127,11 @@ internal sealed class ClipboardAutoSyncCoordinator(
             lock (_gate)
             {
                 if (_epoch != epoch) return false;
+                // A remote file/image copy after the baseline also takes
+                // precedence over pre-session text on the first right click.
+                if (baseline && reply.ClipboardChanged && !reply.ClipboardHasText &&
+                    _localState == LocalState.Initial)
+                    _localState = LocalState.Synchronized;
                 _remoteRevision = remoteRevision;
                 _baselined = true;
             }

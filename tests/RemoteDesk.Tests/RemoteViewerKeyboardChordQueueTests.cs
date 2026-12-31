@@ -16,6 +16,23 @@ public sealed class RemoteViewerKeyboardChordQueueTests
     ];
 
     [Fact]
+    public void DropFocusClickCannotQueueOnlyAReleaseWhenThereIsNoRoomForAClick()
+    {
+        using var fixture = new MemoryClient();
+        long revision = fixture.Client.DropTargetRevision;
+        RemoteInputCommand[] prefix = fixture.Fill(RemoteViewerClient.MaxQueuedInputs - 1);
+        Assert.False(fixture.Client.TryQueueDropFocusClick(new(10, 20), fixture.Generation, revision));
+        Assert.Equal(prefix, fixture.Drain());
+        Assert.False(fixture.Client.TryQueueDropFocusClick(new(10, 20), fixture.Generation - 1, revision));
+        Assert.Empty(fixture.Drain());
+        Assert.Equal(0, fixture.Signal.CurrentCount);
+        fixture.Client.SetLocalInputPaused(true);
+        fixture.Client.SetLocalInputPaused(false);
+        Assert.False(fixture.Client.TryQueueDropFocusClick(new(10, 20), fixture.Generation, revision));
+        Assert.Empty(fixture.Drain());
+    }
+
+    [Fact]
     public async Task LegacyBatchDemonstratesPartialAdmissionAtNormalCapacityBoundary()
     {
         using var fixture = new MemoryClient();

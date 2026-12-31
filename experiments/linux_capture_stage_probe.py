@@ -92,7 +92,7 @@ def main():
             for threads in (() if args.focus_upload else (0, 1, 2, 4)):
                 stages.append((f"nv12-filter-{threads}", common + ["-filter_threads", str(threads),
                     "-vf", "format=nv12", "-f", "null", "-"], False))
-            product = list(host.build_h264_hardware_encoder_commands("ffmpeg",
+            product = list(host.build_h264_encoder_commands("ffmpeg",
                 os.environ["DISPLAY"], 3840, 2160, 3840, 2160, 60, {"h264_nvenc"})[0].command)
             # Bound output duration only; retain actual P4/VBR/GOP1 product flags.
             for threads in (() if args.focus_upload else (0, 1, 2, 4)):

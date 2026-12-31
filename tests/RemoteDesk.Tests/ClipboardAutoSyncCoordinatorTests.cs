@@ -148,6 +148,23 @@ public sealed class ClipboardAutoSyncCoordinatorTests
     }
 
     [Fact]
+    public async Task FirstContextMenuDoesNotOverwriteANewRemoteFileCopyWithPreexistingLocalText()
+    {
+        var fixture = new Fixture();
+        Assert.True(await fixture.Sync());
+        fixture.RemoteText = ""; // File or image copied after our initial snapshot.
+        Assert.True(await fixture.Sync());
+        Assert.True(await fixture.Sync(ensureLocalBeforeInput: true));
+        Assert.Empty(fixture.Sent);
+        Assert.Equal(0, fixture.LocalReads);
+        Assert.Empty(fixture.RemoteText);
+
+        fixture.CopyLocal("fresh text");
+        Assert.True(await fixture.Sync(ensureLocalBeforeInput: true));
+        Assert.Equal("fresh text", Assert.Single(fixture.Sent));
+    }
+
+    [Fact]
     public async Task ManualAppliedNotificationPreventsEchoAndInvalidatesLateAutomaticReply()
     {
         var fixture = new Fixture();
@@ -332,6 +349,23 @@ public sealed class ClipboardAutoSyncCoordinatorTests
         Assert.Empty(fixture.Sent);
         Assert.Empty(fixture.Requests);
         Assert.Empty(fixture.Applied);
+    }
+
+    [Fact]
+    public async Task FirstReadableSequenceAfterLockedStartupIsABaselineNotANewLocalCopy()
+    {
+        var fixture = new Fixture { Sequence = 0 };
+        Assert.False(await fixture.Sync());
+        fixture.Sequence = 11;
+        Assert.True(await fixture.Sync());
+        Assert.True(await fixture.Sync());
+        Assert.Empty(fixture.Sent);
+        Assert.Empty(fixture.Applied);
+        Assert.Equal(0, fixture.LocalReads);
+
+        fixture.CopyLocal("copied after unlock");
+        Assert.True(await fixture.Sync());
+        Assert.Equal("copied after unlock", Assert.Single(fixture.Sent));
     }
 
     [Fact]

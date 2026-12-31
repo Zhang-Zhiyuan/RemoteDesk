@@ -53,9 +53,17 @@ public final class ViewerFilePickerService extends Service {
         if (pickers > 0 && --pickers == 0 && active != null) active.stopSelfResult(active.lastStart);
     }
 
+    @SuppressWarnings("deprecation")
+    private static ResultReceiver readyReceiver(Intent intent) {
+        if (intent == null) return null;
+        if (Build.VERSION.SDK_INT >= 34) return intent.getParcelableExtra(READY, ResultReceiver.class);
+        android.os.Parcelable value = intent.getParcelableExtra(READY);
+        return value instanceof ResultReceiver ? (ResultReceiver) value : null;
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         lastStart = startId;
-        ResultReceiver ready = intent == null ? null : intent.getParcelableExtra(READY);
+        ResultReceiver ready = readyReceiver(intent);
         try {
             getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel(CHANNEL, "选择要发送的文件", NotificationManager.IMPORTANCE_LOW));

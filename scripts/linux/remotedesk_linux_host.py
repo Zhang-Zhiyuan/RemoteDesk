@@ -353,6 +353,8 @@ H264_HARDWARE_ENCODERS = (
     ("h264_vaapi", "VA-API"),
     ("h264_v4l2m2m", "V4L2 M2M"),
 )
+H264_FFMPEG_ENCODERS = (*H264_HARDWARE_ENCODERS, ("libx264", "x264 (CPU)"))
+MAX_SOFTWARE_H264_FPS = 30.0
 DEFAULT_HOST_FPS = 60.0
 MAX_HOST_FPS = 60.0
 MAX_JPEG_FALLBACK_FPS = 30.0
@@ -2077,7 +2079,7 @@ def detect_ffmpeg_h264_encoders(ffmpeg_path: str) -> set[str] | None:
         return None
     if result.returncode != 0:
         return None
-    known = {encoder_name for encoder_name, _display_name in H264_HARDWARE_ENCODERS}
+    known = {encoder_name for encoder_name, _display_name in H264_FFMPEG_ENCODERS}
     available: set[str] = set()
     for line in result.stdout.splitlines():
         fields = line.split()
@@ -2278,7 +2280,11 @@ class AdaptiveH264ResolutionController:
         return True
 
 
-def build_h264_hardware_encoder_commands(
+def encoder_fps(requested: float, encoder: str | None) -> float:
+    return min(requested, MAX_SOFTWARE_H264_FPS) if encoder == "libx264" else requested
+
+
+def build_h264_encoder_commands(
     ffmpeg_path: str,
     display: str,
     source_width: int,
@@ -2294,16 +2300,6 @@ def build_h264_hardware_encoder_commands(
     output_width = max(2, int(output_width)) & ~1
     output_height = max(2, int(output_height)) & ~1
     fps = normalize_host_fps(fps)
-    bit_rate = calculate_h264_bitrate(
-        output_width,
-        output_height,
-        fps,
-        max_bitrate_bps,
-    )
-    # Desktop IDR frames need substantially more room than motion-video frame
-    # averages. Four frame budgets keep small text readable after a static
-    # pause without changing the capped average bitrate or adding B-frames.
-    vbv_size = max(256_000, int((bit_rate / max(1.0, fps)) * 4))
     common_input = [
         "-hide_banner",
         "-loglevel",
@@ -2322,12 +2318,6 @@ def build_h264_hardware_encoder_commands(
         "1",
         "-video_size",
         f"{source_width}x{source_height}",
-        "-framerate",
-        f"{fps:g}",
-        "-thread_queue_size",
-        "1",
-        "-i",
-        display,
     ]
     common_output = [
         "-an",
@@ -2337,12 +2327,6 @@ def build_h264_hardware_encoder_commands(
         "1",
         "-bf",
         "0",
-        "-b:v",
-        str(bit_rate),
-        "-maxrate",
-        str(bit_rate),
-        "-bufsize",
-        str(vbv_size),
         "-bsf:v",
         "h264_metadata=aud=insert",
         "-f",
@@ -2410,19 +2394,35 @@ def build_h264_hardware_encoder_commands(
             f"{scale_filter}format=yuv420p",
             [],
         ),
+        # Some drivers enumerate successfully but fail to produce the first
+        # access unit, notably when a new viewer takes over an active session.
+        # Bound CPU use and retain the independently decodable frame contract.
+        "libx264": (
+            ["-filter_threads", "2"],
+            f"{scale_filter}format=yuv420p",
+            ["-preset", "ultrafast", "-tune", "zerolatency", "-threads:v", "4", "-crf", "17"],
+        ),
     }
 
     commands: list[H264EncoderCommand] = []
-    for encoder_name, display_name in H264_HARDWARE_ENCODERS:
+    for encoder_name, display_name in H264_FFMPEG_ENCODERS:
         if available_encoders is not None and encoder_name not in available_encoders:
             continue
         device_options, video_filter, private_options = encoder_options[encoder_name]
+        rate = encoder_fps(fps, encoder_name)
+        bit_rate = calculate_h264_bitrate(output_width, output_height, rate, max_bitrate_bps)
+        # Reserve four frame budgets for text-heavy desktop IDRs. For x264,
+        # use capped CRF so simple frames need not fill a fixed bitrate.
+        vbv_size = max(256_000, int((bit_rate / max(1.0, rate)) * 4))
         command = (
             [ffmpeg_path]
             + device_options
             + common_input
+            + ["-framerate", f"{rate:g}", "-thread_queue_size", "1", "-i", display]
             + ["-vf", video_filter, "-c:v", encoder_name]
             + private_options
+            + ([] if encoder_name == "libx264" else ["-b:v", str(bit_rate)])
+            + ["-maxrate", str(bit_rate), "-bufsize", str(vbv_size)]
             + common_output
         )
         commands.append(H264EncoderCommand(encoder_name, display_name, tuple(command)))
@@ -2665,7 +2665,7 @@ class ContinuousHardwareH264Capture:
         self._terminate_process(process)
         log(
             f"{encoder_name} H.264 output stalled for more than "
-            f"{self.stall_timeout_seconds:g}s; trying next hardware encoder."
+            f"{self.stall_timeout_seconds:g}s; trying next encoder."
         )
         return True
 
@@ -2771,7 +2771,7 @@ class ContinuousHardwareH264Capture:
                 self.ffmpeg_backends = ffmpeg_h264_backends(ffmpeg_path) if ffmpeg_path else []
             commands = []
             for executable, available, legacy_nvenc in self.ffmpeg_backends:
-                commands.extend(build_h264_hardware_encoder_commands(
+                commands.extend(build_h264_encoder_commands(
                     executable, display, source_width, source_height, self.width, self.height,
                     self.fps, available, max_bitrate_bps=self.max_bitrate_bps, legacy_nvenc=legacy_nvenc))
             if not self.jetson_gstreamer_probed:
@@ -2783,7 +2783,7 @@ class ContinuousHardwareH264Capture:
                 if jetson is not None:
                     commands.insert(0, jetson)
             if not commands:
-                self._mark_exhausted("no supported FFmpeg/Jetson hardware H.264 encoder")
+                self._mark_exhausted("no supported FFmpeg/Jetson H.264 encoder")
                 return
 
             restart_requested = False
@@ -2860,14 +2860,14 @@ class ContinuousHardwareH264Capture:
                         reader_thread.join(timeout=0.5)
                     if restart_requested:
                         break
-                    log(f"{candidate.display_name} H.264 first-AU probe failed; trying next hardware encoder.")
+                    log(f"{candidate.display_name} H.264 first-AU probe failed.")
                     continue
 
                 log(
-                    "hardware H.264 capture enabled: "
+                    "H.264 capture enabled: "
                     f"encoder={candidate.display_name} ({candidate.encoder_name}); "
                     f"display={display}; source={source_width}x{source_height}; "
-                    f"output={self.width}x{self.height}; fps={self.fps:g}; "
+                    f"output={self.width}x{self.height}; fps={encoder_fps(self.fps, candidate.encoder_name):g}; "
                     f"bitrate-cap={self.max_bitrate_bps / 1_000_000:g}Mbps; all-IDR"
                 )
                 with self.condition:
@@ -2893,11 +2893,11 @@ class ContinuousHardwareH264Capture:
                     return
                 if restart_requested:
                     break
-                log(f"{candidate.display_name} H.264 encoder stopped; trying next hardware encoder.")
+                log(f"{candidate.display_name} H.264 encoder stopped; trying next encoder.")
 
             if restart_requested:
                 continue
-            self._mark_exhausted("all advertised hardware encoders failed their first-AU probe")
+            self._mark_exhausted("all H.264 encoders failed or stopped")
             return
 
     def _reader_loop(
@@ -2970,7 +2970,7 @@ class ContinuousHardwareH264Capture:
             should_log = not self.unavailable_logged
             self.unavailable_logged = True
         if should_log:
-            log(f"hardware H.264 capture unavailable: {reason}; using JPEG fallback when supported.")
+            log(f"H.264 capture unavailable: {reason}; using JPEG fallback when supported.")
 
     @staticmethod
     def _terminate_process(process: subprocess.Popen[bytes] | None) -> None:
@@ -3584,7 +3584,7 @@ class LinuxHostSession:
         with self.video_lock:
             h264_stream_active = self.h264_stream_active
         active_fps = (
-            self.hardware_h264_capture.fps
+            encoder_fps(self.hardware_h264_capture.fps, self.hardware_h264_capture.selected_encoder_name)
             if h264_stream_active
             else self.continuous_capture.fps
         )
@@ -3818,10 +3818,11 @@ class LinuxHostSession:
                 adaptive = getattr(self, "h264_resolution", None)
                 if adaptive is not None and isinstance(write_seconds, (int, float)):
                     if adaptive.record_frame(len(h264_frame.encoded), write_seconds,
-                                             self.hardware_h264_capture.fps, delivery_window):
+                                             encoder_fps(self.hardware_h264_capture.fps, h264_frame.encoder_name),
+                                             delivery_window):
                         width, height = adaptive.output_size
                         self.hardware_h264_capture.update_output_size(width, height)
-                        log(f"H.264 bandwidth profile: {width}x{height}; hardware encoding, "
+                        log(f"H.264 bandwidth profile: {width}x{height}; encoder={h264_frame.encoder_name}, "
                             "display mode unchanged")
                 return True
 
@@ -3837,7 +3838,7 @@ class LinuxHostSession:
                 self.h264_stream_active = False
 
         if viewer_info_received and not viewer_codecs & VIDEO_CODEC_JPEG:
-            message = ("Linux host could not start any hardware H.264 encoder, "
+            message = ("Linux host could not start any H.264 encoder, "
                        "and the viewer did not advertise JPEG fallback."
                        if viewer_codecs & VIDEO_CODEC_H264_ANNEX_B else
                        "Linux host and viewer have no mutually supported video codec.")

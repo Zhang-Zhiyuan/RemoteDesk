@@ -62,7 +62,6 @@ public final class RemoteDeskViewerActivity extends Activity {
 
     private static final int CONNECT_TIMEOUT_MILLIS = 8000;
     private static final int AUTHENTICATION_TIMEOUT_MILLIS = 10_000;
-    private static final int RELIABLE_INPUT_UDP_RESUME_DELAY_MILLIS = 25;
 
     private final ExecutorService connectionExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService ownerTeardownExecutor =
@@ -251,10 +250,7 @@ public final class RemoteDeskViewerActivity extends Activity {
             ViewerConnectionOwner owner = gestureOwner;
             if (owner == null || !AndroidViewerGestures.maySend(kind,
                 isCurrentConnectionOwner(owner) && canSendRemoteInput(owner), owner.displayGeometryReady)) return;
-            long now = SystemClock.elapsedRealtime();
-            if (kind == RemoteDeskProtocol.INPUT_MOUSE_MOVE &&
-                !AndroidTouchInputPolicy.shouldSendMove(owner.lastMoveSentAt, now)) return;
-            owner.lastMoveSentAt = now;
+            if (!owner.moveThrottle.accept(kind, owner.inputCapabilityGeneration.get(), SystemClock.elapsedRealtime())) return;
             sendInput(owner, kind, button, x, y, data);
         }, getResources().getDisplayMetrics().density);
         boolean trackpad = getPreferences(MODE_PRIVATE).getBoolean("viewer.trackpad", true);
@@ -369,13 +365,13 @@ public final class RemoteDeskViewerActivity extends Activity {
         ViewerConnectionOwner owner = connectionOwner;
         if (owner != null) synchronized (owner.inputRoutingLock) {
             localInputPaused = paused;
-            owner.inputCapabilityGeneration.incrementAndGet();
+            // This UI action already resets the gesture below. An unchanged
+            // DeviceInfo refresh after resuming must not cancel a new drag.
+            owner.uiInputCapabilityGeneration = owner.inputCapabilityGeneration.incrementAndGet();
             owner.mouseRouteGeneration.incrementAndGet();
             if (paused) owner.inputQueue.releaseAll(Math.round(gestures.cursorX), Math.round(gestures.cursorY));
             else owner.inputQueue.discardAll();
-            owner.pendingReliablePointerInputs.set(0);
-            owner.reliablePointerGateUntilMillis.set(0L);
-            owner.remoteGestureActive = false;
+            owner.pointerGate.reset();
             owner.udpMouseRouteObserved = false;
             discardPendingUdpMouseMove(owner);
         }
@@ -398,6 +394,7 @@ public final class RemoteDeskViewerActivity extends Activity {
 
     private void releaseViewerGesture() {
         if (viewerFrame != null) viewerFrame.removeCallbacks(longPressGesture);
+        if (gestureOwner != null) gestureOwner.moveThrottle.cancel();
         if (gestures != null) gestures.cancel();
         refreshInteraction();
     }
@@ -1904,10 +1901,8 @@ public final class RemoteDeskViewerActivity extends Activity {
                         currentInputControl));
                 owner.mouseRouteGeneration.incrementAndGet();
                 owner.inputQueue.discardAll();
-                owner.pendingReliablePointerInputs.set(0);
-                owner.reliablePointerGateUntilMillis.set(0L);
+                owner.pointerGate.reset();
                 owner.udpMouseRouteObserved = false;
-                owner.remoteGestureActive = false;
                 discardPendingUdpMouseMove(owner);
             }
             return currentInputControl;
@@ -1929,10 +1924,12 @@ public final class RemoteDeskViewerActivity extends Activity {
         }
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            if (owner != null) owner.moveThrottle.cancel();
             gestures.down(event.getX(), event.getY(), event.getEventTime());
             viewerFrame.postDelayed(longPressGesture, android.view.ViewConfiguration.getLongPressTimeout());
         } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
             viewerFrame.removeCallbacks(longPressGesture);
+            if (owner != null) owner.moveThrottle.cancel();
             if (event.getPointerCount() == 2) gestures.secondDown(centerX(event), centerY(event), span(event));
             else gestures.cancel();
         } else if (action == MotionEvent.ACTION_MOVE) {
@@ -1954,6 +1951,9 @@ public final class RemoteDeskViewerActivity extends Activity {
         } else if (action == MotionEvent.ACTION_UP) {
             viewerFrame.removeCallbacks(longPressGesture);
             gestures.up(event.getX(), event.getY(), event.getEventTime());
+            if (inputReady(owner) && owner.moveThrottle.finish(owner.inputCapabilityGeneration.get(), SystemClock.elapsedRealtime()))
+                sendInput(owner, RemoteDeskProtocol.INPUT_MOUSE_MOVE, RemoteDeskProtocol.MOUSE_NONE,
+                    Math.round(gestures.cursorX), Math.round(gestures.cursorY), 0);
             view.performClick();
         } else if (action == MotionEvent.ACTION_CANCEL) {
             releaseViewerGesture();
@@ -1994,8 +1994,7 @@ public final class RemoteDeskViewerActivity extends Activity {
                 routeGeneration,
                 capabilityGeneration);
             if (kind == RemoteDeskProtocol.INPUT_MOUSE_MOVE &&
-                owner.pendingReliablePointerInputs.get() == 0 &&
-                SystemClock.elapsedRealtime() >= owner.reliablePointerGateUntilMillis.get() &&
+                owner.pointerGate.allowUdp(SystemClock.elapsedRealtime()) &&
                 offerUdpMouseMove(owner, command)) {
                 if (!owner.udpMouseRouteObserved) {
                     owner.udpMouseRouteObserved = true;
@@ -2023,13 +2022,10 @@ public final class RemoteDeskViewerActivity extends Activity {
                 return;
             }
 
-            owner.pendingReliablePointerInputs.incrementAndGet();
             owner.mouseRouteGeneration.incrementAndGet();
             discardPendingUdpMouseMove(owner);
-            if (!owner.inputQueue.offer(command)) {
-                owner.pendingReliablePointerInputs.decrementAndGet();
-                if (kind == RemoteDeskProtocol.INPUT_MOUSE_UP) closeConnectionOwner(owner);
-            }
+            if (owner.inputQueue.offer(command)) owner.pointerGate.queued();
+            else if (kind == RemoteDeskProtocol.INPUT_MOUSE_UP) closeConnectionOwner(owner);
         }
     }
 
@@ -2085,12 +2081,9 @@ public final class RemoteDeskViewerActivity extends Activity {
                     owner.pressedInput.sent(command);
                 }
                 if (isReliablePointerInput(command.kind)) {
-                    int remaining = owner.pendingReliablePointerInputs.decrementAndGet();
-                    if (remaining <= 0) {
-                        owner.pendingReliablePointerInputs.set(0);
-                        owner.reliablePointerGateUntilMillis.set(
-                            SystemClock.elapsedRealtime() +
-                                RELIABLE_INPUT_UDP_RESUME_DELAY_MILLIS);
+                    synchronized (owner.inputRoutingLock) {
+                        owner.pointerGate.sent(command.inputCapabilityGeneration,
+                            owner.inputCapabilityGeneration.get(), SystemClock.elapsedRealtime());
                     }
                 }
             } catch (Exception ex) {
@@ -2874,8 +2867,6 @@ public final class RemoteDeskViewerActivity extends Activity {
                 chrome.phoneNavigation("");
                 updateInputControls(null);
                 chrome.screenSelection(false);
-                owner.remoteGestureActive = false;
-                owner.lastMoveSentAt = 0L;
                 owner.displayGeometryReady = false;
                 clearDisplayedFrame();
                 if (healthView != null) {
@@ -3198,8 +3189,8 @@ public final class RemoteDeskViewerActivity extends Activity {
         final AtomicLong lastPingNanos;
         final AtomicLong mouseRouteGeneration = new AtomicLong();
         final AtomicLong inputCapabilityGeneration = new AtomicLong();
-        final AtomicInteger pendingReliablePointerInputs = new AtomicInteger();
-        final AtomicLong reliablePointerGateUntilMillis = new AtomicLong();
+        final AndroidTouchInputPolicy.ReliablePointerGate pointerGate = new AndroidTouchInputPolicy.ReliablePointerGate();
+        final AndroidTouchInputPolicy.MoveThrottle moveThrottle = new AndroidTouchInputPolicy.MoveThrottle();
         final AtomicInteger lastAdvertisedViewerCapabilities = new AtomicInteger();
         final AtomicInteger remoteCapabilities = new AtomicInteger();
         final AtomicBoolean h264FirstFramePresented = new AtomicBoolean();
@@ -3226,9 +3217,7 @@ public final class RemoteDeskViewerActivity extends Activity {
         volatile AndroidH264DecoderDiagnostics.DecoderCandidate activeH264Candidate;
         volatile Thread teardownThread;
         boolean udpMouseRouteObserved;
-        volatile boolean remoteGestureActive;
         volatile boolean displayGeometryReady;
-        long lastMoveSentAt;
         long uiInputCapabilityGeneration = -1L; // UI thread only, per connection
 
         ViewerConnectionOwner(

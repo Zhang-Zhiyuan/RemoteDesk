@@ -2141,22 +2141,23 @@ internal sealed partial class RemoteViewerClient : IDisposable
         return await SendFilePastePlanToRemoteDropPasteAsync(plan);
     }
 
-    public async Task<RemoteFileDropPasteResult> SendFilePastePlanToRemoteDropPasteAsync(RemoteFilePastePlan plan, long? expectedGeneration = null)
+    public async Task<RemoteFileDropPasteResult> SendFilePastePlanToRemoteDropPasteAsync(RemoteFilePastePlan plan,
+        long? expectedGeneration = null, long? expectedDropTargetRevision = null)
     {
         ArgumentNullException.ThrowIfNull(plan);
         long generation = expectedGeneration ?? InputConnectionGeneration;
-        long inputIntentRevision = Interlocked.Read(ref _localInputIntentRevision);
+        long targetRevision = expectedDropTargetRevision ?? DropTargetRevision;
         return await RunOutgoingFileTransferTaskAsync(plan, generation, async (task, ownerConnection) =>
         {
         bool batchStarted = false;
         bool batchClosed = false;
         try
         {
-            if (plan.Files.Count > 0 && IsLocalInputIntentCurrent(inputIntentRevision))
+            if (plan.Files.Count > 0 && IsDropTargetCurrent(targetRevision))
             {
                 batchStarted = await SendControlAsync(
                         RemoteMessageCodec.EncodeFileDropPasteBegin(),
-                        ownerConnection, expectedInputRevision: inputIntentRevision,
+                        ownerConnection, expectedDropTargetRevision: targetRevision,
                         operationCancellation: task.OperationToken);
                 if (!batchStarted && !IsCurrentConnection(ownerConnection))
                 {
@@ -2170,11 +2171,11 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 ownerConnection, task);
             bool remotePasteRequested = false;
             if (batchStarted && result.SentFiles > 0 && !task.Cancellation.IsCancellationRequested &&
-                IsLocalInputIntentCurrent(inputIntentRevision))
+                IsDropTargetCurrent(targetRevision))
             {
                 remotePasteRequested = await SendControlAsync(
                     RemoteMessageCodec.EncodeFileDropPasteCommit(),
-                    ownerConnection, expectedInputRevision: inputIntentRevision,
+                    ownerConnection, expectedDropTargetRevision: targetRevision,
                     operationCancellation: task.OperationToken);
                 batchClosed = remotePasteRequested;
                 if (!remotePasteRequested)
@@ -2622,7 +2623,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
         long? expectedInputRevision = null,
         CancellationToken operationCancellation = default,
         PendingScreen? screenSelection = null,
-        Protocol.PayloadFinalizer? finalizePayload = null)
+        Protocol.PayloadFinalizer? finalizePayload = null,
+        long? expectedDropTargetRevision = null)
     {
         TcpClient? tcpClient = _tcpClient;
         NetworkStream? stream = _stream;
@@ -2644,9 +2646,11 @@ internal sealed partial class RemoteViewerClient : IDisposable
         {
             bool admitted = true;
             await Protocol.WriteMessageAsync(stream, messageType, payload, session, _writeLock, cancellationTokenSource.Token,
-                expectedInputRevision.HasValue || operationCancellation.CanBeCanceled || screenSelection is not null
+                expectedInputRevision.HasValue || expectedDropTargetRevision.HasValue ||
+                operationCancellation.CanBeCanceled || screenSelection is not null
                     ? () => admitted = !operationCancellation.IsCancellationRequested &&
                         (expectedInputRevision is not { } revision || IsLocalInputIntentCurrent(revision)) &&
+                        (expectedDropTargetRevision is not { } targetRevision || IsDropTargetCurrent(targetRevision)) &&
                         IsCurrentConnection(expectedConnection) &&
                         (screenSelection is null || AdmitScreenSelection(screenSelection))
                     : null,
@@ -2696,6 +2700,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
         {
             if (!ReferenceEquals(_cancellationTokenSource, cancellationTokenSource)) return;
             Volatile.Write(ref _pendingScreen, selection);
+            InvalidateDropTarget();
             Volatile.Read(ref _lowLatencyVideoTransport)?.DiscardPendingMouseMove();
         }
         bool sent = false;
