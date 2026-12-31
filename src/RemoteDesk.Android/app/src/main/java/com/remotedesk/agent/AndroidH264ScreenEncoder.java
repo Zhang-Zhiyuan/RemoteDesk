@@ -9,6 +9,7 @@ import android.view.Surface;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -55,6 +56,7 @@ final class AndroidH264ScreenEncoder implements AutoCloseable {
     private int currentFps;
     private long supersededOutputFrames;
     private boolean selectedHardwareAccelerated;
+    private final RecoveryGate recoveryGate = new RecoveryGate();
 
     AndroidH264ScreenEncoder(AndroidScreenCaptureSession captureSession) {
         this(captureSession, Collections.emptySet());
@@ -94,7 +96,10 @@ final class AndroidH264ScreenEncoder implements AutoCloseable {
 
         boolean hardwareCandidateAttempted = false;
         boolean compatibilityFallbackLogged = false;
-        for (AndroidVideoCodecDiagnostics.EncoderCandidate candidate : candidates) {
+        // Prefer every candidate at full size before allowing a smaller stream.
+        var attempts = new ArrayList<>(candidates);
+        for (int attempt = 0; attempt < attempts.size(); attempt++) {
+            AndroidVideoCodecDiagnostics.EncoderCandidate candidate = attempts.get(attempt);
             if (excludedCodecNames.contains(candidate.codecName)) {
                 AndroidSessionLog.info(
                     "Skipping H.264 encoder rejected earlier in this viewer session: " +
@@ -131,7 +136,15 @@ final class AndroidH264ScreenEncoder implements AutoCloseable {
                         width + "x" + height + "@" + candidateFps +
                         "; trying 30 fps: " + candidate.codecName + ".");
                     candidateFps = 30;
+                } else if (attempt >= candidates.size() &&
+                    captureSession.fitCompatibleEncoderSize(candidate, Math.min(30, candidateFps))) {
+                    width = captureSession.getStreamWidth();
+                    height = captureSession.getStreamHeight();
+                    candidateFps = Math.min(30, candidateFps);
+                    AndroidSessionLog.info("H.264 compatible stream: " + candidate.codecName +
+                        ", " + width + "x" + height + "@" + candidateFps + ".");
                 } else {
+                    if (attempt < candidates.size()) attempts.add(candidate);
                     AndroidSessionLog.info(
                         "Skipping H.264 encoder with unsupported size/rate: " +
                         candidate.codecName + ", " + width + "x" + height +
@@ -466,11 +479,13 @@ final class AndroidH264ScreenEncoder implements AutoCloseable {
                     prependConfig);
 
 
-                if (I_FRAME_INTERVAL_SECONDS == 0 &&
-                    !AndroidH264DecoderPolicy.isRecoveryAccessUnit(flags)) {
-                    throw new IllegalStateException(
-                        "H.264 encoder ignored the GOP1 recovery contract.");
+                boolean wasExplicit = recoveryGate.needsSync();
+                boolean usable = recoveryGate.accept(flags);
+                if (recoveryGate.needsSync()) {
+                    if (!wasExplicit) AndroidSessionLog.info("H.264 encoder requires explicit sync requests.");
+                    requestKeyFrame();
                 }
+                if (!usable) continue;
 
                 if (latestFrame != null) {
                     supersededOutputFrames++;
@@ -505,6 +520,29 @@ final class AndroidH264ScreenEncoder implements AutoCloseable {
 
         long remainingUs = Math.max(1L, (remainingNanos + 999L) / 1_000L);
         return Math.min(OUTPUT_DEQUEUE_SLICE_US, remainingUs);
+    }
+
+    // Some Surface encoders ignore interval=0 but honor an explicit sync
+    // request for the next frame. Never publish a dependent frame, and give
+    // the next codec a chance if this one ignores sync requests too.
+    static final class RecoveryGate {
+        private int missing;
+        private boolean explicit;
+
+        boolean accept(int flags) {
+            if (AndroidH264DecoderPolicy.isRecoveryAccessUnit(flags)) {
+                missing = 0;
+                return true;
+            }
+            explicit = true;
+            if (++missing > 30)
+                throw new IllegalStateException("H.264 encoder ignored repeated sync requests.");
+            return false;
+        }
+
+        boolean needsSync() { return explicit; }
+
+        void reset() { missing = 0; explicit = false; }
     }
 
     void requestKeyFrame() {
@@ -605,6 +643,7 @@ final class AndroidH264ScreenEncoder implements AutoCloseable {
         supersededOutputFrames = 0;
         selectedCodecName = null;
         selectedHardwareAccelerated = false;
+        recoveryGate.reset();
         lastPresentationTimeUs = Long.MIN_VALUE;
         pendingFirstFrame = null;
     }

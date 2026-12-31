@@ -1602,7 +1602,7 @@ Priority: optional
 Architecture: $architecture
 Maintainer: RemoteDesk <noreply@example.invalid>
 Depends: libc6 (>= 2.38), libexpat1, libffi8, libgcc-s1, libssl3t64 | libssl3, libx11-6, libxtst6, python3-tk, python3-pil, python3-cryptography, imagemagick, ffmpeg, xdotool, zlib1g
-Recommends: xclip | xsel, wl-clipboard, xvfb, openbox, x11vnc, wmctrl, dbus-x11, mpv, pkexec, zenity
+Recommends: xclip | xsel, wl-clipboard, tkdnd, xvfb, openbox, x11vnc, wmctrl, dbus-x11, mpv, pkexec, zenity
 Description: RemoteDesk self-contained Linux host and viewer
  RemoteDesk Linux app speaks the encrypted RemoteDesk protocol for LAN testing.
  It bundles a private Python runtime, a graphical launcher, and Python dependencies for offline install.

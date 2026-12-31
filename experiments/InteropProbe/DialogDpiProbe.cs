@@ -21,7 +21,8 @@ internal static class DialogDpiProbe
             ("file-tasks", () => new FileTransferTasksWindow(() => [task], (_, _) => Task.FromResult(false))),
             ("file-received", () => new FileTransferTasksWindow(() => [task with {
                 Direction = RemoteFileTransferDirection.Download, State = RemoteFileTransferTaskState.Completed,
-                CanCancel = false, LocalFiles = [items[0].DestinationPath!] }], (_, _) => Task.FromResult(false))),
+                DisplayName = "取回项目文档", CompletedItems = 1, Status = "文件已保存。",
+                CanCancel = false, LocalFiles = [new(items[0].DestinationPath!, 1, 1, 1024, 1)] }], (_, _) => Task.FromResult(false))),
             ("relay-login", () => new RelaySetupDialog(new RelaySettings { ServerAddress = "relay.example.invalid" }, true)),
             ("relay-deploy", () => new RelaySetupDialog(new RelaySettings { ServerAddress = "relay.example.invalid" }))
         ];

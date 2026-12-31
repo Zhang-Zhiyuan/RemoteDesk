@@ -33,20 +33,42 @@ public sealed class SessionToolsUiTests
             var task = Snapshot() with
             {
                 Direction = RemoteFileTransferDirection.Download, State = RemoteFileTransferTaskState.Completed,
-                CanCancel = false, Destination = files[0], LocalFiles = Array.AsReadOnly(files)
+                CanCancel = false, Destination = files[0], LocalFiles = ReceivedFileStamp.Capture(files)
             };
             using var panel = Panel(() => [task]);
             panel.RefreshTasks();
             Assert.Contains("Ctrl+C", panel.DetailsForTests.Text);
+            Assert.Contains("双击定位", panel.DetailsForTests.Text);
             Assert.Equal(files, FileTransferTasksWindow.ReceivedFiles(task));
+            bool located = false;
+            ReceivedFileSelection.Show(files, (folder, children) =>
+            {
+                Assert.NotEqual(0, folder);
+                Assert.Equal(files.Length, children.Length);
+                Assert.All(children, child => Assert.NotEqual(0, child));
+                located = true;
+            });
+            Assert.True(located);
+            Assert.Throws<IOException>(() => ReceivedFileSelection.Show([files[0], "relative.txt"]));
             Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task with { LocalFiles = [] }));
             Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task with { Direction = RemoteFileTransferDirection.Upload }));
             foreach (var state in Enum.GetValues<RemoteFileTransferTaskState>().Where(s => s != RemoteFileTransferTaskState.Completed))
                 Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task with { State = state }));
-            File.Delete(files[1]);
+            var savedTime = File.GetLastWriteTimeUtc(files[1]);
+            File.Move(files[1], files[1] + ".old");
             Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task));
+            File.WriteAllText(files[1], "sample");
+            File.SetLastWriteTimeUtc(files[1], savedTime);
+            Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task)); // same name, size and timestamp
+            File.Move(files[1] + ".old", files[1], overwrite: true);
+            Assert.Equal(files, FileTransferTasksWindow.ReceivedFiles(task));
+            File.AppendAllText(files[1], "edited");
+            Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task));
+            File.Delete(files[1]);
             Directory.CreateDirectory(files[1]);
             Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task));
+            Assert.Empty(ReceivedFileStamp.Capture(files));
+            Assert.Empty(ReceivedFileStamp.Capture(["relative.txt"]));
         }
         finally { root.Delete(recursive: true); }
     });

@@ -2224,14 +2224,16 @@ internal sealed partial class RemoteViewerClient : IDisposable
         int archivedDirectories = 0;
         string? failureMessage = null;
         var results = new List<RemoteFileItemResult>();
-        foreach (RemoteFilePasteItem item in plan.TransferItems)
+        var items = plan.TransferItems;
+        foreach (RemoteFilePasteItem item in items)
         {
+            if (task?.Cancellation.IsCancellationRequested == true) break;
             try
             {
                 if (!IsCurrentConnection(ownerConnection)) throw new IOException("连接已断开或切换，未开始此项传输。");
                 var (archivedDirectory, savedMessage, saveConfirmed) = await SendTransferItemToRemoteCoreAsync(
                     item,
-                    ownerConnection, task);
+                    ownerConnection, task, moreItemsPending: results.Count + 1 < items.Count);
                 results.Add(new(RemoteFileTransfer.GetTransferDisplayName(item.Path), true, savedMessage, saveConfirmed));
                 sentFiles++;
                 UpdateFileTransferTask(task, value => value with
@@ -2256,17 +2258,16 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 failureMessage ??= $"{fileName}：{details}";
                 FileTransferStatusReceived?.Invoke(
                     false,
-                    $"{failurePrefix}：{(string.IsNullOrWhiteSpace(fileName) ? item.Path : fileName)} - {ex.Message}");
-                if (task?.Cancellation.IsCancellationRequested == true)
-                {
-                    foreach (RemoteFilePasteItem remaining in plan.TransferItems.Skip(results.Count))
-                    {
-                        failedFiles++;
-                        results.Add(new(RemoteFileTransfer.GetTransferDisplayName(remaining.Path), false, "已取消，未开始发送。"));
-                    }
-                    break;
-                }
+                    $"{failurePrefix}：{(string.IsNullOrWhiteSpace(fileName) ? item.Path : fileName)} - {details}");
             }
+        }
+
+        // A cancellation between two receipts must not label a file that was
+        // never started as possibly saved by the receiver.
+        foreach (RemoteFilePasteItem remaining in items.Skip(results.Count))
+        {
+            failedFiles++;
+            results.Add(new(RemoteFileTransfer.GetTransferDisplayName(remaining.Path), false, "已取消，未开始发送。"));
         }
 
         return new RemoteFilePasteResult(
@@ -2284,7 +2285,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
     private async Task<(bool Archived, string Message, bool SaveConfirmed)> SendTransferItemToRemoteCoreAsync(
         RemoteFilePasteItem item,
         CancellationTokenSource ownerConnection,
-        FileTransferTaskContext? task = null)
+        FileTransferTaskContext? task = null,
+        bool moreItemsPending = false)
     {
         string? temporaryArchivePath = null;
         try
@@ -2332,7 +2334,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
             var (message, saveConfirmed) = await SendFileToRemoteCoreAsync(
                 sourcePath,
                 transferFileName,
-                ownerConnection: ownerConnection, task: task, accountPackage: item.AccountPackage);
+                ownerConnection: ownerConnection, task: task, accountPackage: item.AccountPackage,
+                moreItemsPending: moreItemsPending);
             return (archivedDirectory, message, saveConfirmed);
         }
         finally
@@ -2350,7 +2353,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
         bool remoteUpdate = false,
         CancellationTokenSource? ownerConnection = null,
         FileTransferTaskContext? task = null,
-        AccountLoginPackage? accountPackage = null)
+        AccountLoginPackage? accountPackage = null,
+        bool moreItemsPending = false)
     {
         ownerConnection ??= RequireActiveFileTransferConnection();
         CancellationToken cancellationToken = task?.OperationToken ?? ownerConnection.Token;
@@ -2517,12 +2521,15 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 }
                 if (!result.Success) throw new IOException(result.StatusMessage ?? "远端保存文件失败。");
                 if (!IsCurrentConnection(ownerConnection)) throw new IOException("连接已切换，文件传输已结束。");
-                FileTransferStatusReceived?.Invoke(true, result.StatusMessage ?? $"远端已保存：{fileName}");
-                RecordFileTransferDestination(task, result.StatusMessage);
+                // Once the last item is saved there is nothing left to cancel.
+                // Close admission before notifying the task panel or status bar.
                 UpdateFileTransferTask(task, value => value with
                 {
+                    CanCancel = value.CanCancel && moreItemsPending,
                     Status = result.StatusMessage ?? $"远端已确认保存：{fileName}，未返回实际位置。"
                 });
+                RecordFileTransferDestination(task, result.StatusMessage);
+                FileTransferStatusReceived?.Invoke(true, result.StatusMessage ?? $"远端已保存：{fileName}");
                 return (result.StatusMessage ?? $"远端已确认保存 {fileName}，但未返回实际路径。", true);
             }
             // A completed local TCP write may still be buffered in the relay.

@@ -32,7 +32,7 @@ internal sealed record RemoteFileTransferTaskSnapshot(
 {
     // Only paths returned by our local receiver. Never derive file operations
     // from Destination: it can contain an untrusted peer's receipt or status.
-    internal IReadOnlyList<string> LocalFiles { get; init; } = Array.Empty<string>();
+    internal IReadOnlyList<ReceivedFileStamp> LocalFiles { get; init; } = [];
     internal bool CanReuseFiles => Direction == RemoteFileTransferDirection.Download &&
         State == RemoteFileTransferTaskState.Completed && LocalFiles.Count > 0;
 

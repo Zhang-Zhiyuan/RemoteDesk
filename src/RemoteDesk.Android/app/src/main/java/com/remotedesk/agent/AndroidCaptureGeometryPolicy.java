@@ -4,10 +4,12 @@ package com.remotedesk.agent;
 final class AndroidCaptureGeometryPolicy {
     private int widthAlignment = 2;
     private int heightAlignment = 2;
+    private int encoderMaxEdge = Integer.MAX_VALUE;
 
     void reset() {
         widthAlignment = 2;
         heightAlignment = 2;
+        encoderMaxEdge = Integer.MAX_VALUE;
     }
 
     void configureEncoderAlignment(
@@ -15,6 +17,23 @@ final class AndroidCaptureGeometryPolicy {
         int requestedHeightAlignment) {
         widthAlignment = normalizeAlignment(requestedWidthAlignment);
         heightAlignment = normalizeAlignment(requestedHeightAlignment);
+        encoderMaxEdge = Integer.MAX_VALUE;
+    }
+
+    // Use the largest aligned geometry the codec accepts. Preserve this cap
+    // during topology polling so the next poll does not restart the stream.
+    int[] findCompatibleSize(int sourceWidth, int sourceHeight, int maximumEdge,
+                             java.util.function.BiPredicate<Integer, Integer> supported) {
+        int longest = Math.min(maximumEdge, Math.max(sourceWidth, sourceHeight));
+        for (int edge = (longest - 1) / 32 * 32; edge >= 480; edge -= 32) {
+            int[] size = AndroidScreenCaptureSession.fitWithinMaxEdgeAligned(
+                sourceWidth, sourceHeight, edge, widthAlignment, heightAlignment);
+            if (supported.test(size[0], size[1])) {
+                encoderMaxEdge = edge;
+                return size;
+            }
+        }
+        return null;
     }
 
     int[] fitWithinMaxEdge(
@@ -24,7 +43,7 @@ final class AndroidCaptureGeometryPolicy {
         return AndroidScreenCaptureSession.fitWithinMaxEdgeAligned(
             sourceWidth,
             sourceHeight,
-            maximumEdge,
+            Math.min(maximumEdge, encoderMaxEdge),
             widthAlignment,
             heightAlignment);
     }

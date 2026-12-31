@@ -495,6 +495,7 @@ class TransferTaskPanel:
         self.cancel_button.grid(row=4, column=0, sticky="e")
         self.copy_button = ttk.Button(frame, text="复制文件", command=self.copy_files, state="disabled")
         self.copy_button.grid(row=4, column=0, sticky="w")
+        self.tree.bind("<Control-c>", self._copy_shortcut)
         self._drag_row = None
         self._can_drag = False
         try:
@@ -572,7 +573,7 @@ class TransferTaskPanel:
         self.cancel_button.configure(state="normal" if enabled else "disabled")
         detail = task.detail or "准备阶段尚无可报告的字节数；取消只影响本批文件。"
         if files:
-            action = "拖出此任务行，或点击“复制文件”" if self._can_drag else "点击“复制文件”"
+            action = "拖出此任务行，或按 Ctrl+C" if self._can_drag else "点击“复制文件”或按 Ctrl+C"
             detail = f"{action}，将本批 {len(files)} 个文件复制到本机其他目录。\n" + detail
         self._set_details(task.id, detail)
 
@@ -595,6 +596,10 @@ class TransferTaskPanel:
             return ""
         uris = self._selected_file_uris()
         return (("copy",), ("DND_Files",), uris) if uris else ""
+
+    def _copy_shortcut(self, _event):
+        self.copy_files()
+        return "break"
 
     def copy_files(self):
         import tkinter as tk

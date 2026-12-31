@@ -93,6 +93,8 @@ internal static class RemoteFilePullUi
 
         string suffix = !success
             ? $"已接收文件目录：{receiveDirectory}（可点击“接收目录”打开；再次取回可重试写入剪贴板）"
+            : message.Contains("剪贴板已变化", StringComparison.Ordinal) || message.Contains("剪贴板暂时不可用", StringComparison.Ordinal)
+            ? $"接收目录：{receiveDirectory}（可在“传输任务”中重新复制文件）"
             : message.Contains("本机剪贴板", StringComparison.Ordinal)
             ? $"接收目录：{receiveDirectory}（可点击“接收目录”打开；在资源管理器按 Ctrl+V 即可粘贴）"
             : $"接收目录：{receiveDirectory}；可点击“接收目录”打开，并在资源管理器按 Ctrl+V 粘贴";
@@ -104,7 +106,7 @@ internal static class RemoteFilePullUi
         string checksumSuffix = checksumEnabled ? " 支持时会自动校验 SHA-256。" : string.Empty;
         return "在远程桌面中按 Ctrl+C 或 Ctrl+Insert 复制文件/文件夹后会自动发起取回；" +
             $"用菜单复制或需要重试时，可点击此按钮或按 {ShortcutText}。" +
-            $"文件会保存到本机接收目录，并自动放入本机文件剪贴板，可在资源管理器 Ctrl+V。{checksumSuffix}";
+            $"文件会保存到本机接收目录。若传输期间没有复制其他内容，取回后可在资源管理器按 Ctrl+V，否则请在“传输任务”中重新复制。{checksumSuffix}";
     }
 
     internal static ProcessStartInfo CreateOpenReceiveDirectoryStartInfo(string receiveDirectory)

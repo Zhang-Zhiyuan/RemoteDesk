@@ -878,6 +878,29 @@ public sealed class FileTransferReceiverTests
         Assert.Equal([Path.Combine(temp.Path, "new.txt")], newCommit.LocalPaths);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClipboardBatchDoesNotSilentlyPickUpReplacedFiles(bool download)
+    {
+        using var temp = TemporaryDirectory.Create();
+        using var receiver = new FileTransferReceiver(_ => { }, () => temp.Path,
+            setFileDropListAsync: _ => throw new InvalidOperationException("Unrelated data copied"),
+            sendPasteShortcut: () => throw new InvalidOperationException("Unexpected paste"));
+        if (download) receiver.BeginReturnedClipboardFileBatch();
+        else receiver.BeginClipboardFilePasteBatch();
+        await ReceiveSmallFileAsync(receiver, "one", "one.txt", [1]);
+        string file = Path.Combine(temp.Path, "one.txt");
+        var stamp = File.GetLastWriteTimeUtc(file);
+        File.Move(file, file + ".old");
+        File.WriteAllBytes(file, [2]);
+        File.SetLastWriteTimeUtc(file, stamp);
+        string status = download ? await receiver.CommitReturnedClipboardFileBatchAsync()
+            : await receiver.CommitClipboardFilePasteBatchAsync();
+        Assert.Contains("已更改", status);
+        Assert.Equal(new byte[] { 2 }, File.ReadAllBytes(file));
+    }
+
     [Fact]
     public async Task CommitReturnedClipboardFileBatchSkipsMissingTemporaryFiles()
     {

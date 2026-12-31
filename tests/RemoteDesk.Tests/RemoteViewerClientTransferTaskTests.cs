@@ -948,6 +948,130 @@ public sealed class RemoteViewerClientTransferTaskTests
     }
 
     [Fact]
+    public async Task DisconnectDuringUploadDoesNotTurnQueuedDropIntoAnUnhandledTaskCancellation()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        string activePath = peer.CreateFile("大文件.bin", 1024 * 1024);
+        var active = peer.Client.SendFileToRemoteAsync(activePath);
+        var complete = await peer.WaitControlAsync(RemoteControlKind.FileTransferComplete);
+        var queued = peer.Client.SendFilesToRemoteDropPasteAsync([peer.CreateFile("queued.txt", 7)], 1);
+        await peer.WaitUntilAsync(() => peer.Client.FileTransferTasks.Count == 2);
+        Assert.Equal(RemoteFileTransferTaskState.Queued, peer.Client.FileTransferTasks[1].State);
+
+        await peer.ReconnectAsync(Modern);
+        var queuedError = await Assert.ThrowsAsync<IOException>(() => queued.WaitAsync(peer.Token));
+        Assert.Contains("未开始", queuedError.Message);
+        var sentError = await Assert.ThrowsAsync<IOException>(() => active.WaitAsync(peer.Token));
+        Assert.Contains("保存状态未确认", sentError.Message);
+        var previous = peer.Client.FileTransferTasks;
+        Assert.All(previous, old => Assert.Equal(RemoteFileTransferTaskState.Failed, old.State));
+        Assert.Equal(new FileInfo(activePath).Length, previous[0].BytesTransferred);
+        Assert.Equal(0, previous[1].BytesTransferred);
+        Assert.DoesNotContain(peer.Controls, item => item.Kind == RemoteControlKind.FileDropPasteBegin);
+
+        var retry = peer.Client.SendFileToRemoteAsync(activePath);
+        await peer.WaitUntilAsync(() => peer.Controls.Count(c => c.Kind == RemoteControlKind.FileTransferComplete) == 2);
+        var retryComplete = peer.Controls.Last(c => c.Kind == RemoteControlKind.FileTransferComplete);
+        Assert.NotEqual(complete.TransferId, retryComplete.TransferId);
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferReceipt(complete.TransferId!, true, "old"));
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferReceipt(retryComplete.TransferId!, true, "new"));
+        await retry.WaitAsync(peer.Token);
+        var last = peer.Client.FileTransferTasks.Last();
+        Assert.Equal(RemoteFileTransferTaskState.Completed, last.State);
+        Assert.Equal("new", last.Destination);
+        await peer.AssertInputStillWorksAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationAfterSaveReceiptAffectsOnlyRemainingFiles(bool morePending)
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        bool? accepted = null;
+        peer.Client.FileTransferStatusReceived += (_, message) =>
+        {
+            if (message != "confirmed") return;
+            var snapshot = Assert.Single(peer.Client.FileTransferTasks);
+            accepted = peer.Client.CancelFileTransferAsync(snapshot.TaskId, snapshot.ConnectionGeneration)
+                .GetAwaiter().GetResult();
+        };
+        var paths = new List<string> { peer.CreateFile("accepted.bin", 1024) };
+        if (morePending) paths.Add(peer.CreateFile("not-started.txt", 32));
+        var send = peer.Client.SendFilesToRemoteAsync(paths, 2);
+        var complete = await peer.WaitControlAsync(RemoteControlKind.FileTransferComplete);
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferReceipt(complete.TransferId!, true, "confirmed"));
+        var result = await send.WaitAsync(peer.Token);
+        Assert.Equal(morePending, accepted);
+        Assert.Equal(morePending, result.Cancelled);
+        Assert.True(result.Results![0].SaveConfirmed);
+        Assert.Equal(1, result.SentFiles);
+        Assert.Equal(morePending ? 1 : 0, result.FailedFiles);
+        if (morePending) Assert.Contains("未开始发送", result.Results[1].Details);
+        Assert.Single(peer.Controls, c => c.Kind == RemoteControlKind.FileTransferStart);
+        Assert.Equal(morePending ? RemoteFileTransferTaskState.Cancelled : RemoteFileTransferTaskState.Completed,
+            Assert.Single(peer.Client.FileTransferTasks).State);
+    }
+
+    [Fact]
+    public async Task InterruptedLargeDownloadDeletesOnlyPartialAndAllowsSameNameRetryAfterReconnect()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        peer.Client.ConfirmRemoteClipboardFileTransfer = (_, _) => true;
+        byte[] bytes = new byte[1024 * 1024 + 11];
+        new Random(7).NextBytes(bytes);
+        const string name = "中文 + 数据.bin";
+        async Task BeginAsync(string id, int attempt)
+        {
+            Assert.True(await peer.Client.RequestRemoteClipboardFilesAsync());
+            await peer.WaitUntilAsync(() => peer.Controls.Count(c =>
+                c.Kind == RemoteControlKind.FileTransferRequestClipboardFiles) == attempt);
+            await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferClipboardFilesPreview(
+                [new("文件", "/remote/" + name, name, bytes.Length, "unused")], null));
+            await peer.WaitUntilAsync(() => peer.Controls.Count(c =>
+                c.Kind == RemoteControlKind.FileTransferConfirmClipboardFiles) == attempt);
+            await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferStart(id, name, bytes.Length));
+        }
+        async Task SendChunksAsync(string id, int length)
+        {
+            const int chunk = RemoteMessageCodec.RecommendedFileTransferChunkBytes;
+            for (int offset = 0; offset < length; offset += chunk)
+                await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferChunk(id, offset,
+                    bytes.AsMemory(offset, Math.Min(chunk, length - offset))));
+        }
+
+        var unrelated = peer.CreateFile("keep.txt", 3);
+        await BeginAsync("partial", 1);
+        await SendChunksAsync("partial", 512 * 1024);
+        await peer.WaitUntilAsync(() => peer.Client.FileTransferTasks.Single().BytesTransferred == 512 * 1024);
+        Assert.Equal(2, Directory.GetFiles(peer.DirectoryPath).Length);
+        peer.DropConnection();
+        await peer.WaitUntilAsync(() => peer.Client.FileTransferTasks.Single().IsTerminal);
+        await peer.ReconnectAsync(Modern);
+        var failed = Assert.Single(peer.Client.FileTransferTasks);
+        Assert.Equal(RemoteFileTransferTaskState.Failed, failed.State);
+        Assert.False(failed.CanReuseFiles);
+        Assert.Equal(0, peer.ClipboardCommitCount);
+        Assert.Equal(unrelated, Assert.Single(Directory.GetFiles(peer.DirectoryPath)));
+
+        await BeginAsync("retry", 2);
+        await SendChunksAsync("retry", bytes.Length);
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferComplete("retry"));
+        var receipt = await peer.WaitControlAsync(RemoteControlKind.FileTransferReceipt);
+        Assert.Equal("retry", receipt.TransferId);
+        Assert.True(receipt.Success);
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferStatus(true, "远端文件回传完成"));
+        await peer.WaitUntilAsync(() => peer.Client.FileTransferTasks.Last().IsTerminal);
+        var retry = peer.Client.FileTransferTasks.Last();
+        Assert.Equal(RemoteFileTransferTaskState.Completed, retry.State);
+        Assert.Equal(bytes.Length, retry.BytesTransferred);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(Path.Combine(peer.DirectoryPath, name)));
+        Assert.Equal(1, peer.ClipboardCommitCount);
+        Assert.Equal(2, Directory.GetFiles(peer.DirectoryPath).Length);
+        await peer.AssertInputStillWorksAsync();
+    }
+
+    [Fact]
     public async Task BatchHistoryKeepsAllSaveReceiptsAfterResultDialogIsGone()
     {
         await using var peer = await Peer.StartAsync(Modern);
@@ -1058,6 +1182,8 @@ public sealed class RemoteViewerClientTransferTaskTests
 
         public Task SendAsync(byte[] payload) => Protocol.WriteMessageAsync(_stream!, MessageType.Control,
             payload, _session!, _hostWriteGate, Token);
+
+        public void DropConnection() => _stream!.Close();
 
         public Task SendTrackedFrameAsync(long sequence) =>
             Protocol.WriteTrackedVideoFrameAsync(_stream!, sequence, 640, 480, RemoteFrameFlags.KeyFrame,

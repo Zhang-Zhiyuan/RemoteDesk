@@ -102,7 +102,7 @@ internal static class FileClipboardUiProbe
             if (drag)
             {
                 if (!picture.AllowDrop) throw new InvalidOperationException("Receive-only peer has no registered drop target");
-                var data = ClipboardTextService.CreateFileDropDataObject([source]);
+                var data = ShellFileDropProbe.GetFileData(source);
                 foreach (string stage in new[] { "OnDragEnter", "OnDragOver", "OnDragDrop" })
                     if (RaiseDrag(picture, stage, data) != DragDropEffects.Copy)
                         throw new InvalidOperationException("Receive-only drop rejected at " + stage);
@@ -171,12 +171,12 @@ internal static class FileClipboardUiProbe
                 throw new InvalidOperationException("Invalid Shell drag-out paths");
             string dest = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(received)!, "drop-target")).FullName;
             string saved = Path.Combine(dest, Path.GetFileName(paths[0]));
-            File.Copy(path.ToString(), saved);
-            if (!File.ReadAllBytes(saved).SequenceEqual(File.ReadAllBytes(source)))
+            await ShellFileDropProbe.CopyIntoFolderAsync(data, dest, saved);
+            if (!File.Exists(paths[0]) || !File.ReadAllBytes(saved).SequenceEqual(File.ReadAllBytes(source)))
                 throw new InvalidOperationException("Drag-out file mismatch");
         }
         finally { ReleaseStgMedium(ref medium); }
-        results.Add(new { name = "Shell CF_HDROP contains the exact received file", passed = true });
+        results.Add(new { name = "Windows Shell folder copied the exact CF_HDROP file and preserved the received copy", passed = true });
         await ClipboardTextService.SetTextAsync("owned private clipboard");
         await (Task)Invoke(panel, "CopyReceivedFilesAsync")!;
         if (!(await ClipboardTextService.GetFileDropListAsync()).SequenceEqual(paths))

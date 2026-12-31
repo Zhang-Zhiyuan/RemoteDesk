@@ -12,6 +12,30 @@ import org.junit.Test;
 
 public final class AndroidH264ScreenEncoderTest {
     @Test
+    public void explicitSyncModeNeverForwardsDependentFramesAndResetsWithEncoder() {
+        AndroidH264ScreenEncoder.RecoveryGate gate = new AndroidH264ScreenEncoder.RecoveryGate();
+        int sync = RemoteDeskProtocol.FRAME_FLAG_KEY_FRAME | RemoteDeskProtocol.FRAME_FLAG_CODEC_CONFIG;
+        assertTrue(gate.accept(sync));
+        assertFalse(gate.needsSync());
+        for (int i = 0; i < 60; i++) {
+            assertFalse(gate.accept(0));
+            assertFalse(gate.accept(RemoteDeskProtocol.FRAME_FLAG_KEY_FRAME));
+            assertTrue(gate.needsSync());
+            assertTrue(gate.accept(sync));
+            assertTrue(gate.needsSync());
+        }
+        gate.reset();
+        assertFalse(gate.needsSync());
+    }
+
+    @Test(expected = IllegalStateException.class)
+    public void encoderIgnoringAllSyncRequestsIsRetiredAfterBoundedAttempts() {
+        AndroidH264ScreenEncoder.RecoveryGate gate = new AndroidH264ScreenEncoder.RecoveryGate();
+        for (int i = 0; i < 30; i++) assertFalse(gate.accept(0));
+        gate.accept(0);
+    }
+
+    @Test
     public void encoderUsesIndependentlyRecoverableGopOneBaseline() {
         assertEquals(0, AndroidH264ScreenEncoder.I_FRAME_INTERVAL_SECONDS);
         assertTrue(

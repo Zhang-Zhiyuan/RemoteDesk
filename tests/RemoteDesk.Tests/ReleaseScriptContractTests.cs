@@ -68,6 +68,8 @@ public sealed class ReleaseScriptContractTests
         string recommends = script.Split('\n').Single(line => line.StartsWith("Recommends:", StringComparison.Ordinal));
         Assert.Contains("xdotool", depends, StringComparison.Ordinal);
         Assert.DoesNotContain("xdotool", recommends, StringComparison.Ordinal);
+        Assert.Contains("tkdnd", recommends, StringComparison.Ordinal);
+        Assert.DoesNotContain("tkdnd", depends, StringComparison.Ordinal);
         Assert.Contains("\"lintRelease\"", script, StringComparison.Ordinal);
         Assert.Contains("\"lintDebug\"", script, StringComparison.Ordinal);
         Assert.Contains("$androidTasks += \"testReleaseUnitTest\"", script, StringComparison.Ordinal);

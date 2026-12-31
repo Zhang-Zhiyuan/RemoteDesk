@@ -63,8 +63,8 @@ internal sealed class FileTransferReceiver : IDisposable
     private readonly string _savedLocationName;
     private readonly object _returnedClipboardFilesLock = new();
     private readonly SemaphoreSlim _returnedClipboardCommitLock = new(1, 1);
-    private readonly List<string> _completedClipboardPasteFiles = [];
-    private readonly List<string> _completedReturnedClipboardFiles = [];
+    private readonly List<ReceivedFileStamp?> _completedClipboardPasteFiles = [];
+    private readonly List<ReceivedFileStamp?> _completedReturnedClipboardFiles = [];
     private IncomingTransfer? _currentTransfer;
     private bool _collectClipboardPasteFiles;
     private long _pasteBatchVersion;
@@ -316,16 +316,19 @@ internal sealed class FileTransferReceiver : IDisposable
 
         LastCompletedFilePath = savedPath;
         string message = $"文件已保存到{_savedLocationName}：{savedPath}";
+        // A long batch leaves time for an earlier file to be edited or replaced.
+        // Remember each file as soon as it lands, not just at the final paste.
+        var saved = ReceivedFileStamp.Read(savedPath);
         if (_collectClipboardPasteFiles)
         {
-            _completedClipboardPasteFiles.Add(savedPath);
+            _completedClipboardPasteFiles.Add(saved);
         }
 
         lock (_returnedClipboardFilesLock)
         {
             if (_collectReturnedClipboardFiles)
             {
-                _completedReturnedClipboardFiles.Add(savedPath);
+                _completedReturnedClipboardFiles.Add(saved);
             }
         }
 
@@ -381,8 +384,8 @@ internal sealed class FileTransferReceiver : IDisposable
         bool SameTarget() => _readPasteTarget is null || target.Window != 0 && _readPasteTarget() == target;
         bool CanWrite() => Current() && SameTarget() &&
             (baseline is null || ClipboardTextService.ReadClipboardSequenceNumber() == baseline);
-        string[] originalFiles = _completedClipboardPasteFiles.ToArray();
-        string[] files = FilterExistingFileDropPaths(originalFiles);
+        var originalFiles = _completedClipboardPasteFiles.ToArray();
+        string[] files = UnchangedFiles(originalFiles).Select(item => item.Path).ToArray();
         int missingFiles = originalFiles.Length - files.Length;
         _collectClipboardPasteFiles = false;
 
@@ -390,7 +393,7 @@ internal sealed class FileTransferReceiver : IDisposable
         {
             _completedClipboardPasteFiles.Clear();
             return missingFiles > 0
-                ? "拖放文件已接收，但本地暂存文件已不存在，无法粘贴到远端当前位置。"
+                ? "拖放文件已接收，但本地暂存文件已不存在或已更改，无法粘贴到远端当前位置。"
                 : "拖放文件已发送，但没有可粘贴到远端当前位置的文件。";
         }
 
@@ -410,7 +413,7 @@ internal sealed class FileTransferReceiver : IDisposable
         _completedClipboardPasteFiles.Clear();
         if (!pasted) return "文件已保存到被控端接收目录。目标窗口或剪贴板已变化，未自动粘贴。";
         string message = $"已把 {files.Length} 个拖放文件放入远程剪贴板，并触发当前位置粘贴。";
-        return missingFiles > 0 ? $"{message}（跳过 {missingFiles} 个已不存在的暂存文件）" : message;
+        return missingFiles > 0 ? $"{message}（跳过 {missingFiles} 个已不存在或已更改的暂存文件）" : message;
     }
 
     public string BeginReturnedClipboardFileBatch()
@@ -467,7 +470,7 @@ internal sealed class FileTransferReceiver : IDisposable
         await _returnedClipboardCommitLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            string[] originalFiles;
+            ReceivedFileStamp?[] originalFiles;
             long batchVersion;
             uint baseline;
             lock (_returnedClipboardFilesLock)
@@ -481,7 +484,8 @@ internal sealed class FileTransferReceiver : IDisposable
                 _returnedClipboardCommitRetryPending = false;
             }
 
-            string[] files = FilterExistingFileDropPaths(originalFiles);
+            var valid = UnchangedFiles(originalFiles).ToArray();
+            string[] files = valid.Select(item => item.Path).ToArray();
             int missingFiles = originalFiles.Length - files.Length;
 
             if (files.Length == 0)
@@ -489,7 +493,7 @@ internal sealed class FileTransferReceiver : IDisposable
                 ClearReturnedClipboardFilesIfCurrentBatch(batchVersion);
 
                 string emptyMessage = missingFiles > 0
-                    ? "已收到远端文件，但本地暂存文件已不存在，无法放入本机剪贴板。"
+                    ? "已收到远端文件，但本地暂存文件已不存在或已更改，无法放入本机剪贴板。"
                     : "没有收到可放入本机剪贴板的远端文件。";
                 return new ReturnedClipboardFileCommitResult(
                     emptyMessage,
@@ -524,7 +528,7 @@ internal sealed class FileTransferReceiver : IDisposable
             {
                 if (!allowClipboardFailure)
                 {
-                    PreserveReturnedClipboardCommitRetryIfCurrentBatch(batchVersion, files);
+                    PreserveReturnedClipboardCommitRetryIfCurrentBatch(batchVersion, valid);
                     onClipboardFailure?.Invoke(Array.AsReadOnly(files));
                     throw;
                 }
@@ -539,7 +543,7 @@ internal sealed class FileTransferReceiver : IDisposable
                 : $"已接收 {files.Length} 个远端文件；本机剪贴板暂时不可用（{clipboardFailure.Message}），但仍可直接拖出。";
             if (missingFiles > 0)
             {
-                message = $"{message}（跳过 {missingFiles} 个已不存在的暂存文件）";
+                message = $"{message}（跳过 {missingFiles} 个已不存在或已更改的暂存文件）";
             }
 
             return new ReturnedClipboardFileCommitResult(
@@ -577,7 +581,7 @@ internal sealed class FileTransferReceiver : IDisposable
 
     private void PreserveReturnedClipboardCommitRetryIfCurrentBatch(
         long batchVersion,
-        IReadOnlyList<string> files)
+        IReadOnlyList<ReceivedFileStamp> files)
     {
         lock (_returnedClipboardFilesLock)
         {
@@ -731,16 +735,8 @@ internal sealed class FileTransferReceiver : IDisposable
         throw new IOException("无法为接收文件保留唯一保存路径。");
     }
 
-    private static string[] FilterExistingFileDropPaths(IEnumerable<string> paths)
-    {
-        // A received folder is always an archive. A directory or a link
-        // replacing a saved file must never be included in a clipboard batch.
-        return paths.Where(path =>
-        {
-            var file = new FileInfo(path);
-            return file.Exists && (file.Attributes & FileAttributes.ReparsePoint) == 0;
-        }).ToArray();
-    }
+    private static IEnumerable<ReceivedFileStamp> UnchangedFiles(IEnumerable<ReceivedFileStamp?> files) =>
+        files.OfType<ReceivedFileStamp>().Where(file => file.Unchanged());
 
     private void ValidateReceiveBudget(string receiveDirectory, long fileLength)
     {

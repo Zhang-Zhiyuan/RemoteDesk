@@ -89,6 +89,17 @@ public sealed class RemoteFilePullUiTests
         Assert.DoesNotContain("Ctrl+V 即可粘贴", status, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("剪贴板已变化")]
+    [InlineData("本机剪贴板暂时不可用")]
+    public void CompletedDownloadWithNewerClipboardDoesNotSuggestPastingStaleFiles(string reason)
+    {
+        string status = RemoteFilePullUi.FormatCompletedStatus(true, $"远端文件回传完成：1 个，{reason}", @"C:\Received");
+        Assert.DoesNotContain("Ctrl+V", status);
+        Assert.Contains("传输任务", status);
+        Assert.Contains(@"C:\Received", status);
+    }
+
     [Fact]
     public void AvailableToolTipExplainsRemoteCopyShortcutAndLocalPaste()
     {

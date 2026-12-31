@@ -50,13 +50,36 @@ class LinuxViewerFileActionsTests(unittest.TestCase):
                     send()
                 self.ui._begin_viewer_file_transfer_preview.assert_not_called()
 
-    def test_paste_file_selection_never_sends_path_as_text(self):
+    @mock.patch.object(app.shutil, "which", return_value="/usr/bin/xclip")
+    def test_paste_file_selection_never_sends_path_as_text(self, _which):
         self.ui.root.selection_get.return_value = "TARGETS UTF8_STRING text/uri-list"
         self.ui.root.clipboard_get.return_value = "/tmp/selected"
         self.ui.viewer_clipboard(paste=True)
         self.ui._begin_viewer_file_transfer_preview.assert_called_once()
         self.ui.root.clipboard_get.assert_not_called()
         self.ui.viewer.request_clipboard.assert_not_called()
+
+    @mock.patch.object(app.shutil, "which", return_value=None)
+    def test_without_xclip_paste_uses_only_typed_data_from_the_same_viewer(self, _which):
+        self.ui.root.selection_get.return_value = "TARGETS UTF8_STRING x-special/gnome-copied-files text/uri-list"
+        path = Path("/tmp/资料 #1 + 100% 💻.txt")
+        self.ui.root.clipboard_get.side_effect = [app.tk.TclError(), path.as_uri() + "\r\n"]
+        self.ui.viewer_clipboard(paste=True)
+        self.assertEqual([str(path)], self.ui._begin_viewer_file_transfer_preview.call_args.args[0])
+        self.ui.root.clipboard_get.assert_has_calls([
+            mock.call(type="x-special/gnome-copied-files"), mock.call(type="text/uri-list")])
+        self.ui._begin_viewer_file_transfer_preview.reset_mock()
+        self.ui.root.clipboard_get.side_effect = [".", "file://remote.invalid/tmp/ignored"]
+        self.ui.viewer_clipboard(paste=True)
+        self.ui._begin_viewer_file_transfer_preview.assert_not_called()
+        self.ui.viewer.request_clipboard.assert_not_called()
+
+        def switch(**_):
+            self.ui.viewer = mock.Mock()
+            return path.as_uri()
+        self.ui.root.clipboard_get.side_effect = switch
+        self.ui.viewer_clipboard(paste=True)
+        self.ui._begin_viewer_file_transfer_preview.assert_not_called()
 
     def test_file_drop_rejects_relative_or_non_file_targets_and_old_window(self):
         self.ui.frame_label = mock.Mock()
@@ -74,6 +97,19 @@ class LinuxViewerFileActionsTests(unittest.TestCase):
         self.assertEqual(path, decode(path.encode().decode("latin1")))
         self.assertEqual(path, decode(path))
         self.assertEqual("/tmp/café", decode("/tmp/café"))
+
+    def test_drag_from_own_task_panel_does_not_start_a_new_upload(self):
+        surface = self.ui.frame_label = mock.Mock()
+        surface.tk.call.return_value = "2.6"
+        surface.tk.splitlist.return_value = ("/tmp/already-received",)
+        self.ui._register_viewer_file_drop(surface)
+        callback = surface.register.call_args.args[0]
+        surface.tk.call.return_value = ".history.tree"
+        self.assertEqual("refuse_drop", callback("unused"))
+        self.ui._begin_viewer_file_transfer_preview.assert_not_called()
+        surface.tk.call.return_value = ""
+        self.assertEqual("copy", callback("unused"))
+        self.ui._begin_viewer_file_transfer_preview.assert_called_once()
 
 
 class LinuxIncomingFileTransferTests(unittest.TestCase):

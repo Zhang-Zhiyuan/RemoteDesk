@@ -3492,7 +3492,7 @@ class SessionRejectedError(ConnectionRefusedError):
 @dataclass
 class ViewerClipboardRequest:
     read: bool
-    baseline: str | None
+    baseline: str | bytes | None
     deadline: float = field(default_factory=lambda: time.monotonic() + 8.0)
     completed: threading.Event = field(default_factory=threading.Event)
     success: bool = False
@@ -4196,7 +4196,7 @@ class ViewerConnection:
                     sent += 1
         return sent
 
-    def request_clipboard(self, *, read: bool, text: str = "", baseline: str | None = None,
+    def request_clipboard(self, *, read: bool, text: str = "", baseline: str | bytes | None = None,
                           paste: bool = False, after_copy: bool = False, paste_shift: bool = False,
                           _queued_deadline: float | None = None,
                           _paste_revision: int | None = None,
@@ -4371,7 +4371,7 @@ class ViewerConnection:
                 self.clipboard_pending = None
             return True
 
-    def can_apply_clipboard(self, request: ViewerClipboardRequest, current_text: str | None) -> bool:
+    def can_apply_clipboard(self, request: ViewerClipboardRequest, current_text: str | bytes | None) -> bool:
         return (not self.stop_event.is_set() and self.clipboard_latest is request and
                 request.input_epoch == self.input_epoch and time.monotonic() < request.deadline
                 and request.baseline == current_text)
@@ -9165,6 +9165,10 @@ class RemoteDeskLinuxApp:
 
             def dropped(data):
                 try:
+                    # A drag from our transfer history should not immediately
+                    # send the just-received files back into this same viewer.
+                    if surface.tk.call("selection", "own", "-selection", "XdndSelection"):
+                        return "refuse_drop"
                     paths = surface.tk.splitlist(data)
                 except tk.TclError:
                     return "refuse_drop"
@@ -9543,6 +9547,31 @@ class RemoteDeskLinuxApp:
         except tk.TclError:
             return None
 
+    def _clipboard_file_formats(self) -> tuple[str, ...]:
+        try:
+            targets = self.root.selection_get(selection="CLIPBOARD", type="TARGETS").casefold().split()
+        except (tk.TclError, AttributeError):
+            return ()
+        return tuple(t for t in ("x-special/gnome-copied-files", "text/uri-list") if t in targets)
+
+    def _typed_file_selections(self, targets: tuple[str, ...]) -> Iterator[str]:
+        for target in targets:
+            try:
+                data = self.root.clipboard_get(type=target)
+            except (tk.TclError, UnicodeError):
+                continue
+            if isinstance(data, str) and 0 < len(data) <= 1024 * 1024:
+                yield data
+
+    def _local_clipboard_baseline(self) -> str | bytes | None:
+        # A files-only X11 clipboard and an empty clipboard both return None
+        # from clipboard_get(). A late text reply must not replace a newer copy.
+        formats = self._clipboard_file_formats()
+        if formats:
+            data = next(self._typed_file_selections(formats), "")
+            return hashlib.sha256(data.encode("utf-8", errors="surrogatepass")).digest()
+        return self._local_clipboard_text()
+
     def viewer_clipboard(self, *, read: bool = False, paste: bool = False,
                          after_copy: bool = False, paste_shift: bool = False) -> None:
         viewer = self.viewer
@@ -9552,28 +9581,42 @@ class RemoteDeskLinuxApp:
             self._set_viewer_status("仅观看已开启，未向远端发送输入或剪贴板。")
             return
         if not read:
-            try:
-                targets = self.root.selection_get(selection="CLIPBOARD", type="TARGETS").casefold().split()
-            except (tk.TclError, AttributeError):
-                targets = ()
+            targets = self._clipboard_file_formats()
             if viewer is not self.viewer or getattr(self, "closing", False):
                 return
-            if "text/uri-list" in targets or "x-special/gnome-copied-files" in targets:
+            if targets:
+                paths = None
+                # xsel can only read text. Without xclip, use the typed X11
+                # selection already advertised to Tk instead of failing Ctrl+V.
+                if not shutil.which("xclip"):
+                    from remotedesk_linux_host import parse_clipboard_file_paths
+                    for data in self._typed_file_selections(targets):
+                        paths = [str(path) for path in parse_clipboard_file_paths(data)]
+                        if paths:
+                            break
+                    if viewer is not self.viewer or getattr(self, "closing", False):
+                        return
+                    if not paths:
+                        self._set_viewer_status("未读到可发送的文件，请重新复制或使用发送文件按钮。")
+                        return
                 self._begin_viewer_file_transfer_preview(
-                    None, "确认发送剪贴板文件", "将剪贴板中的文件复制到远端接收目录，原文件保留。",
+                    paths, "确认发送剪贴板文件", "将剪贴板中的文件复制到远端接收目录，原文件保留。",
                     "剪贴板文件已加入发送队列。")
                 return
-        baseline = self._local_clipboard_text()
+        baseline = self._local_clipboard_baseline() if read else self._local_clipboard_text()
+        if viewer is not self.viewer or getattr(self, "closing", False):
+            return
         if not read and not paste:
             self._release_pressed_viewer_inputs(flush=True, background_flush=True)
-        viewer.request_clipboard(read=read, text=baseline or "", baseline=baseline,
+        viewer.request_clipboard(read=read, text=baseline if isinstance(baseline, str) else "", baseline=baseline,
                                  paste=paste, after_copy=after_copy, paste_shift=paste_shift)
 
     def _apply_viewer_clipboard(self, value: Any) -> None:
-        if self.viewer is None:
+        viewer = self.viewer
+        if viewer is None:
             return
         request, text = value
-        if not text or not self.viewer.can_apply_clipboard(request, self._local_clipboard_text()):
+        if not text or not viewer.can_apply_clipboard(request, self._local_clipboard_baseline()) or viewer is not self.viewer:
             self._set_viewer_status("剪贴板请求已过期，或本机已复制新内容；未覆盖本机剪贴板。")
             return
         try:

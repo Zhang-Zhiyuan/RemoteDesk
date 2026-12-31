@@ -239,6 +239,18 @@ final class AndroidScreenCaptureSession {
         recycleCaptureBuffers();
     }
 
+    synchronized boolean fitCompatibleEncoderSize(
+        AndroidVideoCodecDiagnostics.EncoderCandidate candidate, int fps) {
+        int[] size = captureGeometryPolicy.findCompatibleSize(
+            sourceWidth, sourceHeight, MAX_VIRTUAL_DISPLAY_EDGE,
+            (w, h) -> candidate.supportsSizeAndRate(w, h, fps));
+        if (size == null) return false;
+        width = size[0];
+        height = size[1];
+        recycleCaptureBuffers();
+        return true;
+    }
+
     synchronized boolean attachVideoSurface(Surface surface) {
         if (mediaProjection == null || surface == null || width <= 0 || height <= 0 || densityDpi <= 0) {
             return false;

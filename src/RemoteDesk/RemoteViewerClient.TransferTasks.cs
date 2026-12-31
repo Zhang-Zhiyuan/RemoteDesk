@@ -144,11 +144,13 @@ internal sealed partial class RemoteViewerClient
     private void FinishFileTransferTask(FileTransferTaskContext? task, RemoteFileTransferTaskState state,
         string status, string? destination = null, IReadOnlyList<string>? localFiles = null)
     {
+        // Read metadata once, outside the transfer lock and the UI refresh loop.
+        var saved = ReceivedFileStamp.Capture(localFiles);
         UpdateFileTransferTask(task, value => value with
         {
             State = state, Status = status, CanCancel = false,
             Destination = destination ?? value.Destination,
-            LocalFiles = localFiles ?? Array.Empty<string>()
+            LocalFiles = saved
         });
     }
 
@@ -204,6 +206,19 @@ internal sealed partial class RemoteViewerClient
             FinishFileTransferTask(task, RemoteFileTransferTaskState.Cancelled,
                 "已取消；已保存的文件保留，正在保存的文件请核对接收目录。");
             throw new RemoteFileTransferCancelledException();
+        }
+        catch (OperationCanceledException ex) when (ownerToken.IsCancellationRequested)
+        {
+            // A disconnect cancels the writer queue and the receipt wait. It
+            // is a transport failure, not a user cancellation or form close.
+            string message = task.Snapshot.State switch
+            {
+                RemoteFileTransferTaskState.Queued => "连接已断开，未开始发送。请重新连接后再试。",
+                RemoteFileTransferTaskState.AwaitingReceipt => "连接已断开，保存状态未确认，请检查远端接收目录后再重试。",
+                _ => "连接已断开，文件传输未完成，请重新连接后再试。"
+            };
+            FinishFileTransferTask(task, RemoteFileTransferTaskState.Failed, message);
+            throw new IOException(message, ex);
         }
         catch (Exception ex)
         {

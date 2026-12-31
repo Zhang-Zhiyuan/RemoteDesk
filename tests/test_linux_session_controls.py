@@ -852,6 +852,28 @@ class SessionPanelTests(unittest.TestCase):
         self.ui = self.viewer = self.root = None
         gc.collect()
 
+    def test_late_text_does_not_replace_new_file_selection_even_without_utf8_string(self):
+        ui = app.RemoteDeskLinuxApp.__new__(app.RemoteDeskLinuxApp)
+        ui.root, ui.viewer, ui.closing = self.root, self.viewer, False
+        ui._set_viewer_status = mock.Mock()
+        self.root.clipboard_clear()
+        for previous in (None, "file:///tmp/old-file"):
+            if previous:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(previous, type="text/uri-list")
+            with mock.patch.object(self.viewer, "request_clipboard") as send:
+                ui.viewer_clipboard(read=True)
+                request = self.viewer.clipboard_latest = app.ViewerClipboardRequest(
+                    True, send.call_args.kwargs["baseline"], input_epoch=self.viewer.input_epoch)
+            self.root.clipboard_clear()
+            self.root.clipboard_append("file:///tmp/new-file", type="text/uri-list")
+            ui._apply_viewer_clipboard((request, "stale text"))
+            self.assertEqual("file:///tmp/new-file", self.root.clipboard_get(type="text/uri-list"))
+        request = self.viewer.clipboard_latest = app.ViewerClipboardRequest(
+            True, ui._local_clipboard_baseline(), input_epoch=self.viewer.input_epoch)
+        ui._apply_viewer_clipboard((request, "fresh text"))
+        self.assertEqual("fresh text", self.root.clipboard_get())
+
     def test_copy_and_drag_require_complete_unchanged_local_files_and_selected_row(self):
         panel = self.ui.transfer_task_panel = TransferTaskPanel(self.ui)
         task = self.viewer.transfer_tasks._new("取回", "资料")
@@ -875,6 +897,13 @@ class SessionPanelTests(unittest.TestCase):
             panel.copy_button.invoke()
             self.assertEqual(list(uris), self.root.clipboard_get(type="text/uri-list").splitlines())
             self.assertEqual(["copy", *uris], self.root.clipboard_get(type="x-special/gnome-copied-files").splitlines())
+            self.root.clipboard_clear()
+            self.root.clipboard_append("before")
+            panel.tree.focus_force()
+            self.root.update()
+            panel.tree.event_generate("<Control-c>")
+            self.root.update()
+            self.assertEqual(list(uris), self.root.clipboard_get(type="text/uri-list").splitlines())
             paths[1].unlink()
             self.root.clipboard_clear()
             self.root.clipboard_append("preserved")
