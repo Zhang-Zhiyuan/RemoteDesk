@@ -348,21 +348,30 @@ test('Windows drive spellings preserve the original pixels without equating diff
 });
 
 function desktopPanel() {
-    const p = panel(), reads = [];
+    const p = panel(), reads = [], live = new Set();
     for (const id of ['filePreview','fileDevice','filePath','hostName','fileCancel','fileRead','fileStatus'])
         p.elements[id] = p.ctx.document.createElement('div');
     p.elements.hostName.textContent = 'Test desktop';
     p.ctx.AbortController = AbortController;
+    p.ctx.URL = {
+        createObjectURL(blob) {
+            assert.equal(blob.type,'image/png');
+            const url = 'blob:preview-'+reads.length;
+            live.add(url);
+            return url;
+        },
+        revokeObjectURL(url) { assert.ok(live.delete(url)); }
+    };
     p.ctx.Image = class {
         naturalWidth = 1;
         naturalHeight = 1;
-        async decode() { assert.equal(this.src,png); }
+        async decode() { assert.ok(live.has(this.src)); }
     };
-    p.ctx.uploadData = async (blob, header) => header ? blob.arrayBuffer() : png;
+    p.ctx.uploadData = async (blob, header) => { assert.ok(header); return blob.arrayBuffer(); };
     p.ctx.read = (path,request) => new Promise((resolve,reject) => reads.push({path,request,resolve,reject}));
     vm.runInContext('requestImagePreview = path => confirmFilePreview(path,read)',p.ctx);
     const [button] = p.render({path:'c:/work/chart.png'});
-    return {...p, reads, button, open:() => button.onclick({isTrusted:true}),
+    return {...p, reads, live, button, open:() => button.onclick({isTrusted:true}),
         confirm:() => p.elements.fileRead.onclick({isTrusted:true}),
         png: () => new Blob([Buffer.from(png.split(',')[1],'base64')],{type:'image/png'})};
 }
@@ -387,15 +396,59 @@ test('desktop path reads require exact-path confirmation, never run on arrival a
     assert.equal(e.filePreview.open,false);
     assert.equal(e.filePath.textContent,'');
     assert.equal(e.preview.open,true);
-    assert.equal(e.original.src,png);
+    assert.deepEqual([...p.live],[e.original.src]);
     p.ctx.disconnectImages();
     p.ctx.resumeImages();
     assert.equal(e.preview.open,true);
     assert.equal(p.reads.length,1);
+    assert.equal(p.live.size,1);
     p.ctx.resetImages();
+    assert.equal(p.live.size,0);
     assert.equal(e.preview.open,false);
     assert.equal(e.original.src,undefined);
     assert.deepEqual(p.requests,[]);
+});
+
+test('a timed out desktop image can be retried explicitly in the same confirmation', async () => {
+    const p = desktopPanel();
+    p.open();
+    const first = p.confirm();
+    p.reads[0].request.abort();
+    p.reads[0].reject(Error());
+    await first;
+    assert.match(p.elements.fileStatus.textContent,/超时/);
+    assert.equal(p.elements.fileRead.disabled,false);
+    assert.equal(p.reads.length,1);
+    const next = p.confirm();
+    assert.ok(!p.reads[1].request.signal.aborted);
+    p.reads[1].resolve(p.png());
+    await next;
+    assert.ok(p.elements.preview.open);
+    p.ctx.closeImage();
+    assert.equal(p.live.size,0);
+});
+
+test('desktop binary previews release their URL when decoding fails or a dialog is dismissed mid-decode', async () => {
+    for (const cancel of [false,true]) {
+        const p = desktopPanel();
+        let finish;
+        p.ctx.Image = class {
+            decode() { return new Promise((resolve,reject) => { finish = cancel ? resolve : reject; }); }
+        };
+        p.open();
+        const pending = p.confirm();
+        p.reads[0].resolve(p.png());
+        await tick();
+        assert.equal(p.live.size,1);
+        if (cancel) {
+            p.ctx.disconnectImages();
+            assert.equal(p.live.size,0);
+        }
+        finish();
+        await pending;
+        assert.ok(!p.elements.preview.open);
+        assert.equal(p.live.size,0);
+    }
 });
 
 test('closing, changing thread and disconnecting cancel pending reads and ignore late desktop pixels', async () => {

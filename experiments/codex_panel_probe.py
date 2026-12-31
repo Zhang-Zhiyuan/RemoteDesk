@@ -91,7 +91,12 @@ async def run(destination, disconnect_test=False, preview_image=None):
         model.answer = "远端会话验证通过。"
         if preview_image:
             shutil.copyfile(preview_image, workspace / "图 1.png")
+            generated = workspace / ".codex/generated_images/turn"
+            generated.mkdir(parents=True)
+            shutil.copyfile(preview_image, generated / "_参考图 (1).png")
             model.answer += (f"\n\n![相对路径](图%201.png)\n\n[绝对路径]({workspace}/图%201.png)"
+                             "\n\n![未转义的路径](.codex/generated_images/turn/_参考图 (1).png)"
+                             "\n\n" r"![仅核对路径](C:\QA Project\.codex\generated_images\turn\_盘符 (1).png)"
                              f"\n\n[缺失图片]({workspace}/missing.png)")
         (home / "config.toml").write_text(f'''model = "gpt-5.4"
 model_provider = "test"

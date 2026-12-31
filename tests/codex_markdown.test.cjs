@@ -299,6 +299,57 @@ test('Android relative image links are scoped to the displayed project, includin
     assert.deepEqual(sources,[]);
 });
 
+test('local Markdown images preserve Windows separators before punctuation and accept plain spaces', () => {
+    for (const android of [true,false]) {
+        const paths = [];
+        const {body,sources,ctx} = panel(android,{closed:false,read:value=>paths.push(value)});
+        vm.runInContext('requestImagePreview = read',ctx);
+        const md = String.raw`![生成图](C:\Users\qa\.codex\generated_images\t\ig_1.png)
+![项目](.\_fig.png) [目录](<D:\Doc Files\_snap.jpg>)
+![图](C:\QA Results\图 (1).png) ![图](./sub folder/result 2.webp)
+[引用][img] ![已转义](C:\\Dir\\_file.png)
+![标题](C:\demo\test.png "one.png")
+
+[img]: D:\work\_screen.png`;
+        ctx.renderMarkdown(body,md,String.raw`\\?\C:\Project`);
+        assert.deepEqual(paths,[]);
+        for (const b of body.all('button')) b.onclick({isTrusted:true});
+        assert.deepEqual(paths,['C:/Users/qa/.codex/generated_images/t/ig_1.png','C:/Project/_fig.png',
+            'D:/Doc Files/_snap.jpg','C:/QA Results/图 (1).png','C:/Project/sub folder/result 2.webp',
+            'D:/work/_screen.png','C:/Dir/_file.png','C:/demo/test.png']);
+        assert.deepEqual(sources,[]);
+    }
+});
+
+test('unquoted local pictures cannot consume other links, titles, web URLs or code', () => {
+    const paths = [];
+    const {body,sources,ctx} = panel(false,{closed:false,read:value=>paths.push(value)});
+    vm.runInContext('requestImagePreview = read',ctx);
+    ctx.renderMarkdown(body,'![ok](/tmp/result plot (2).png) ![a](../a b.png) ![b](https://example.com/a b.png) ' +
+        '![d](//server/share/a b.png) [title](doc.txt "sample image.png") [tail](https://example.com/foo) ' +
+        '![bad](x [another](a b.png) \x60![code](/tmp/a b.png)\x60','/work');
+    for (const b of body.all('button')) b.onclick({isTrusted:true});
+    assert.deepEqual(paths,['/tmp/result plot (2).png','/work/a b.png']);
+    assert.equal(body.all('a').at(-1).href,'https://example.com/foo');
+    assert.deepEqual(sources,[]);
+    assert.equal(ctx.imagePath(String.raw`\\?\C:\temp\shots\a.png`),'C:/temp/shots/a.png');
+    for (const bad of [String.raw`\\?\UNC\host\share\a.png`,String.raw`\\.\C:\temp\a.png`,String.raw`\\?\C:\..\a.png`])
+        assert.equal(ctx.imagePath(bad),'');
+});
+
+test('Windows path repairs preserve escaped parentheses and reject obscured parent segments', () => {
+    const paths = [];
+    const {body,ctx} = panel(false,{closed:false,read:value=>paths.push(value)});
+    vm.runInContext('requestImagePreview = read',ctx);
+    const md = String.raw`![one](./figs/fig\(1\).png) ![two](C:/Users/John/fig\(2\).png)
+![three](C:\Users\John\fig\(3\).png) ![four](.\sub dir\_fig\(4\).png)
+![up](C:\dir\..\_foo.png) ![up2](.\..\_fig.png)`;
+    ctx.renderMarkdown(body,md,'C:/work');
+    for (const b of body.all('button')) b.onclick({isTrusted:true});
+    assert.deepEqual(paths,['C:/work/figs/fig(1).png','C:/Users/John/fig(2).png','C:/Users/John/fig(3).png',
+        'C:/work/sub dir/_fig(4).png']);
+});
+
 test('relative preview does not turn traversal, network locations or ambiguous paths into local images', () => {
     const {ctx} = panel();
     for (const cwd of ['/work','C:\\work']) {

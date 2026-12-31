@@ -71,6 +71,65 @@ class PreviewTests(unittest.TestCase):
         store.open.assert_called_once_with(path, "rb", bufsize=0)
         self.assertTrue(store.stream.closed)
 
+    def test_small_images_need_only_one_data_request_plus_the_eof_check(self):
+        for size in (len(PNG), 32768):
+            store = Storage(contents=PNG.ljust(size, b"\0"))
+            store.stream.read = Mock(wraps=store.stream.read)
+            codex._read_image(store, IMAGE)
+            self.assertEqual([(size,), (1,)], [call.args for call in store.stream.read.call_args_list])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires the Linux Paramiko dependency")
+    def test_partial_data_replies_fill_only_missing_bytes_and_keep_eof_check(self):
+        from paramiko import Message
+        contents = PNG + bytes(range(251)) * 500
+        store = Storage(contents=contents)
+        store.stream.handle = b"file"
+        store.stream.read = Mock(wraps=store.stream.read)
+        store._async_request, store._read_response = Mock(), Mock()
+        def short_batch(client, method, expected, requests):
+            return [Message(Message().add_string(contents[int(offset):int(offset) + size - 1]).asbytes())
+                    for handle, offset, size in requests]
+        with patch("paramiko.SFTPAttributes._from_msg", None), patch.object(codex, "_image_batch", short_batch):
+            self.assertEqual((contents, "image/png"), codex._read_image(store, IMAGE))
+        self.assertEqual([(32768,), (1,), (1,), (1,), (1,)], [call.args for call in store.stream.read.call_args_list])
+        self.assertEqual(["/home", "/home/demo", IMAGE] * 2, store.seen)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires the Linux Paramiko dependency")
+    def test_only_closed_file_recheck_batches_metadata_and_preserves_reply_order(self):
+        from paramiko import Message
+        from paramiko.sftp import CMD_ATTRS, CMD_LSTAT
+
+        path = "/C:/" + "目录/" * 34 + "图.png"
+        for changed in (None, 7, 34):
+            store = Storage(path)
+            queued, depths = [], []
+
+            def request(receiver, kind, name):
+                self.assertTrue(store.stream.closed)
+                self.assertEqual(kind, CMD_LSTAT)
+                self.assertEqual(name.decode(), store.seen[len(depths)])
+                seq = len(depths)
+                queued.append((receiver, seq))
+                depths.append(len(queued))
+                return seq
+
+            def reply():
+                receiver, seq = queued.pop()
+                mode = stat.S_IFLNK if changed == seq else stat.S_IFREG if seq == 34 else stat.S_IFDIR
+                data = Message().add_int(13).add_int64(len(PNG)).add_int(mode).add_int(1).add_int(1)
+                receiver._async_response(CMD_ATTRS, Message(data.asbytes()), seq)
+
+            store._async_request, store._read_response = request, reply
+            if changed is not None:
+                with self.assertRaises(codex.PreviewError):
+                    codex._read_image(store, path)
+            else:
+                self.assertEqual((PNG, "image/png"), codex._read_image(store, path))
+                self.assertEqual(35, len(depths))
+                self.assertEqual(16, max(depths))
+            self.assertEqual(35, len(store.seen))
+            store.open.assert_called_once()
+
     def test_rejects_redirects_special_files_and_oversize_before_open(self):
         for target, info in (("/home", attrs(stat.S_IFLNK)), ("/home/demo", attrs(stat.S_IFLNK)),
                              (IMAGE, attrs(stat.S_IFLNK)), (IMAGE, attrs(stat.S_IFIFO)),
@@ -119,6 +178,9 @@ class PreviewTests(unittest.TestCase):
         with left, right:
             channel = codex._PreviewChannel(left, lambda: False)
             with self.assertRaises(codex.PreviewError) as error:
+                channel.send(b"cancelled")
+            self.assertEqual(410, error.exception.status)
+            with self.assertRaises(codex.PreviewError) as error:
                 channel.recv(4)
             self.assertEqual(410, error.exception.status)
             channel.active = lambda: True
@@ -131,6 +193,12 @@ class PreviewTests(unittest.TestCase):
             with self.assertRaises(codex.PreviewError) as error:
                 channel.recv(4)
             self.assertEqual(410, error.exception.status)
+            right.sendall(b"late")
+            channel = codex._PreviewChannel(left, lambda: True)
+            with patch.object(codex.time, "monotonic", side_effect=[channel.deadline - .01, channel.deadline + .01]):
+                with self.assertRaises(codex.PreviewError) as error:
+                    channel.recv(4)
+                self.assertEqual(504, error.exception.status)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux SSH control socket support")
     def test_private_master_is_discarded_and_not_reused_on_reconnect(self):
@@ -164,7 +232,8 @@ class PreviewTests(unittest.TestCase):
             self.assertIn("ProxyCommand=/bin/false", command)
             self.assertEqual("sftp", command[-1])
             return popen(["/usr/lib/openssh/sftp-server", "-R"], **kwargs)
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory, patch("subprocess.Popen", subsystem):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory, patch("subprocess.Popen", subsystem), \
+                patch("paramiko.SFTPFile.prefetch", side_effect=AssertionError("worker may outlive the SSH channel")):
             path = directory + "/图片 $';.png"
             for size in (len(PNG), 32785, 524313, codex.MAX_PREVIEW):
                 data = PNG.ljust(size, b"\x00")

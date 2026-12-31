@@ -204,7 +204,8 @@ function restoreTask(task, last) {
             if (!image) { task.generated.delete(id); continue; }
             // Preserve any identity fields first supplied by this history page.
             entry.image = image;
-            renderImages(body,[image]);
+            const inputs = Array.from(body.gallery.children).slice(1).map(card => card.imageSource);
+            renderImages(body,[image,...inputs]);
         }
     }
     if (pinned) box.scrollTop = box.scrollHeight;

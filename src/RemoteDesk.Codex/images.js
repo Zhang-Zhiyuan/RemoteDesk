@@ -15,8 +15,14 @@ function rasterUrl(value) {
 }
 
 let requestImagePreview;
+// Some Windows app-server builds report a verbatim drive path. SFTP needs
+// the ordinary drive form. Never strip UNC shares or other device prefixes.
+function drivePath(value) {
+    return typeof value === 'string' ? value.replace(/^\\\\\?\\(?=[a-z]:\\)/i,'') : value;
+}
 function imagePath(value, encoded = false, cwd = '') {
     if (typeof value !== 'string' || !value || value.length > 4096) return '';
+    if (!encoded) value = drivePath(value);
     if (/^file:\/\/\/(?!\/)/i.test(value)) {
         value = value.slice(7);
         encoded = true;
@@ -28,6 +34,7 @@ function imagePath(value, encoded = false, cwd = '') {
     // A relative link is meaningful only in the project that produced it.
     // Never use the page origin, a local directory or a different thread.
     if (!/^(?:\/|[a-z]:[\\/])/i.test(value)) {
+        cwd = drivePath(cwd);
         if (typeof cwd !== 'string' || !cwd || cwd.length > 2048 || /^[\\~]|:/.test(value)) return '';
         if (/^\/?[a-z]:[\\/]/i.test(cwd)) {
             cwd = cwd.replace(/\\/g,'/');
@@ -62,10 +69,15 @@ function pathButton(path, existing) {
 
 // On desktop the browser talks only to its own authenticated loopback panel.
 // Keep confirmation and cancellation separate from the Codex RPC read queue.
-let pendingFile;
+let pendingFile, previewObjectUrl;
+function revokePendingUrl(request) {
+    if (request.url) URL.revokeObjectURL(request.url);
+    request.url = null;
+}
 function cancelFilePreview() {
     if (!pendingFile) return false;
-    pendingFile.abort();
+    pendingFile.controller?.abort();
+    revokePendingUrl(pendingFile);
     pendingFile = null;
     el('filePreview').close();
     el('fileRead').onclick = null;
@@ -76,7 +88,7 @@ function confirmFilePreview(path, read) {
     if (pendingFile || imageOffline || closed || !imagePath(path) || el('preview').open) return;
     path = imageFileKey(path);
     const dialog = el('filePreview'), button = el('fileRead'), note = el('fileStatus');
-    const request = pendingFile = new AbortController();
+    const request = pendingFile = {};
     el('fileDevice').textContent = el('hostName').textContent;
     el('filePath').textContent = path;
     el('fileCancel').onclick = cancelFilePreview;
@@ -86,10 +98,11 @@ function confirmFilePreview(path, read) {
     button.onclick = async event => {
         if (!event.isTrusted || button.disabled || request !== pendingFile || !dialog.open || imageOffline || closed) return;
         button.disabled = true;
+        const controller = request.controller = new AbortController();
         note.hidden = false;
         note.textContent = '正在读取图片…';
         try {
-            const blob = await read(path,request);
+            const blob = await read(path,controller);
             if (request !== pendingFile) return;
             if (blob.size > 8 * 1024 * 1024 || !/^image\/(?:png|jpeg|webp|gif)$/.test(blob.type))
                 throw Error('远端没有返回支持的图片。');
@@ -103,18 +116,21 @@ function confirmFilePreview(path, read) {
             if (request !== pendingFile) return;
             const img = new Image();
             img.alt = path.split('/').pop();
-            img.src = await uploadData(blob);
-            if (request !== pendingFile) return;
+            // Keep the bounded response in binary form. Only local object
+            // URLs created here are allowed, never a URL from the transcript.
+            img.src = request.url = URL.createObjectURL(blob);
             await img.decode();
             if (request !== pendingFile) return;
+            previewObjectUrl = request.url;
+            request.url = null;
             cancelFilePreview();
             previewImage(img);
         } catch (error) {
+            revokePendingUrl(request);
             if (request !== pendingFile) return;
             button.disabled = false;
-            note.textContent = request.signal.aborted ? '读取超时。请关闭后重新打开图片。' :
+            note.textContent = controller.signal.aborted ? '读取超时。可点击“读取并预览”重试。' :
                 (error instanceof Error && error.name === 'Error' ? error.message : '无法预览这张图片，请检查连接和文件内容。');
-            if (request.signal.aborted) button.disabled = true;
         }
     };
     dialog.showModal();
@@ -149,8 +165,22 @@ function itemContent(item, threadId, turnId, cwd) {
             else text += '〔附件〕';
         }
     } else if (item.type === 'imageGeneration') {
-        if (item.status !== 'failed' && (item.result || item.imageRef || item.savedPath || item.fileId))
+        if (item.status !== 'failed' && (item.result || item.imageRef || item.savedPath || item.fileId)) {
             add(item,0,item.result,'生成的图片',item.savedPath);
+            // New app-server versions list the local references used by this
+            // generation. These paths are not the generated output or a copy
+            // of the original pixels. Offer separate, manual previews only.
+            if (requestImagePreview && Array.isArray(item.inputImages)) {
+                const seen = new Set([imageFileKey(images[0].path)]);
+                for (const input of item.inputImages) {
+                    const path = imagePath(input?.path,false,cwd);
+                    if (!path || seen.has(imageFileKey(path))) continue;
+                    seen.add(imageFileKey(path));
+                    images.push({path,label:'参考图',reference:true});
+                    if (images.length >= 9) break;
+                }
+            }
+        }
     } else if (item.type === 'imageView') {
         add(item,0,item.url,'查看的图片',item.path);
     } else if (item.type === 'agentMessage') {
@@ -211,6 +241,8 @@ function closeImage() {
     previewTarget = null;
     el('original').resetGestures?.();
     el('original').removeAttribute('src');
+    if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+    previewObjectUrl = null;
     el('original').alt = '';
     el('imageTitle').textContent = '';
     return true;
@@ -381,6 +413,7 @@ function imageCard(source, index) {
     const {url, params, label, file} = source;
     if (!url && !params) {
         const preview = pathButton(imagePath(source.path));
+        if (preview && source.reference) preview.textContent = '查看参考图（当前文件） · ' + source.path.split('/').pop();
         if (preview) return preview;
         const note = document.createElement('small');
         note.textContent = file ? file + ' · 远端只保留了路径' : label + ' · 远端未提供可预览的图片';

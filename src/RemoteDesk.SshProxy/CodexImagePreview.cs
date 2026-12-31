@@ -209,11 +209,34 @@ internal static class CodexImagePreview
             return ((int)size, (flags & 8) == 0 ? 0 : (uint)attrs.Long()); // atime then mtime
         }
 
-        private async Task<(int Size, uint Modified)> InspectPath(string path, byte[] encoded)
+        private async Task<(int Size, uint Modified)> InspectPath(string path, byte[] encoded, bool recheck = false)
         {
-            for (int i = path.IndexOf('/', Drive.IsMatch(path) ? 4 : 1); i >= 0; i = path.IndexOf('/', i + 1))
-                Inspect(await Receive(Attrs, await Send(Lstat, Utf8.GetBytes(path[..i]))), directory: true);
-            var file = Inspect(await Receive(Attrs, await Send(Lstat, encoded)));
+            // Before OPEN, validate each parent before descending. After CLOSE
+            // all paths have been checked once and no more content can be read.
+            // Pipeline only the repeated metadata checks to avoid a second full
+            // round trip per directory on deep projects over a slow relay.
+            int window = recheck ? 16 : 1;
+            int slash = path.IndexOf('/', Drive.IsMatch(path) ? 4 : 1);
+            var pending = new Dictionary<uint, bool>();
+            bool sentFile = false;
+            (int Size, uint Modified) file = default;
+            while (!sentFile)
+            {
+                while (!sentFile && pending.Count < window)
+                {
+                    bool directory = slash >= 0;
+                    pending.Add(await Send(Lstat, directory ? Utf8.GetBytes(path[..slash]) : encoded), directory);
+                    if (directory) slash = path.IndexOf('/', slash + 1);
+                    else sentFile = true;
+                }
+                while (pending.Count > 0)
+                {
+                    var reply = await Receive(Attrs);
+                    if (!pending.Remove(reply.Id, out bool isDirectory)) throw new IOException();
+                    var attributes = Inspect(reply, isDirectory);
+                    if (!isDirectory) file = attributes;
+                }
+            }
             var real = await Receive(Name, await Send(RealPath, encoded));
             if (real.Number() != 1 || !real.Bytes().SequenceEqual(encoded))
                 throw new Rejected("只支持原路径下的普通图片文件。");
@@ -255,7 +278,7 @@ internal static class CodexImagePreview
             }
             if ((await Receive(Status, await Send(Read, handle, data.Length, 1))).Number() != 1 ||
                 (await Receive(Status, await Send(Close, handle))).Number() != 0 ||
-                before != await InspectPath(path, encoded))
+                before != await InspectPath(path, encoded, recheck: true))
                 throw new Rejected("图片已变化，请重新确认。");
             return (data, mime!);
         }

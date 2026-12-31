@@ -26,7 +26,44 @@ function retryBundledParser() {
 // Adapt this parser's delimiter scan only. Rewriting the source would also
 // change literal code, escaped stars, link destinations and copied text.
 const mdCjkWord = /[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
-function parseConversation(text, env) {
+// A Windows separator before punctuation (notably "\.codex" and "\_")
+// is normally consumed as a Markdown escape. Work only on the destination,
+// leaving prose, literal code and ordinary web links to the standard parser.
+function pictureDestination(parse, src, start, end, cwd) {
+    const original = parse(src,start,end);
+    if (!requestImagePreview || start >= end || /^<?(?:data:|https?:|\/\/)/i.test(src.slice(start,start+9))) return original;
+    const local = src.slice(start,Math.min(end,start+4098));
+    const angled = local[0] === '<';
+    const path = angled ? local.slice(1) : local;
+    const windows = /^(?:file:\/\/)?\/?[a-z]:\\/i.test(path) ||
+        (/^\/?[a-z]:[\\/]/i.test(cwd) && /^[^:\/\\<>\r\n)]+\\/.test(path));
+    // Preserve already escaped separators and parentheses in the filename.
+    const candidate = windows ? local.replace(/\\\\|\\[()]|\\/g,seq => seq.length === 2 ? seq : '/') : local;
+    if (candidate !== local) {
+        const fixed = parse(candidate,0,candidate.length);
+        // If the preserved separators expose "..", let imagePath reject it.
+        // Falling back to the escaped name can point at a different file.
+        if (fixed.ok && /\.(?:png|jpe?g|gif|webp)$/i.test(fixed.str)) return {...fixed,pos:fixed.pos+start};
+    }
+    // Some replies leave spaces in unquoted image destinations. Only extend
+    // an inline link up to its matching ')' on this line, never into a title.
+    if (angled || !original.ok || src[original.pos] !== ' ' || !/\]\(\s*$/.test(src.slice(Math.max(0,start-12),start)) ||
+        imagePath(original.str,true,cwd)) return original;
+    let depth = 0;
+    for (let i=0; i<candidate.length; ++i) {
+        const ch = candidate[i];
+        if (ch === '\n' || ch === '\r' || ch === '<' || ch === '>' || ch === '"' || ch === '[' || ch === ']') break;
+        if (ch === '\\' && /[()\\]/.test(candidate[i+1])) { ++i; continue; }
+        if (ch === '(' && ++depth > 32) break;
+        if (ch === ')' && depth-- === 0) {
+            const str = candidate.slice(0,i).trimEnd().replace(/\\([()\\])/g,'$1');
+            if (imagePath(str,true,cwd)) return {ok:true,pos:start+i,str};
+            break;
+        }
+    }
+    return original;
+}
+function parseConversation(text, env, cwd) {
     if (!conversationParser) {
         conversationParser = markdownit({html:false, breaks:true, linkify:true, maxNesting:20});
         // A repository filename such as README.md is not a web address.
@@ -49,7 +86,11 @@ function parseConversation(text, env) {
             }
         };
     }
-    return conversationParser.parse(text, env);
+    const helpers = conversationParser.helpers;
+    const parse = helpers.parseLinkDestination;
+    helpers.parseLinkDestination = (src,start,end) => pictureDestination(parse,src,start,end,cwd);
+    try { return conversationParser.parse(text, env); }
+    finally { helpers.parseLinkDestination = parse; }
 }
 
 function mdElement(tag, className, text) {
@@ -335,7 +376,7 @@ function boundedMarkdown(text) {
 }
 
 function renderMarkdown(body, text, cwd = '') {
-    const root = requestImagePreview ? cwd : '';
+    const root = requestImagePreview ? drivePath(cwd) : '';
     if (body.mdImageRoot !== root) {
         body.mdImageRoot = root;
         body.mdOpenFence = body.mdBlocks = null;
@@ -362,7 +403,7 @@ function renderMarkdown(body, text, cwd = '') {
             throw Error('Parser unavailable');
         }
         const env = {};
-        const tokens = parseConversation(text, env);
+        const tokens = parseConversation(text, env,root);
         const lines = text.split(/\r\n?|\n/);
         const blocks = [], fragment = document.createDocumentFragment();
         const previous = body.mdBlocks || [];

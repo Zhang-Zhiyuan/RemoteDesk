@@ -138,13 +138,94 @@ class PreviewError(Exception):
         self.status = status
 
 
-def _inspect_image(sftp, path):
+def _can_batch(sftp):
+    # Paramiko has no public lstat batch API. Fall back to serial requests
+    # on clients without the asynchronous dispatcher used by readv().
+    return callable(getattr(sftp, "_async_request", None)) and callable(getattr(sftp, "_read_response", None))
+
+
+def _image_batch(sftp, command, expected, requests):
+    # Keep a single owner of the socket. Older Paramiko prefetch threads
+    # can still be writing to the channel when a failed read closes it.
+    if not 1 <= len(requests) <= 16:
+        raise ValueError()
+    received = [None] * len(requests)
+
+    class Replies:
+        def _async_response(self, kind, msg, seq):
+            if kind != expected or seq not in pending:
+                raise PreviewError(422, "图片已变化，请重新确认。")
+            received[pending.pop(seq)] = msg
+
+    replies = Replies()
+    pending = {sftp._async_request(replies, command, *args): index for index, args in enumerate(requests)}
+    while pending:
+        sftp._read_response()
+    return received
+
+
+def _image_stats(sftp, paths, recheck):
+    # Before OPEN, validate each parent before traversing it. Only after
+    # closing the file can we safely batch the duplicate metadata checks.
+    batchable = recheck and len(paths) > 1 and _can_batch(sftp)
+    if batchable:
+        from paramiko import SFTPAttributes
+        batchable = callable(getattr(SFTPAttributes, "_from_msg", None))
+    if not batchable:
+        for name in paths:
+            yield sftp.lstat(name)
+        return
+    from paramiko.sftp import CMD_LSTAT, CMD_ATTRS
+    for offset in range(0, len(paths), 16):
+        requests = [(name.encode("utf-8"),) for name in paths[offset:offset + 16]]
+        for msg in _image_batch(sftp, CMD_LSTAT, CMD_ATTRS, requests):
+            yield SFTPAttributes._from_msg(msg)
+
+
+def _image_blocks(sftp, stream, data, size):
+    if len(data) < size and _can_batch(sftp) and hasattr(stream, "handle"):
+        from paramiko import sftp_client
+        from paramiko.sftp import CMD_READ, CMD_DATA
+        # Paramiko 3 renamed its protocol's 64-bit offset type.
+        offset_type = getattr(sftp_client, "int64", None) or getattr(sftp_client, "long", None)
+        if offset_type:
+            while len(data) < size:
+                end = min(len(data) + 512 * 1024, size)
+                requests = [(stream.handle, offset_type(i), min(32768, end - i)) for i in range(len(data), end, 32768)]
+                for req, msg in zip(requests, _image_batch(sftp, CMD_READ, CMD_DATA, requests)):
+                    declared = msg.get_int()
+                    block = msg.get_remainder()
+                    if declared != len(block) or not 0 < declared <= req[2]:
+                        raise PreviewError(422, "图片内容不完整。")
+                    data.extend(block)
+                    if declared < req[2]:
+                        # SFTP permits a short DATA reply. All other replies
+                        # in this batch are already buffered, so refill only
+                        # this gap before appending the next offset.
+                        stream.seek(len(data))
+                        missing = req[2] - declared
+                        tail = stream.read(missing)
+                        if len(tail) != missing:
+                            raise PreviewError(422, "图片内容不完整。")
+                        data.extend(tail)
+            stream.seek(size)  # Synchronize the normal EOF check below.
+            return
+    while len(data) < size:
+        block = stream.read(min(32768, size - len(data)))
+        if not block:
+            raise PreviewError(422, "图片内容不完整。")
+        data.extend(block)
+
+
+def _inspect_image(sftp, path, recheck=False):
     # lstat checks only the last component. Reject links at every level.
     start = 4 if path[2:4] == ":/" else 1
-    for i in range(start, len(path)):
-        if path[i] == "/" and not stat.S_ISDIR(sftp.lstat(path[:i]).st_mode or 0):
+    parents = [path[:i] for i in range(start, len(path)) if path[i] == "/"]
+    stats = _image_stats(sftp, parents + [path], recheck)
+    for _ in parents:
+        if not stat.S_ISDIR(next(stats).st_mode or 0):
             raise PreviewError(422, "不支持链接或非目录路径。")
-    info = sftp.lstat(path)
+    info = next(stats)
     if not stat.S_ISREG(info.st_mode or 0) or sftp.normalize(path) != path:
         raise PreviewError(422, "只支持原路径下的普通图片文件。")
     if info.st_size is None or info.st_size < 16:
@@ -161,7 +242,14 @@ def _read_image(sftp, path):
         info = stream.stat()
         if not stat.S_ISREG(info.st_mode or 0) or (info.st_size, info.st_mtime) != before:
             raise PreviewError(422, "图片已变化，请重新确认。")
-        header = stream.read(16)
+        # Validate the first ordinary SFTP block before prefetching more.
+        # Reading just the 16-byte signature used to cost another full relay
+        # round trip even for icons and small screenshots.
+        first = min(size, 32768)
+        data = bytearray(stream.read(first))
+        if len(data) != first:
+            raise PreviewError(422, "图片内容不完整。")
+        header = data[:16]
         ext = path.rsplit(".", 1)[1].lower()
         if ext == "png" and header == b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
             mime = "image/png"
@@ -173,19 +261,11 @@ def _read_image(sftp, path):
             mime = "image/webp"
         else:
             raise PreviewError(422, "图片格式与扩展名不符。")
-        data = bytearray(header)
-        while len(data) < size:
-            # Pipeline at most 16 reads even on older packaged Paramiko versions.
-            end = min(len(data) + 512 * 1024, size)
-            if end - len(data) > 32768:
-                stream.prefetch(file_size=end)
-            data.extend(stream.read(end - len(data)))
-            if len(data) != end:
-                raise PreviewError(422, "图片内容不完整。")
+        _image_blocks(sftp, stream, data, size)
         if stream.read(1):
             raise PreviewError(422, "图片大小已变化。")
     # SFTP v3 has no atomic no-follow open. Recheck the path after reading.
-    if _inspect_image(sftp, path) != before:
+    if _inspect_image(sftp, path, recheck=True) != before:
         raise PreviewError(422, "图片已变化，请重新确认。")
     return data, mime
 
@@ -201,6 +281,10 @@ class _PreviewChannel:
         return "image"
 
     def send(self, data):
+        if not self.active():
+            raise PreviewError(410, "已取消读取图片。")
+        if time.monotonic() >= self.deadline:
+            raise PreviewError(504, "读取远端图片超时。")
         return self.sock.send(data)
 
     def recv(self, count):
@@ -215,9 +299,13 @@ class _PreviewChannel:
                 continue
             # The user may have dismissed the preview while we waited for
             # a directory or file check. Do not advance to OPEN in that case.
-            if self.active():
-                return data
-            break
+            if not self.active():
+                break
+            # A reply can arrive after the deadline but before the socket
+            # timeout. Do not let that reply authorize the next SFTP request.
+            if time.monotonic() >= self.deadline:
+                raise PreviewError(504, "读取远端图片超时。")
+            return data
         raise PreviewError(410, "已取消读取图片。")
 
     def close(self):

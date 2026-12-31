@@ -187,4 +187,55 @@ public sealed class CodexImagePreviewTests
             .. Attrs(12, 0x4000), .. Attrs(13, size: bytes.Length), .. Name(14)]);
         Assert.Equal(bytes, ok.Data);
     }
+
+    // Each time the client waits for another reply after a write, a relay
+    // must cover one network round trip. Count these without wall-clock sleeps.
+    private sealed class Trips(byte[] replies, MemoryStream requests) : MemoryStream(replies)
+    {
+        private long last;
+        public int Count { get; private set; }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            if (requests.Length != last)
+            {
+                last = requests.Length;
+                ++Count;
+            }
+            return base.ReadAsync(buffer, token);
+        }
+    }
+
+    [Fact]
+    public async Task DeepWindowsPathPipelinesOnlyRechecksAndRejectsAChangedParent()
+    {
+        const int depth = 40;
+        string path = "/C:/" + string.Concat(Enumerable.Repeat("folder/", depth)) + "结果 1.png";
+        async Task<int> ReadPath(bool changed)
+        {
+            var script = new List<byte>(Hello);
+            int id = 0;
+            for (int i = 0; i < depth; ++i) script.AddRange(Attrs(++id, 0x4000));
+            script.AddRange(Attrs(++id));
+            script.AddRange(Name(++id, path));
+            script.AddRange(Packet(102, ++id, Bytes([99])));
+            script.AddRange(Attrs(++id));
+            script.AddRange(Packet(103, ++id, Bytes(Png)));
+            script.AddRange(Packet(101, ++id, U32(1)));
+            script.AddRange(Packet(101, ++id, U32(0)));
+            // Reverse each batch, including the batch containing the file.
+            foreach (var group in Enumerable.Range(0, depth + 1).Chunk(16))
+            {
+                foreach (int i in group.Reverse())
+                    script.AddRange(Attrs(id + i + 1, i == depth ? 0x8000 : changed && i == 1 ? 0xa000 : 0x4000));
+            }
+            script.AddRange(Name(id + depth + 2, path));
+            using var sent = new MemoryStream();
+            using var replies = new Trips(script.ToArray(), sent);
+            var result = await new CodexImagePreview.Sftp(replies, sent, CancellationToken.None).FetchAsync(path);
+            Assert.Equal(Png, result.Data);
+            return replies.Count;
+        }
+        Assert.Equal(52, await ReadPath(false)); // 90 serial trips would exceed 30 s at 350 ms RTT.
+        await Assert.ThrowsAsync<CodexImagePreview.Rejected>(() => ReadPath(true));
+    }
 }

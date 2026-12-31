@@ -2121,6 +2121,18 @@ test('Windows path to file URI changes still match the background generation in 
     assert.equal(run("paths.length"),0);
 });
 
+test('restoring a completed generation keeps its manual input previews separate from the result', async () => {
+    const {run} = await generationPanel();
+    run(`slot.inputImages=[{path:'/work/source.png'}, {path:'/work/source.png'}, {path:slot.savedPath},
+        {path:'../up.jpg'}, {path:'https://example.test/x.png'}]; notify(live); complete(slot)`);
+    await run("openThread({id:'a'},false)");
+    assert.equal(run("card().imageSource.url === 'data:image/png;base64,' + png"),true);
+    assert.equal(run("rows.get('plot').gallery.children.length"),2);
+    assert.equal(run("rows.get('plot').gallery.children[1].imageSource.path"),'/work/source.png');
+    assert.match(run("rows.get('plot').gallery.children[1].textContent"),/参考图/);
+    assert.equal(run("paths.length || calls.filter(([m]) => m === 'thread/images/read').length"),0);
+});
+
 test('returning to a completed background turn fills only its matching path with the received raster', async () => {
     for (const event of ['notify(live); complete()', 'complete(live)', 'notify(live); complete(slot)']) {
         const {run} = await generationPanel();
