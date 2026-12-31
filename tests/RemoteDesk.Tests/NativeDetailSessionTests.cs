@@ -49,9 +49,17 @@ public sealed class NativeDetailSessionTests
             int index = tile.Bounds.Y / 128 * context.Columns + tile.Bounds.X / 128;
             Assert.Equal((byte)(index + 1), tile.Rgba.Span[0]);
         }
-        Assert.Equal(ulong.MaxValue, receiver.ReadReceipt(context, 0).Tiles);
-        Assert.Equal(ulong.MaxValue, receiver.ReadReceipt(context, 1).Tiles);
-        Assert.Equal(0x7fUL, receiver.ReadReceipt(context, 2).Tiles);
+        for (int page = 0; page < 3; page++)
+        {
+            // Present wakes the worker. ReadReceipt deliberately returns the
+            // default tuple during contention. Only retry that busy result,
+            // and check the first available mask, even if it is empty.
+            (long Sequence, ulong Tiles, int Page) receipt = default;
+            await Until(() => (receipt = receiver.ReadReceipt(context, page)).Sequence != 0);
+            Assert.Equal(2, receipt.Sequence);
+            Assert.Equal(page, receipt.Page);
+            Assert.Equal(page == 2 ? 0x7fUL : ulong.MaxValue, receipt.Tiles);
+        }
         receiver.Invalidate();
         Assert.Equal(0, receiver.ReadReceipt(context, 2).Sequence);
     }
