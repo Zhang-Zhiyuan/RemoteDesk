@@ -2,6 +2,18 @@ package com.remotedesk.agent;
 
 /** Synthetic, private documents for exercising the real ContentResolver path. */
 public final class ViewerFilesProbeProvider extends android.content.ContentProvider {
+    private static volatile java.util.concurrent.CountDownLatch documentGate;
+
+    static void gateDocument() {
+        documentGate = new java.util.concurrent.CountDownLatch(1);
+    }
+
+    static void releaseDocument() {
+        java.util.concurrent.CountDownLatch gate = documentGate;
+        documentGate = null;
+        if (gate != null) gate.countDown();
+    }
+
     @Override public boolean onCreate() { return true; }
     @Override public String getType(android.net.Uri uri) { return "application/octet-stream"; }
     private int index(android.net.Uri uri) {
@@ -19,6 +31,24 @@ public final class ViewerFilesProbeProvider extends android.content.ContentProvi
     private int length(int index) { return index == 2 ? 8 * 1024 * 1024 : (index + 1) * 1024; }
     @Override public android.os.ParcelFileDescriptor openFile(android.net.Uri uri, String mode) throws java.io.FileNotFoundException {
         int index = index(uri);
+        // Hold the synthetic large document after its first chunk. The test can
+        // now cancel before COMPLETE without racing UIAutomator or socket buffers.
+        java.util.concurrent.CountDownLatch gate = documentGate;
+        if (index == 2 && gate != null) {
+            return openPipeHelper(uri, getType(uri), null, gate, (pipe, source, type, options, release) -> {
+                try (java.io.OutputStream output = new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe)) {
+                    byte[] chunk = new byte[32 * 1024];
+                    java.util.Arrays.fill(chunk, (byte)(index + 1));
+                    output.write(chunk);
+                    if (!release.await(20, java.util.concurrent.TimeUnit.SECONDS)) return;
+                    for (int n = chunk.length; n < length(index); n += chunk.length) output.write(chunk);
+                } catch (InterruptedException stop) {
+                    Thread.currentThread().interrupt();
+                } catch (java.io.IOException closed) {
+                    // Cancelling closes the document reader early.
+                }
+            });
+        }
         java.io.File file = new java.io.File(getContext().getCacheDir(), "synthetic-upload-" + index);
         try (java.io.FileOutputStream output = new java.io.FileOutputStream(file)) {
             byte[] bytes = new byte[1024]; java.util.Arrays.fill(bytes, (byte)(index + 1));

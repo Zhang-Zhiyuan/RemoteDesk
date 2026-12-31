@@ -27,7 +27,9 @@ public final class ViewerProbeReceiver extends BroadcastReceiver {
         try {
             AndroidViewerChrome chrome=(AndroidViewerChrome)ViewerProbeApplication.field(viewer,"chrome");
             View frame=(View)ViewerProbeApplication.field(viewer,"viewerFrame");
-            if ("block_writes".equals(action)) {
+            if ("gate_document".equals(action)) ViewerFilesProbeProvider.gateDocument();
+            else if ("release_document".equals(action)) ViewerFilesProbeProvider.releaseDocument();
+            else if ("block_writes".equals(action)) {
                 Object owner = ViewerProbeApplication.field(viewer,"connectionOwner");
                 Object lock = ViewerProbeApplication.field(owner,"writeLock");
                 java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
@@ -57,8 +59,10 @@ public final class ViewerProbeReceiver extends BroadcastReceiver {
                 if (!intent.getBooleanExtra("single", false)) result.setClipData(clip);
                 viewer.onActivityResult(701, android.app.Activity.RESULT_OK, result);
             } else if ("clipboard_paste".equals(action) || "clipboard_send".equals(action)) {
-                java.lang.reflect.Method request = viewer.getClass().getDeclaredMethod("requestClipboard", boolean.class, boolean.class, boolean.class);
-                request.setAccessible(true); request.invoke(viewer, false, "clipboard_paste".equals(action), false);
+                Object owner = ViewerProbeApplication.field(viewer, "connectionOwner");
+                java.lang.reflect.Method request = viewer.getClass().getDeclaredMethod("requestClipboard",
+                    owner.getClass(), boolean.class, boolean.class, boolean.class, String.class);
+                request.setAccessible(true); request.invoke(viewer, owner, false, "clipboard_paste".equals(action), false, null);
             } else if ("key_down".equals(action)) {
                 Object owner = ViewerProbeApplication.field(viewer,"connectionOwner");
                 java.lang.reflect.Method send = viewer.getClass().getDeclaredMethod("sendInput", owner.getClass(), int.class,int.class,int.class,int.class,int.class);

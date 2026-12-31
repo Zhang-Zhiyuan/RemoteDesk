@@ -44,7 +44,7 @@ def main():
     peer = {"inputs": [], "sets": [], "starts": [], "files": [], "cancelled": [], "connections": 0}
     stop = threading.Event()
     delay_clipboard = threading.Event()
-    slow_files = threading.Event()
+    first_chunk = threading.Event()
     omit_receipts = threading.Event()
     active = {}
     caps = (wire.CAPABILITY_REMOTE_DESKTOP | wire.CAPABILITY_INPUT_CONTROL | wire.CAPABILITY_CLIPBOARD_TEXT |
@@ -122,8 +122,7 @@ def main():
                                 incoming = wire.start_incoming_file_transfer(payload, received, True)
                             elif code == wire.CONTROL_FILE_TRANSFER_CHUNK:
                                 wire.write_incoming_file_chunk(payload, incoming)
-                                if slow_files.is_set():
-                                    time.sleep(.045)
+                                first_chunk.set()
                             elif code == wire.CONTROL_FILE_TRANSFER_CHECKSUM:
                                 wire.set_expected_file_checksum(payload, incoming)
                             elif code == wire.CONTROL_FILE_TRANSFER_COMPLETE:
@@ -191,6 +190,25 @@ def main():
         action("select_files", "--es", "indices", indices, "--ez", "single", str(single).lower())
         wait(lambda: any(n.get("text", "").startswith("确认发送 ") for n in tree().iter("node")))
 
+    def cancel_during_send(legacy=False):
+        # Gate the document provider, not the socket. Keep the first file
+        # incomplete until the actual cancel button and its UI have been tested.
+        first_chunk.clear()
+        action("gate_document")
+        try:
+            select("2,1"); tap("发送")
+            wait(first_chunk.is_set)
+            if not legacy:
+                screenshot("batch-progress")
+            tap("取消剩余")
+            if legacy:
+                wait(lambda: "当前文件将继续完成" in state().get("fileBatch", ""))
+                screenshot("legacy-finishing-current")
+                check("legacy peer clearly explains that only pending files are cancelled",
+                      "当前文件将继续完成" in state().get("fileBatch", ""))
+        finally:
+            action("release_document")
+
     threading.Thread(target=server, daemon=True).start()
     try:
         adb("shell", "am", "force-stop", PACKAGE)
@@ -252,12 +270,8 @@ def main():
         check("cancel rechecks queued file START after acquiring the shared write lock", len(peer["starts"]) == starts)
         tap("知道了")
 
-        slow_files.set()
         starts = len(peer["starts"])
-        select("2,1"); tap("发送")
-        wait(lambda: len(peer["starts"]) > starts)
-        screenshot("batch-progress")
-        tap("取消剩余")
+        cancel_during_send()
         wait(lambda: not state().get("fileBusy", True), 25)
         check("cancelling active batch leaves later file unstarted", len(peer["starts"]) == starts + 1 and "取消 2" in state().get("fileBatch", ""))
         screenshot("batch-cancelled"); tap("知道了")
@@ -266,17 +280,12 @@ def main():
         active["send"](wire.MESSAGE_CONTROL, wire.encode_device_info("无取消能力合成电脑", "Windows", caps & ~wire.CAPABILITY_FILE_TRANSFER_CANCEL))
         time.sleep(.5)
         starts, saved, cancelled = len(peer["starts"]), len(peer["files"]), len(peer["cancelled"])
-        select("2,1"); tap("发送")
-        wait(lambda: len(peer["starts"]) == starts + 1)
-        tap("取消剩余")
-        screenshot("legacy-finishing-current")
-        check("legacy peer clearly explains that only pending files are cancelled", "当前文件将继续完成" in state().get("fileBatch", ""))
+        cancel_during_send(legacy=True)
         wait(lambda: not state().get("fileBusy", True) and len(peer["files"]) == saved + 1, 30)
         check("peer without Cancel finishes the active file, withholds later file and sends no unsupported Cancel",
             len(peer["starts"]) == starts + 1 and len(peer["cancelled"]) == cancelled and "已确认保存 1" in state().get("fileBatch", "") and "取消 1" in state().get("fileBatch", ""))
         check("legacy active file completed with exact bytes", Path(peer["files"][-1]).read_bytes() == bytes([3]) * (8 * 1024 * 1024))
         screenshot("legacy-cancel-results"); tap("知道了")
-        slow_files.clear()
 
         omit_receipts.set()
         active["send"](wire.MESSAGE_CONTROL, wire.encode_device_info("旧版合成电脑", "Windows", caps & ~wire.CAPABILITY_FILE_TRANSFER_RECEIPT))
