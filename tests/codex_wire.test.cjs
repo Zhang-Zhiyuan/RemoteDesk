@@ -540,6 +540,45 @@ test('legacy image parameter rejection retries read only and remembers the fallb
         ['thread/turns/list','full',true],['thread/turns/list','full',undefined],['thread/turns/list','full',undefined]]);
 });
 
+test('legacy history omits only the rejected itemsView field and keeps paging and status checks', async () => {
+    const {ctx} = loadPanel(true);
+    const {calls,first} = await vm.runInContext(`(async()=>{
+        const calls=[];
+        rpc=async(method,p)=>{
+            calls.push([method,p.cursor,p.limit,p.itemsView,p.deferImages]);
+            if ('itemsView' in p) throw Object.assign(Error('unknown field "itemsView"'),{code:-32602});
+            return {data:[{id:'t'}],nextCursor:'older'};
+        };
+        const first=await turnPage('a','start');
+        await turnPage('a',first.nextCursor);
+        await turnPage('a',null,{statusOnly:true});
+        return {calls,first};
+    })()`,ctx);
+    assert.deepEqual(Array.from(calls,c=>Array.from(c)),[
+        ['thread/turns/list','start',6,'full',true],['thread/turns/list','start',6,undefined,true],
+        ['thread/turns/list','older',6,undefined,true],['thread/turns/list',null,1,undefined,true]]);
+    assert.ok(!first.data[0].imagesOmitted);
+});
+
+test('a legacy server without either optional history field stops after one oversized turn', async () => {
+    const {ctx} = loadPanel(true);
+    const calls = await vm.runInContext(`(async()=>{
+        const calls=[];
+        rpc=async(method,p)=>{
+            calls.push([p.cursor,p.limit,p.itemsView,p.deferImages]);
+            if ('deferImages' in p) throw Object.assign(Error('unknown field deferImages'),{code:-32602});
+            if ('itemsView' in p) throw Object.assign(Error('unknown field itemsView'),{code:-32602});
+            throw Object.assign(Error('large'),{code:-32090});
+        };
+        try { await turnPage('a','same'); }
+        catch(e) { if(e.code === -32090) return calls; throw e; }
+        throw Error('oversized turn should fail');
+    })()`,ctx);
+    assert.deepEqual(Array.from(calls,c=>Array.from(c)),[
+        ['same',6,'full',true],['same',6,'full',undefined],
+        ['same',6,undefined,undefined],['same',1,undefined,undefined]]);
+});
+
 test('history keeps generated, tool and follow-up images omitted by Codex summaries', async () => {
     const {run} = multitaskPanel();
     await run(`

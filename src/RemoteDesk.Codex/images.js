@@ -1,7 +1,7 @@
 'use strict';
 
-// Only display raster bytes returned by Codex. A path, file ID or Markdown
-// URL is never a reason to read an arbitrary file or contact a web server.
+// Only raster data returned by Codex enters the page. Path previews are
+// confirmed and displayed separately by Android, never fetched by the WebView.
 function rasterUrl(value) {
     if (typeof value !== 'string' || value.length > 8 * 1024 * 1024) return '';
     const payload = value.replace(/^data:image\/(?:png|jpe?g|gif|webp);base64,/i, '');
@@ -14,21 +14,52 @@ function rasterUrl(value) {
     return mime ? 'data:image/' + mime + ';base64,' + payload : '';
 }
 
+let requestImagePreview;
+function imagePath(value, encoded = false) {
+    if (typeof value !== 'string' || !value || value.length > 4096) return '';
+    if (/^file:\/\/\/(?!\/)/i.test(value)) {
+        value = value.slice(7);
+        encoded = true;
+    }
+    if (encoded) {
+        if (!/^(?:\/(?!\/)|[a-z]:)/i.test(value) || /[?#]/.test(value)) return '';
+        try { value = decodeURIComponent(value); } catch { return ''; }
+    }
+    if (/^\/?[a-z]:[\\/]/i.test(value)) value = value.replace(/\\/g,'/');
+    if (!/^(?:\/(?!\/)|[a-z]:\/).+\.(?:png|jpe?g|gif|webp)$/i.test(value) ||
+        /[\\*?%#\[\]\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|\/\/|\/\.{1,2}\//.test(value)) return '';
+    return value;
+}
+function pathButton(path, existing) {
+    if (!path || !requestImagePreview) return null;
+    const button = existing || document.createElement('button');
+    button.disabled = false;
+    button.type = 'button';
+    button.className = 'pathPreview';
+    button.textContent = '查看远端图片 · ' + path.split('/').pop();
+    button.onclick = event => {
+        if (event.isTrusted && button.isConnected && !closed && !imageOffline) requestImagePreview(path);
+    };
+    return button;
+}
+
 function itemContent(item, threadId, turnId) {
     const images = [];
     let text = '';
     function add(part, index, value, label, path) {
         const ref = part.imageRef;
         let params;
-        if (threadId && turnId && ref && ref.turnId === turnId && ref.itemId === item.id && ref.index === index) {
+        if (threadId && turnId && item.id && ref && ref.turnId === turnId && ref.itemId === item.id && ref.index === index &&
+            (ref.sourceKey == null || (typeof ref.sourceKey === 'string' && ref.sourceKey.length <= 1024))) {
             params = {threadId, turnId, itemId:item.id, index};
-            if (typeof ref.sourceKey === 'string' && ref.sourceKey.length <= 1024) params.sourceKey = ref.sourceKey;
+            if (ref.sourceKey != null) params.sourceKey = ref.sourceKey;
         }
         const url = rasterUrl(value);
+        if (!path && !url && imagePath(value)) path = value;
         const file = typeof path === 'string' ? path.split(/[\\/]/).pop() : '';
-        const attachment = item.type === 'userMessage' && threadId && turnId && item.id ?
-            JSON.stringify([threadId, turnId, item.id, index]) : null;
-        images.push({url, params, label, file, attachment});
+        const attachment = threadId && turnId && item.id && (!ref || params) ?
+            JSON.stringify([threadId, turnId, item.type, item.id, index]) : null;
+        images.push({url, params, label, file, attachment, path, fileId:part.fileId});
     }
     if (item.type === 'userMessage') {
         for (const [i, part] of (Array.isArray(item.content) ? item.content : []).entries()) {
@@ -163,6 +194,8 @@ function observeImage(card) {
 function imageCard(source, index) {
     const {url, params, label, file} = source;
     if (!url && !params) {
+        const preview = pathButton(imagePath(source.path));
+        if (preview) return preview;
         const note = document.createElement('small');
         note.textContent = file ? file + ' · 远端只保留了路径' : label + ' · 远端未提供可预览的图片';
         return note;
@@ -172,6 +205,9 @@ function imageCard(source, index) {
     card.disabled = true;
     card.textContent = card.placeholder = '图片 ' + (index + 1);
     function failed(message, retry = false) {
+        // A retained reference may have expired. A fallback must still wait
+        // for the user to tap it and confirm the exact file in native UI.
+        if (!closed && !imageOffline && pathButton(imagePath(card.imageSource?.path),card)) return;
         card.disabled = !retry;
         card.textContent = message + (retry ? ' · 点击重试' : '');
         card.onclick = retry ? () => enqueueImage(card) : null;
@@ -224,14 +260,19 @@ function imageCard(source, index) {
 }
 function sameImage(card, entry) {
     const prev = card?.imageSource;
-    if (!prev || prev.file !== entry.file || prev.label !== entry.label || prev.attachment !== entry.attachment) return false;
+    if (!prev || prev.label !== entry.label || prev.attachment !== entry.attachment) return false;
+    if ((prev.path && entry.path && prev.path !== entry.path) ||
+        (prev.fileId && entry.fileId && prev.fileId !== entry.fileId)) return false;
     const sameRef = JSON.stringify(prev.params) === JSON.stringify(entry.params);
-    if (sameRef && prev.url === entry.url) return true;
-    // Live user messages contain the bytes, history often only their reference.
-    // Reuse a decoded attachment for that exact content slot, never a changed key.
-    if (!entry.attachment || card.disabled || !card.firstElementChild || (prev.params && entry.params && !sameRef))
-        return false;
-    return entry.url ? entry.url === card.firstElementChild.src : Boolean(entry.params);
+    if (sameRef && prev.url === entry.url && prev.path === entry.path && prev.fileId === entry.fileId) return true;
+    // A completed turn may repeat a live item with only a path. Preserve its
+    // exact slot even before lazy decoding, but never mix two different keys.
+    if (!entry.attachment || (prev.params && entry.params && !sameRef)) return false;
+    const pixels = prev.url || card.firstElementChild?.src;
+    if (!pixels || (entry.url && entry.url !== pixels) || (!entry.url && !entry.params && !entry.path && !entry.fileId)) return false;
+    if (!card.firstElementChild && !card.observing) return false;
+    card.imageSource = {...prev, params:entry.params || prev.params, path:entry.path || prev.path, fileId:entry.fileId || prev.fileId};
+    return true;
 }
 function renderImages(body, images) {
     if (!images.length && !body.gallery) return;
@@ -247,11 +288,7 @@ function renderImages(body, images) {
     }
     for (let i = 0; i < images.length; i++) {
         const entry = images[i], old = gallery.children[i];
-        if (sameImage(old, entry)) {
-            // A repeated inline event has no sourceKey. Retain the last known one.
-            if (entry.params) old.imageSource = entry;
-            continue;
-        }
+        if (sameImage(old, entry)) continue;
         const next = imageCard(entry, i);
         next.imageSource = entry;
         if (old) { release(old); old.replaceWith(next); }

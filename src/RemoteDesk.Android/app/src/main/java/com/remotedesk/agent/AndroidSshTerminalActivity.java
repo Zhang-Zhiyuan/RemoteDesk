@@ -679,6 +679,7 @@ public final class AndroidSshTerminalActivity extends Activity {
         if (asCodex) {
             try {
                 codexView = new AndroidCodexView(this, new AndroidCodexView.Callbacks() {
+                    public AndroidSshConnection imageConnection() { return connection; }
                     public boolean send(byte[] bytes) {
                         AndroidSshConnection current = connection;
                         return current != null && current.isCodexSession() && current.send(bytes);

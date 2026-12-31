@@ -312,6 +312,87 @@ test('live user attachments survive deferred history refreshes without duplicate
     assert.equal(p.requests[0].params.sourceKey,'second');
 });
 
+test('the same image survives path-only history before and after lazy decoding', () => {
+    for (const decoded of [false,true]) for (const item of [
+        (path, data) => ({type:'imageGeneration',savedPath:path,result:data}),
+        (path, data) => ({type:'imageView',path,url:data}),
+        (path, data) => ({type:'userMessage',content:[{type:'text',text:'a'},{type:'localImage',path,url:data}]})
+    ]) {
+        const p = panel();
+        const slot = (path,data) => p.ctx.itemContent({id:'i',...item(path,data)},'a','turn').images[0];
+        const [card] = p.render(slot('/one/same.png',png));
+        if (decoded) {
+            p.show(card);
+            card.firstElementChild.onload();
+            card.onclick();
+        }
+        assert.equal(p.render(slot('/one/same.png'))[0],card);
+        if (!decoded) p.show(card);
+        assert.equal(card.firstElementChild.src,png);
+        assert.equal(Boolean(p.elements.preview.open),decoded);
+        assert.notEqual(p.render(slot('/other/same.png'))[0],card);
+        assert.ok(!p.elements.preview.open);
+        assert.deepEqual(p.requests,[]);
+    }
+});
+
+test('file IDs, turns, item types, content slots and malformed references cannot alias a decoded image', () => {
+    const p = panel(false);
+    const live = {id:'gen',type:'imageGeneration',fileId:'old',savedPath:'/a.png',result:png};
+    const past = {...live,result:''};
+    for (const [item,turn] of [
+        [{...past,fileId:'next'}], [past,'another'], [{...past,id:'other'}],
+        [{id:'gen',type:'imageView',path:'/a.png'}],
+        [{...past,imageRef:{turnId:'turn',itemId:'gen',index:0,sourceKey:'x'.repeat(1025)}}]
+    ]) {
+        const [card] = p.render(...p.ctx.itemContent(live,'a','turn').images);
+        const [next] = p.render(...p.ctx.itemContent(item,'a',turn || 'turn').images);
+        assert.notEqual(next,card);
+        assert.equal(next.tagName,'small');
+    }
+    const slot = (...content) => p.ctx.itemContent({id:'u',type:'userMessage',content},'a','turn').images;
+    const [card] = p.render(...slot({type:'image',url:png}));
+    assert.notEqual(p.render(...slot({type:'text',text:'shift'},{type:'localImage',path:'/a.png'}))[0],card);
+});
+
+test('path-only previews require a trusted click on a connected Android card and never use RPC or img.src', () => {
+    const p = panel(), paths = [];
+    p.ctx.read = value => paths.push(value);
+    vm.runInContext('requestImagePreview = read',p.ctx);
+    const slot = url => p.ctx.itemContent({id:'u',type:'userMessage',content:[{type:'image',url}]},'a','turn').images;
+    const [card] = p.render(...slot('file:///C:/work/shot%201.png'));
+    assert.equal(card.tagName,'button');
+    card.onclick({isTrusted:false});
+    p.ctx.disconnectImages();
+    card.onclick({isTrusted:true});
+    assert.deepEqual(paths,[]);
+    p.ctx.resumeImages();
+    card.onclick({isTrusted:true});
+    assert.equal(p.render(...slot('file://remote/work/shot.png'))[0].tagName,'small');
+    card.onclick({isTrusted:true});
+    assert.deepEqual(paths,['/C:/work/shot 1.png']);
+    assert.deepEqual(p.requests,[]);
+    assert.deepEqual(p.writes,[]);
+});
+
+test('an expired Codex reference offers a separate manual preview without sending paths in RPC', async () => {
+    const p = panel(), paths = [];
+    p.ctx.read = value => paths.push(value);
+    vm.runInContext('requestImagePreview = read',p.ctx);
+    const imageRef = {turnId:'turn',itemId:'i',index:0};
+    const item = {id:'i',type:'imageGeneration',imageRef,savedPath:'/work/result.png'};
+    const [card] = p.render(...p.ctx.itemContent(item,'a','turn').images);
+    p.show(card);
+    assert.deepEqual({...p.requests[0].params},{threadId:'a',...imageRef});
+    p.requests[0].reject({code:-32601});
+    await tick();
+    assert.deepEqual(paths,[]);
+    assert.match(card.textContent,/查看远端图片/);
+    card.onclick({isTrusted:true});
+    assert.deepEqual(paths,['/work/result.png']);
+    assert.equal(p.requests.length,1);
+});
+
 test('an invalid response and a decode failure both allow a single manual retry', async () => {
     const p = panel();
     const [card] = p.render(ref('u'));

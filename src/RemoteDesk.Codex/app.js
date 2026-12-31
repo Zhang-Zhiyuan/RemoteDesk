@@ -888,6 +888,7 @@ function renderItem(item, parent, turnId) {
     const body = message(item.id, item.type === 'userMessage' ? 'userMessage' : 'agentMessage', text, true, parent);
     renderImages(body, images);
 }
+let omitItemsView = false;
 async function turnPage(threadId, cursor, {stale = () => false, statusOnly = false, latest = false} = {}) {
     // Summary drops intermediate items, including generated images, tool
     // results and attachments in follow-up messages. Reserve it for status
@@ -896,16 +897,25 @@ async function turnPage(threadId, cursor, {stale = () => false, statusOnly = fal
     let summary = statusOnly && deferredImages;
     const epoch = connectionEpoch;
     for (;;) {
-        const params = {threadId, limit, sortDirection:'desc', cursor, itemsView:summary ? 'summary' : 'full'};
+        const params = {threadId, limit, sortDirection:'desc', cursor};
+        if (!omitItemsView) params.itemsView = summary ? 'summary' : 'full';
         if (deferredImages) params.deferImages = true;
         try {
             const page = await rpc('thread/turns/list', params);
-            if (summary && !statusOnly) {
+            if (params.itemsView === 'summary' && !statusOnly) {
                 for (const turn of page.data || []) turn.imagesOmitted = true;
             }
             return page;
         } catch (e) {
             if (closed || epoch !== connectionEpoch || stale()) throw e;
+            // Some older servers support paging but reject the view selector.
+            // Keep the same cursor and negotiate deferred images independently.
+            if (params.itemsView && [-32600,-32602].includes(e.code) &&
+                /\bunknown field\s+['"`]?itemsView\b/i.test(errorText(e))) {
+                omitItemsView = true;
+                summary = false;
+                continue;
+            }
             if (params.deferImages && (e.code === -32602 || /deferImages|itemsView|unknown variant .summary/i.test(errorText(e)))) {
                 deferredImages = false;
                 if (statusOnly) summary = false;
@@ -915,7 +925,8 @@ async function turnPage(threadId, cursor, {stale = () => false, statusOnly = fal
             // Some servers accept deferImages but inline the bytes anyway.
             // Keep the cursor and bound retries, including on subsequent pages.
             if (limit > 1) historyLimit = limit = 1;
-            else summary = true;
+            else if (params.itemsView) summary = true;
+            else throw e;
         }
     }
 }
@@ -1742,6 +1753,11 @@ function connectWire(label, accept, pong) {
 }
 if (window.RemoteCodex) {
     let session = '', lastChunk = -1;
+    if (typeof window.RemoteCodex.previewImageFile === 'function') {
+        requestImagePreview = path => {
+            if (session) window.RemoteCodex.previewImageFile(path,session);
+        };
+    }
     window.codexBack = panelBack;
     transport = msg => { if (!window.RemoteCodex.send(JSON.stringify(msg),session)) throw new Error('SSH 未就绪或发送队列已满。'); };
     closeTransport = () => window.RemoteCodex.close();

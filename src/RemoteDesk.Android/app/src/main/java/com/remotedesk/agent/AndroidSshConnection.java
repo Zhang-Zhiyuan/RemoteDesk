@@ -3,6 +3,7 @@ package com.remotedesk.agent;
 import android.content.Context;
 import com.jcraft.jsch.Channel;
 import com.jcraft.jsch.ChannelExec;
+import com.jcraft.jsch.ChannelSftp;
 import com.jcraft.jsch.ChannelShell;
 import com.jcraft.jsch.HostKey;
 import com.jcraft.jsch.HostKeyRepository;
@@ -48,6 +49,7 @@ final class AndroidSshConnection implements AutoCloseable {
     boolean isCodexSession() { return codex; }
     private final AndroidRelayNetworkSelector.Dial dial = new AndroidRelayNetworkSelector.Dial();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean readingImage = new AtomicBoolean();
     private final ArrayBlockingQueue<byte[]> input = new ArrayBlockingQueue<>(16);
     private volatile Session session;
     private volatile Channel channel;
@@ -349,6 +351,28 @@ final class AndroidSshConnection implements AutoCloseable {
             listener.ended("Codex 连接已断开。", true);
             close();
         }
+    }
+
+    private void requireActiveCodex(Session transport) throws IOException {
+        Channel active = channel;
+        if (!codex || closed.get() || hostFingerprint == null || trustFailure != null ||
+                transport == null || transport != session || !transport.isConnected() ||
+                !(active instanceof ChannelExec) || !active.isConnected() || active.isEOF() || active.isClosed())
+            throw new IOException("Codex 连接已断开。");
+    }
+
+    // The caller has confirmed this exact path against this connection.
+    byte[] readCodexImage(String normalizedPath) throws IOException {
+        if (!readingImage.compareAndSet(false, true)) throw new IOException("正在读取另一张图片。");
+        try {
+            Session transport = session;
+            byte[] data = AndroidCodexImageFile.read(normalizedPath, () -> {
+                requireActiveCodex(transport);
+                return (ChannelSftp)transport.openChannel("sftp");
+            }, 20000);
+            requireActiveCodex(transport);
+            return data;
+        } finally { readingImage.set(false); }
     }
 
     void resize(int columns, int rows) {

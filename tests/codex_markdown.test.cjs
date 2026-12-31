@@ -262,6 +262,23 @@ test('remote and local image paths display alt text without loading, only embedd
     assert.equal(body.all('img')[0].src, png);
 });
 
+test('Android path previews handle file names safely and remain inert until tapped', () => {
+    const paths = [];
+    const {body, sources, render, ctx} = panel(true,{closed:false,read:value => paths.push(value)});
+    vm.runInContext('requestImagePreview = read',ctx);
+    render('![chart](/home/qa/plot%201.png) [图](C:\\work\\结果.jpeg) ![local](file:///tmp/a.webp) ' +
+        '![none](//server/foo.png) ![bad](https://example.com/x.png) ![up](/tmp/%2e%2e/file.jpg) ' +
+        '![broken](/tmp/test%ZZ.jpg) ![host](file://server/x.png) ![fake](/x.exe) ' +
+        '\x60![code](/tmp/literal.gif)\x60 [![nested](/tmp/y.png)](https://example.com/)');
+    assert.deepEqual(paths,[]);
+    assert.deepEqual(sources,[]);
+    const buttons = body.all('button');
+    assert.equal(buttons.length,3,body.textContent);
+    for (const button of buttons) button.onclick({isTrusted:true});
+    assert.deepEqual(paths,['/home/qa/plot 1.png','C:/work/结果.jpeg','/tmp/a.webp']);
+    assert.deepEqual(sources,[]);
+});
+
 test('stream updates replace incomplete text and repeated history does not accumulate duplicates', () => {
     const {body, render} = panel();
     render('**正在');

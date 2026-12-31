@@ -33,6 +33,9 @@ function parseConversation(text, env) {
         conversationParser.linkify.set({fuzzyLink:false, fuzzyEmail:false});
         const normalize = conversationParser.normalizeLink;
         conversationParser.normalizeLink = uri => /^data:image\//i.test(uri) ? uri : normalize(uri);
+        const valid = conversationParser.validateLink;
+        conversationParser.validateLink = uri => valid(uri) ||
+            Boolean(requestImagePreview && /^file:\/\/\//i.test(uri) && imagePath(uri,true));
         const inline = conversationParser.inline;
         inline.State = class extends inline.State {
             scanDelims(start, splitWord) {
@@ -220,6 +223,11 @@ function webAddress(value) {
 function mdLink(raw) {
     const href = webAddress(raw);
     if (!href) {
+        const preview = pathButton(imagePath(raw,true));
+        if (preview) {
+            preview.textContent = '查看远端图片 · ';
+            return preview;
+        }
         const label = mdElement('span','localRef');
         if (raw && !/^data:/i.test(raw)) label.title = raw.slice(0,1024);
         return label;
@@ -246,6 +254,10 @@ function mdLink(raw) {
 function inlinePicture(token, inLink) {
     const src = token.attrGet('src') || '', alt = token.content || '图片';
     const url = rasterUrl(src);
+    if (!inLink && !url) {
+        const preview = pathButton(imagePath(src,true));
+        if (preview) return preview;
+    }
     if (!url || inLink) return mdElement('span','imageAlt',alt);
     const container = mdElement('span','gallery inlinePicture');
     container.append(imageCard({url,label:alt},0));

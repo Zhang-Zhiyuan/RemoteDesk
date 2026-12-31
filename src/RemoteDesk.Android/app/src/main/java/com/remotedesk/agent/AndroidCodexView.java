@@ -34,6 +34,7 @@ final class AndroidCodexView {
     static final int IMAGE_REQUEST = 7102;
     private ValueCallback<Uri[]> imageSelection;
     private AlertDialog confirmation;
+    private final AndroidCodexImagePreview preview;
     private volatile JsResult confirmationResult;
     private static final String ORIGIN = "https://codex.remotedesk.invalid/";
     final WebView web;
@@ -50,6 +51,7 @@ final class AndroidCodexView {
 
     interface Callbacks {
         boolean send(byte[] bytes);
+        AndroidSshConnection imageConnection();
         void initialized();
         void transportLost();
         void ack(int sequence);
@@ -83,6 +85,7 @@ final class AndroidCodexView {
     AndroidCodexView(Activity activity, Callbacks callbacks) throws IOException, JSONException {
         this.activity = activity;
         this.callbacks = callbacks;
+        preview = new AndroidCodexImagePreview(activity);
         methods = new JSONObject(asset(activity, "protocol.json"));
         web = new WebView(activity);
         web.setSaveEnabled(false);
@@ -202,6 +205,7 @@ final class AndroidCodexView {
     void connected(String label) { this.label = label; initialize(); }
     private synchronized void resetLink() {
         activeAccept = null;
+        preview.close();
         label = null;
         initialized = receivedTransport = stdio = false;
     }
@@ -310,6 +314,17 @@ final class AndroidCodexView {
     }
 
     private final class Bridge {
+        @JavascriptInterface public void previewImageFile(String path, String accept) {
+            if (!current(accept) || path == null || path.length() > 4096) return;
+            activity.runOnUiThread(() -> {
+                if (!current(accept) || !isTrustedPage(web) || confirmation != null || imageSelection != null ||
+                        activity.isFinishing() || activity.isDestroyed() || !web.hasWindowFocus()) return;
+                AndroidSshConnection owner = callbacks.imageConnection();
+                if (owner == null || !owner.isCodexSession()) return;
+                preview.confirm(label, path, owner, () -> current(accept) && callbacks.imageConnection() == owner &&
+                    isTrustedPage(web));
+            });
+        }
         @JavascriptInterface public void ready() { activity.runOnUiThread(() -> { if (!closed) { pageReady = true; initialize(); } }); }
         @JavascriptInterface public void ack(int sequence, String accept) { activity.runOnUiThread(() -> { if (current(accept)) callbacks.ack(sequence); }); }
         @JavascriptInterface public void close() { activity.runOnUiThread(() -> { if (!closed) callbacks.close("Codex 会话已断开。"); }); }
