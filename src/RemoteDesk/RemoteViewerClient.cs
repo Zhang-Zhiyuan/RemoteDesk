@@ -1843,8 +1843,12 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
     public async Task<ReturnedClipboardFileBatchResult> RequestRemoteClipboardFilesForDragOutAsync(
         CancellationToken cancellationToken = default,
-        bool notifyRequest = true)
+        bool notifyRequest = true,
+        long? expectedGeneration = null,
+        long? expectedTargetRevision = null)
     {
+        long generation = expectedGeneration ?? InputConnectionGeneration;
+        long targetRevision = expectedTargetRevision ?? DropTargetRevision;
         const string cancelledMessage = "已取消从远程画面拖出文件。";
         if (cancellationToken.IsCancellationRequested)
         {
@@ -1878,9 +1882,13 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 unavailableMessage);
         }
 
+        if (!IsCurrentInputConnectionGeneration(generation) || !IsDropTargetCurrent(targetRevision))
+            return CreateReturnedClipboardFileBatchResult(ReturnedClipboardFileBatchOutcome.Cancelled, cancelledMessage);
+
         if (!TryBeginReturnedClipboardFileRequest(
             ReturnedClipboardFileRequestMode.DragOut,
-            out ReturnedClipboardFileRequestContext request))
+            out ReturnedClipboardFileRequestContext request,
+            dragTargetRevision: targetRevision))
         {
             const string busyMessage = "远端文件正在拉取中，请等待当前操作完成后再拖出。";
             if (notifyRequest)
@@ -1906,9 +1914,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
         using CancellationTokenRegistration cancellationRegistration = cancellationToken.Register(
             () => CancelReturnedClipboardFileWait(request));
-        if (request.IsWaitCancelled)
+        if (request.IsWaitCancelled || !IsCurrentInputConnectionGeneration(generation))
         {
             request.CompleteRequestSend(sent: false);
+            CancelReturnedClipboardFileBatchIfActive(request);
             ReturnedClipboardFileBatchResult cancelledResult =
                 CreateReturnedClipboardFileBatchResult(
                     ReturnedClipboardFileBatchOutcome.Cancelled,
@@ -1923,6 +1932,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
             requestSent = await SendControlAsync(
                 RemoteMessageCodec.EncodeFileTransferRequestClipboardFiles(),
                 request.OwnerConnection,
+                expectedDropTargetRevision: targetRevision,
                 operationCancellation: request.TransferTask?.Cancellation.Token ?? default);
         }
         finally
@@ -1933,11 +1943,12 @@ internal sealed partial class RemoteViewerClient : IDisposable
         if (!requestSent)
         {
             CancelReturnedClipboardFileBatchIfActive(request);
-            string disconnectedMessage = request.IsWaitCancelled
+            bool cancelled = request.IsWaitCancelled || !IsDropTargetCurrent(targetRevision);
+            string disconnectedMessage = cancelled
                 ? cancelledMessage : "连接已断开，无法从远程画面拖出文件。";
             ReturnedClipboardFileBatchResult disconnectedResult =
                 CreateReturnedClipboardFileBatchResult(
-                    request.IsWaitCancelled ? ReturnedClipboardFileBatchOutcome.Cancelled : ReturnedClipboardFileBatchOutcome.Disconnected,
+                    cancelled ? ReturnedClipboardFileBatchOutcome.Cancelled : ReturnedClipboardFileBatchOutcome.Disconnected,
                     disconnectedMessage);
             CompleteReturnedClipboardFileRequest(request, disconnectedResult);
             if (notifyRequest)
@@ -3924,9 +3935,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 bool confirmationSent = await request.TrySendPreviewConfirmationAsync(
                     () => TrySendControlFromReceiveLoopAsync(
                         RemoteMessageCodec.EncodeFileTransferConfirmClipboardFiles(),
-                        dragOwnerConnection));
+                        dragOwnerConnection, request.DragTargetRevision));
                 if (!confirmationSent)
                 {
+                    CancelReturnedClipboardFileBatchIfActive(request);
                     BeginReturnedClipboardFileRejectDrain(
                         request,
                         ReturnedClipboardFileBatchOutcome.Cancelled,
@@ -4323,7 +4335,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
     private bool TryBeginReturnedClipboardFileRequest(
         ReturnedClipboardFileRequestMode mode,
-        out ReturnedClipboardFileRequestContext request)
+        out ReturnedClipboardFileRequestContext request,
+        long? dragTargetRevision = null)
     {
         CancellationTokenSource? ownerConnection = _cancellationTokenSource;
         bool localCommitRetry = _incomingFileReceiver.HasPendingReturnedClipboardFileCommit;
@@ -4358,9 +4371,12 @@ internal sealed partial class RemoteViewerClient : IDisposable
                     Interlocked.Increment(ref _returnedClipboardFileRequestSequence),
                     mode,
                     ownerConnection,
-                requiresPreview: ownerConnection is not null &&
-                    (Volatile.Read(ref _remoteCapabilitiesInitialized) == 0 ||
-                        _remoteCapabilities.HasFlag(RemoteDeviceCapabilities.FileTransferPreview)));
+                    requiresPreview: ownerConnection is not null &&
+                        (Volatile.Read(ref _remoteCapabilitiesInitialized) == 0 ||
+                            _remoteCapabilities.HasFlag(RemoteDeviceCapabilities.FileTransferPreview)))
+                {
+                    DragTargetRevision = dragTargetRevision
+                };
                 _returnedClipboardFileRequest = request;
                 Volatile.Write(ref _returnedClipboardFileRequestPending, 1);
                 Volatile.Write(ref _suppressInputUntilReturnedClipboardRequestDrained, 0);
@@ -4703,7 +4719,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
             ReturnedClipboardFileBatchOutcome.Succeeded => RemoteFileTransferTaskState.Completed,
             ReturnedClipboardFileBatchOutcome.Cancelled => RemoteFileTransferTaskState.Cancelled,
             _ => RemoteFileTransferTaskState.Failed
-        }, result.Message, result.FilesForDisplay.Count > 0 ? string.Join("; ", result.FilesForDisplay) : null);
+        }, result.Message, result.FilesForDisplay.Count > 0 ? string.Join("; ", result.FilesForDisplay) : null,
+            result.Success ? result.LocalPaths : null);
         request.Completion.TrySetResult(result);
         if (!IsRemoteClipboardFileRequestPending)
         {
@@ -4815,7 +4832,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
     private async Task<bool> TrySendControlFromReceiveLoopAsync(
         byte[] payload,
-        CancellationTokenSource expectedConnection)
+        CancellationTokenSource expectedConnection,
+        long? expectedDropTargetRevision = null)
     {
         NetworkStream? stream = _stream;
         SecureSession? session = _session;
@@ -4829,8 +4847,14 @@ internal sealed partial class RemoteViewerClient : IDisposable
 
         try
         {
-            await Protocol.WriteMessageAsync(stream, MessageType.Control, payload, session, _writeLock, cancellationTokenSource.Token);
-            return true;
+            // A drag confirms the selection on its original screen only. Check
+            // again under the writer lock, before any confirmation goes out.
+            bool admitted = true;
+            await Protocol.WriteMessageAsync(stream, MessageType.Control, payload, session, _writeLock, cancellationTokenSource.Token,
+                expectedDropTargetRevision is { } revision
+                    ? () => admitted = IsCurrentConnection(expectedConnection) && IsDropTargetCurrent(revision)
+                    : null);
+            return admitted;
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or SocketException or ObjectDisposedException or CryptographicException)
         {
@@ -5347,7 +5371,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
         private int _rejectRequested;
         private int _waitCancelled;
         private Task? _rejectSendTask;
-        private Task? _previewConfirmationSendTask;
+        private Task<bool>? _previewConfirmationSendTask;
         private ReturnedClipboardFileBatchResult? _rejectDrainResult;
 
         public ReturnedClipboardFileRequestContext(
@@ -5371,6 +5395,8 @@ internal sealed partial class RemoteViewerClient : IDisposable
         public CancellationTokenSource? OwnerConnection { get; }
 
         public bool RequiresPreview { get; }
+
+        public long? DragTargetRevision { get; init; }
 
         public FileTransferTaskContext? TransferTask { get; set; }
 
@@ -5718,10 +5744,10 @@ internal sealed partial class RemoteViewerClient : IDisposable
             }
         }
 
-        public async Task<bool> TrySendPreviewConfirmationAsync(Func<Task> sendAsync)
+        public async Task<bool> TrySendPreviewConfirmationAsync(Func<Task<bool>> sendAsync)
         {
             ArgumentNullException.ThrowIfNull(sendAsync);
-            Task confirmationSendTask;
+            Task<bool> confirmationSendTask;
             lock (_rejectLock)
             {
                 if (IsRejectRequested)
@@ -5732,8 +5758,7 @@ internal sealed partial class RemoteViewerClient : IDisposable
                 confirmationSendTask = _previewConfirmationSendTask ??= sendAsync();
             }
 
-            await confirmationSendTask.ConfigureAwait(false);
-            return true;
+            return await confirmationSendTask.ConfigureAwait(false);
         }
 
         private async Task SendRejectAfterRequestAsync(

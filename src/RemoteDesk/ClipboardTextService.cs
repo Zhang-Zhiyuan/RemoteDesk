@@ -63,7 +63,7 @@ internal static class ClipboardTextService
     public static Task SetFileDropListAsync(IEnumerable<string> paths) =>
         SetFileDropListAsync(paths, static () => true);
 
-    internal static async Task SetFileDropListAsync(IEnumerable<string> paths, Func<bool> isCurrent)
+    internal static async Task<uint> SetFileDropListAsync(IEnumerable<string> paths, Func<bool> isCurrent)
     {
         string[] normalizedPaths = NormalizeFileDropPaths(paths);
         if (normalizedPaths.Length == 0)
@@ -75,15 +75,30 @@ internal static class ClipboardTextService
         CancellationToken token = lifetime.Token;
         try
         {
-            await RunStaAsync(() => RunClipboardOperationWithRetries<object?>(() =>
+            return await RunStaAsync(() =>
             {
-                token.ThrowIfCancellationRequested();
-                if (!isCurrent()) throw new InvalidOperationException("拖放已取消，未写入剪贴板。");
-                Clipboard.SetDataObject(CreateFileDropDataObject(normalizedPaths), copy: true, retryTimes: 0, retryDelay: 0);
-                return null;
-            }));
+                bool written = RunClipboardOperationWithRetries(() =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!isCurrent()) return false;
+                    Clipboard.SetDataObject(CreateFileDropDataObject(normalizedPaths), copy: true, retryTimes: 0, retryDelay: 0);
+                    return true;
+                });
+                if (!written) return 0u;
+                // Never repeat the write if another program copied something
+                // after SetDataObject released the clipboard.
+                try { return ReadVerifiedFileSequence(normalizedPaths, ReadClipboardSequenceNumber, ReadFileDropList); }
+                catch (ExternalException) { return 0u; }
+            });
         }
         finally { lifetime.Cancel(); }
+    }
+
+    internal static uint ReadVerifiedFileSequence(string[] expected, Func<uint> readSequence, Func<string[]> readFiles)
+    {
+        uint sequence = readSequence();
+        return sequence != 0 && expected.SequenceEqual(readFiles(), StringComparer.Ordinal) && readSequence() == sequence
+            ? sequence : 0;
     }
 
     internal static uint ReadClipboardSequenceNumber()

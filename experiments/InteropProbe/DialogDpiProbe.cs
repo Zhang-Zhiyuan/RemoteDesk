@@ -19,6 +19,9 @@ internal static class DialogDpiProbe
             ("file-result", () => new FileTransferResultDialog("已发送 1 项，未完成 1 项。",
                 "已保存：" + items[0].DestinationPath + "\r\n未完成：另一个文档.txt\r\n远端磁盘空间不足")),
             ("file-tasks", () => new FileTransferTasksWindow(() => [task], (_, _) => Task.FromResult(false))),
+            ("file-received", () => new FileTransferTasksWindow(() => [task with {
+                Direction = RemoteFileTransferDirection.Download, State = RemoteFileTransferTaskState.Completed,
+                CanCancel = false, LocalFiles = [items[0].DestinationPath!] }], (_, _) => Task.FromResult(false))),
             ("relay-login", () => new RelaySetupDialog(new RelaySettings { ServerAddress = "relay.example.invalid" }, true)),
             ("relay-deploy", () => new RelaySetupDialog(new RelaySettings { ServerAddress = "relay.example.invalid" }))
         ];

@@ -21,7 +21,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/linux"))
 import remotedesk_linux_app as app
 import remotedesk_protocol_probe as wire
-from remotedesk_linux_transfers import TransferTaskPanel
+from remotedesk_linux_transfers import ReceivedFile, TransferTaskPanel
 
 
 class SessionControlTests(unittest.TestCase):
@@ -323,9 +323,49 @@ class SessionControlTests(unittest.TestCase):
             self.assertEqual(data, (Path(folder) / "owned.bin").read_bytes())
             self.assertEqual((5, 5, "已完成"), (task.completed_bytes, task.total_bytes, task.phase))
             self.assertIn(str(Path(folder) / "owned.bin"), task.detail)
+            self.assertEqual([Path(folder) / "owned.bin"], [item.path for item in task.received_files])
             self.assertTrue(any(row["kind"] == wire.CONTROL_FILE_TRANSFER_RECEIPT and row["success"] for row in writes))
             self.assertTrue(viewer.read_only)
             self.assertFalse(viewer.pending_inputs)
+
+    def test_export_uses_unique_local_destination_not_remote_status_or_previous_file(self):
+        viewer = self.viewer()
+        with tempfile.TemporaryDirectory() as folder:
+            task, _ = self.prepare_return(viewer, folder)
+            existing = Path(folder) / "owned.bin"
+            existing.write_bytes(b"other")
+            for payload in (wire.encode_file_transfer_start("incoming", "owned.bin", 5),
+                    wire.encode_file_transfer_chunk("incoming", 0, b"owned"),
+                    wire.encode_file_transfer_checksum("incoming", hashlib.sha256(b"owned").hexdigest()),
+                    wire.encode_file_transfer_complete("incoming"),
+                    wire.encode_file_transfer_status(True, f"远端文件回传完成：1 个\n{existing}")):
+                viewer._handle_control(payload)
+            self.wait(lambda: task.terminal)
+            saved, = task.received_files
+            self.assertEqual(b"owned", saved.path.read_bytes())
+            self.assertNotEqual(existing, saved.path)
+            self.assertTrue(saved.unchanged())
+            existing.replace(saved.path)
+            self.assertFalse(saved.unchanged())
+            saved.path.unlink()
+            self.assertFalse(saved.unchanged())
+
+    @unittest.skipIf(os.name == "nt", "Linux link semantics")
+    def test_export_rejects_linked_files_and_linked_parents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder) / "received"
+            parent.mkdir()
+            path = parent / "owned.bin"
+            path.write_bytes(b"owned")
+            saved = ReceivedFile.capture(path, parent, 5)
+            self.assertTrue(saved.unchanged())
+            original = parent.rename(Path(folder) / "moved")
+            parent.symlink_to(original, target_is_directory=True)
+            self.assertFalse(saved.unchanged())
+            self.assertIsNone(ReceivedFile.capture(path, parent, 5))
+            link = original / "linked.bin"
+            link.symlink_to(original / path.name)
+            self.assertIsNone(ReceivedFile.capture(link, original, 5))
 
     def test_return_cancel_waits_for_batch_end_and_cannot_cancel_replacement_task(self):
         viewer = self.viewer()
@@ -811,6 +851,37 @@ class SessionPanelTests(unittest.TestCase):
         self.root.destroy()
         self.ui = self.viewer = self.root = None
         gc.collect()
+
+    def test_copy_and_drag_require_complete_unchanged_local_files_and_selected_row(self):
+        panel = self.ui.transfer_task_panel = TransferTaskPanel(self.ui)
+        task = self.viewer.transfer_tasks._new("取回", "资料")
+        task.phase = "已完成"
+        task.terminal = True
+        task.detail = "远端文件回传完成\n/tmp/ignored"
+        panel.update(self.viewer, task)
+        panel._drag_row = task.id
+        self.assertEqual("", panel._drag_files())
+        self.assertTrue(panel.copy_button.instate(("disabled",)))
+        with tempfile.TemporaryDirectory() as folder:
+            paths = (Path(folder) / "资料 #1", Path(folder) / "test (2)")
+            for path in paths:
+                path.write_bytes(b"owned")
+            task.received_files = tuple(ReceivedFile.capture(p, folder, 5) for p in paths)
+            panel.update(self.viewer, task)
+            uris = tuple(p.as_uri() for p in paths)
+            self.assertEqual((("copy",), ("DND_Files",), uris), panel._drag_files())
+            panel._drag_row = "wrong-task"
+            self.assertEqual("", panel._drag_files())
+            panel.copy_button.invoke()
+            self.assertEqual(list(uris), self.root.clipboard_get(type="text/uri-list").splitlines())
+            self.assertEqual(["copy", *uris], self.root.clipboard_get(type="x-special/gnome-copied-files").splitlines())
+            paths[1].unlink()
+            self.root.clipboard_clear()
+            self.root.clipboard_append("preserved")
+            panel._drag_row = task.id
+            self.assertEqual("", panel._drag_files())
+            panel.copy_button.invoke()
+            self.assertEqual("preserved", self.root.clipboard_get())
 
     def test_task_panel_is_nonmodal_scrollable_and_old_owner_cannot_cancel_new_task(self):
         panel = self.ui.transfer_task_panel = TransferTaskPanel(self.ui)

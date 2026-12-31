@@ -719,7 +719,11 @@ final class AndroidFileTransferReceiver {
             baseName = "remote-file";
         }
 
-        if (RESERVED_NAMES.contains(baseName.toUpperCase(Locale.ROOT))) {
+        // A committed download must never match the private cleanup pattern.
+        // Keep multi-extension names portable when the file returns to Windows.
+        int firstDot = baseName.indexOf('.');
+        String device = (firstDot < 0 ? baseName : baseName.substring(0, firstDot)).trim();
+        if (isOwnedTemporaryFileName(sanitized) || RESERVED_NAMES.contains(device.toUpperCase(Locale.ROOT))) {
             baseName = "_" + baseName;
         }
 

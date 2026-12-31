@@ -8854,6 +8854,7 @@ class RemoteDeskLinuxApp:
         self.window_text_controls = (entry, viewer_buttons[0], tk.StringVar(controls))
         self._update_viewer_text_controls()
         self.frame_label = frame_label
+        self._register_viewer_file_drop(frame_label)
         try:
             window.update_idletasks()
             if self.viewer is not None:
@@ -9155,9 +9156,48 @@ class RemoteDeskLinuxApp:
         self.viewer_file_preview_cancel_event = None
         self.viewer_file_preview_active = False
 
+    def _register_viewer_file_drop(self, surface: tk.Widget) -> None:
+        # Tk 8.6 has no external file drag support by itself. TkDND is
+        # optional; Ctrl+V and both choosers work without this extension.
+        try:
+            version = surface.tk.call("package", "require", "tkdnd")
+            surface.tk.call("tkdnd::drop_target", "register", surface._w, "DND_Files")
+
+            def dropped(data):
+                try:
+                    paths = surface.tk.splitlist(data)
+                except tk.TclError:
+                    return "refuse_drop"
+                # Ubuntu's TkDND 2.6 unescapes each UTF-8 URI byte as a
+                # separate Latin-1 character. Newer versions handle UTF-8.
+                if version == "2.6":
+                    paths = tuple(self._decode_legacy_drop_path(path) for path in paths)
+                return self._viewer_file_drop(surface, paths)
+
+            # Never acknowledge a move: sending is still subject to confirmation.
+            surface.tk.call("bind", surface._w, "<<DropPosition>>", "return copy")
+            surface.tk.call("bind", surface._w, "<<Drop:DND_Files>>", (surface.register(dropped), "%D"))
+        except tk.TclError:
+            return
+
+    @staticmethod
+    def _decode_legacy_drop_path(path: str) -> str:
+        try:
+            return path.encode("latin1").decode("utf-8")
+        except UnicodeError:
+            return path
+
+    def _viewer_file_drop(self, surface, paths: tuple[str, ...]) -> str:
+        if (self.closing or surface is not self.frame_label or self.viewer is None
+                or not paths or any("\0" in name or not name.startswith("/") for name in paths)):
+            return "refuse_drop"
+        started = self._begin_viewer_file_transfer_preview(
+            list(paths), "确认拖入文件", "拖入的文件将复制到远端接收目录，原文件保留。", "拖入的文件已加入发送队列。")
+        return "copy" if started else "refuse_drop"
+
     def _begin_viewer_file_transfer_preview(
         self,
-        paths: list[str],
+        paths: list[str] | None,
         title: str,
         action_text: str,
         queued_status: str,
@@ -9187,7 +9227,7 @@ class RemoteDeskLinuxApp:
             target=self._prepare_viewer_file_transfer_preview,
             args=(
                 self.events,
-                list(paths),
+                list(paths) if paths is not None else None,
                 title,
                 action_text,
                 queued_status,
@@ -9206,7 +9246,7 @@ class RemoteDeskLinuxApp:
     @staticmethod
     def _prepare_viewer_file_transfer_preview(
         events: queue.Queue,
-        paths: list[str],
+        paths: list[str] | None,
         title: str,
         action_text: str,
         queued_status: str,
@@ -9222,6 +9262,13 @@ class RemoteDeskLinuxApp:
         error = ""
         snapshot = None
         try:
+            if paths is None:
+                # File-manager selections are often also offered as paths in
+                # UTF8_STRING. Fetch the URI list off Tk's thread instead.
+                from remotedesk_linux_host import read_clipboard_file_paths
+                paths = [str(path) for path in read_clipboard_file_paths(cancel_event)]
+                if not paths:
+                    raise ValueError("未读到本机剪贴板中的文件。请重新复制或使用发送文件按钮。")
             if account_package:
                 if len(paths) != 1:
                     raise ValueError("请选择一个账号登录包。")
@@ -9504,6 +9551,18 @@ class RemoteDeskLinuxApp:
         if getattr(self, "viewer_read_only", False) and (not read or paste or after_copy):
             self._set_viewer_status("仅观看已开启，未向远端发送输入或剪贴板。")
             return
+        if not read:
+            try:
+                targets = self.root.selection_get(selection="CLIPBOARD", type="TARGETS").casefold().split()
+            except (tk.TclError, AttributeError):
+                targets = ()
+            if viewer is not self.viewer or getattr(self, "closing", False):
+                return
+            if "text/uri-list" in targets or "x-special/gnome-copied-files" in targets:
+                self._begin_viewer_file_transfer_preview(
+                    None, "确认发送剪贴板文件", "将剪贴板中的文件复制到远端接收目录，原文件保留。",
+                    "剪贴板文件已加入发送队列。")
+                return
         baseline = self._local_clipboard_text()
         if not read and not paste:
             self._release_pressed_viewer_inputs(flush=True, background_flush=True)
@@ -9814,8 +9873,9 @@ class RemoteDeskLinuxApp:
         if getattr(self, "viewer_file_preview_active", False):
             self._set_viewer_status("正在读取上一批传输项，请稍候。")
             return
-        paths = filedialog.askopenfilenames(title="选择要发送到远端的文件")
-        if not paths:
+        generation = self.viewer_generation
+        paths = filedialog.askopenfilenames(title="选择要发送到远端的文件", parent=self.viewer_window or self.root)
+        if not paths or self.closing or viewer is not self.viewer or generation != self.viewer_generation:
             return
         self._begin_viewer_file_transfer_preview(
             list(paths),
@@ -9894,8 +9954,9 @@ class RemoteDeskLinuxApp:
         if getattr(self, "viewer_file_preview_active", False):
             self._set_viewer_status("正在读取上一批传输项，请稍候。")
             return
-        path = filedialog.askdirectory(title="选择要发送到远端的文件夹")
-        if not path:
+        generation = self.viewer_generation
+        path = filedialog.askdirectory(title="选择要发送到远端的文件夹", parent=self.viewer_window or self.root)
+        if not path or self.closing or viewer is not self.viewer or generation != self.viewer_generation:
             return
         self._begin_viewer_file_transfer_preview(
             [path],

@@ -40,7 +40,7 @@ internal static class FileClipboardUiProbe
                     { ShowInTaskbar = false };
                 window.Shown += async (_, _) =>
                 {
-                    try { done.TrySetResult(await CheckAsync(window, source, received, scenarioTimeout)); }
+                    try { done.TrySetResult(await CheckAsync(window, client, source, received, scenarioTimeout, privateDesktop != 0)); }
                     catch (Exception error) { done.TrySetException(error); }
                     finally { window.Close(); }
                 };
@@ -54,14 +54,18 @@ internal static class FileClipboardUiProbe
         return done.Task.WaitAsync(scenarioTimeout + scenarioTimeout + TimeSpan.FromSeconds(5));
     }
 
-    private static async Task<IReadOnlyList<object>> CheckAsync(RemoteViewerWindow window, string source, string received,
-        TimeSpan operationTimeout)
+    private static async Task<IReadOnlyList<object>> CheckAsync(RemoteViewerWindow window, RemoteViewerClient client,
+        string source, string received, TimeSpan operationTimeout, bool privateDesktop)
     {
         Invoke(window, "UninstallSystemKeyboardCapture");
         var picture = window.Controls.OfType<PictureBox>().Single();
         var results = new List<object>();
+        if (privateDesktop) await CheckReturnedFilesAsync(client, picture, source, received, results);
+        foreach (bool drag in privateDesktop ? new[] { false, true } : new[] { false })
         foreach (bool accept in new[] { false, true })
         {
+            if (drag) client.SetLocalInputPaused(true);
+            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             string[] before = Directory.GetFiles(received);
             bool sawConfirmation = false, transferredBeforeConfirmation = false, exactPreview = false, exactResult = false;
             using var timer = new System.Windows.Forms.Timer { Interval = 25 };
@@ -79,6 +83,7 @@ internal static class FileClipboardUiProbe
                     SaveDialog(completed, Path.Combine(Path.GetDirectoryName(received)!, "result-dialog.png"));
                     timer.Stop();
                     completed.AcceptButton!.PerformClick();
+                    finished.TrySetResult();
                     return;
                 }
                 sawConfirmation = true;
@@ -89,16 +94,31 @@ internal static class FileClipboardUiProbe
                 SaveDialog(dialog, Path.Combine(Path.GetDirectoryName(received)!, accept ? "confirm-send.png" : "confirm-cancel.png"));
                 if (!accept) timer.Stop();
                 (accept ? dialog.AcceptButton : dialog.CancelButton)!.PerformClick();
+                if (!accept) finished.TrySetResult();
             };
             timer.Start();
             picture.Focus();
             using var deadline = new CancellationTokenSource(operationTimeout);
-            await ((Task)Invoke(window, "PasteClipboardFilesToRemoteAsync", (object)new[] { source })!).WaitAsync(deadline.Token);
+            if (drag)
+            {
+                if (!picture.AllowDrop) throw new InvalidOperationException("Receive-only peer has no registered drop target");
+                var data = ClipboardTextService.CreateFileDropDataObject([source]);
+                foreach (string stage in new[] { "OnDragEnter", "OnDragOver", "OnDragDrop" })
+                    if (RaiseDrag(picture, stage, data) != DragDropEffects.Copy)
+                        throw new InvalidOperationException("Receive-only drop rejected at " + stage);
+                await finished.Task.WaitAsync(deadline.Token);
+                while ((bool)typeof(RemoteViewerWindow).GetField("_dragFileTransferInProgress",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!)
+                    await Task.Delay(20, deadline.Token);
+            }
+            else await ((Task)Invoke(window, "PasteClipboardFilesToRemoteAsync", (object)new[] { source })!).WaitAsync(deadline.Token);
             string[] added = Directory.GetFiles(received).Except(before).ToArray();
             bool passed = sawConfirmation && exactPreview && !transferredBeforeConfirmation && (accept
                 ? exactResult && added.Length == 1 && File.ReadAllBytes(added[0]).SequenceEqual(File.ReadAllBytes(source))
                 : added.Length == 0);
-            results.Add(new { name = accept ? "relay file-paste confirmation saves exact bytes" : "cancelled file-paste confirmation sends nothing",
+            results.Add(new { name = drag
+                    ? accept ? "watch-only viewer drop saves exact bytes" : "cancelled viewer drop sends nothing"
+                    : accept ? "relay file-paste confirmation saves exact bytes" : "cancelled file-paste confirmation sends nothing",
                 passed, sawConfirmation, transferredBeforeConfirmation, exactPreview, exactResult });
             if (!passed)
             {
@@ -109,6 +129,65 @@ internal static class FileClipboardUiProbe
         }
         return results;
     }
+
+    // Deliver a real FileDrop data object through the WinForms control events.
+    // No physical cursor movements, ordinary Explorer or interactive clipboard.
+    private static DragDropEffects RaiseDrag(Control target, string stage, DataObject data)
+    {
+        var point = target.PointToScreen(new Point(target.Width / 2, target.Height / 2));
+        var args = new DragEventArgs(data, stage == "OnDragDrop" ? 0 : 1, point.X, point.Y,
+            DragDropEffects.Copy | DragDropEffects.Move, DragDropEffects.None);
+        typeof(Control).GetMethod(stage, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(target, [args]);
+        return args.Effect;
+    }
+
+    private static async Task CheckReturnedFilesAsync(RemoteViewerClient client, Control target,
+        string source, string received, List<object> results)
+    {
+        using var panel = new FileTransferTasksWindow(() => client.FileTransferTasks, client.CancelFileTransferAsync);
+        panel.Show();
+        panel.RefreshTasks();
+        var row = panel.TasksForTests.Items.Cast<ListViewItem>()
+            .Single(item => item.Tag is RemoteFileTransferTaskSnapshot { CanReuseFiles: true });
+        row.Selected = true;
+        var paths = FileTransferTasksWindow.ReceivedFiles((RemoteFileTransferTaskSnapshot)row.Tag!);
+        if (paths.Length != 1 || !File.ReadAllBytes(paths[0]).SequenceEqual(File.ReadAllBytes(source)))
+            throw new InvalidOperationException("Returned task differs from fixture");
+        var data = RemoteViewerWindow.CreateRemoteDragOutDataObject(paths);
+        if (RaiseDrag(target, "OnDragEnter", data) != DragDropEffects.None)
+            throw new InvalidOperationException("Viewer accepted its own drag-out");
+        results.Add(new { name = "viewer rejects round trip of its own drag-out", passed = true });
+        // Read the standard Shell HDROP medium. Copy it to a separate, owned
+        // folder and compare bytes instead of relying on a displayed receipt.
+        var format = new System.Runtime.InteropServices.ComTypes.FORMATETC {
+            cfFormat = 15, dwAspect = System.Runtime.InteropServices.ComTypes.DVASPECT.DVASPECT_CONTENT,
+            lindex = -1, tymed = System.Runtime.InteropServices.ComTypes.TYMED.TYMED_HGLOBAL };
+        ((System.Runtime.InteropServices.ComTypes.IDataObject)data).GetData(ref format, out var medium);
+        try
+        {
+            var path = new System.Text.StringBuilder(32768);
+            if (DragQueryFile(medium.unionmember, uint.MaxValue, null, 0) != 1 ||
+                DragQueryFile(medium.unionmember, 0, path, (uint)path.Capacity) == 0 || path.ToString() != paths[0])
+                throw new InvalidOperationException("Invalid Shell drag-out paths");
+            string dest = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(received)!, "drop-target")).FullName;
+            string saved = Path.Combine(dest, Path.GetFileName(paths[0]));
+            File.Copy(path.ToString(), saved);
+            if (!File.ReadAllBytes(saved).SequenceEqual(File.ReadAllBytes(source)))
+                throw new InvalidOperationException("Drag-out file mismatch");
+        }
+        finally { ReleaseStgMedium(ref medium); }
+        results.Add(new { name = "Shell CF_HDROP contains the exact received file", passed = true });
+        await ClipboardTextService.SetTextAsync("owned private clipboard");
+        await (Task)Invoke(panel, "CopyReceivedFilesAsync")!;
+        if (!(await ClipboardTextService.GetFileDropListAsync()).SequenceEqual(paths))
+            throw new InvalidOperationException("Task did not restore the private clipboard");
+        results.Add(new { name = "copy the completed download again after the clipboard changes", passed = true });
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint DragQueryFile(nint handle, uint index, System.Text.StringBuilder? path, uint length);
+    [DllImport("ole32.dll")]
+    private static extern void ReleaseStgMedium(ref System.Runtime.InteropServices.ComTypes.STGMEDIUM medium);
 
     private static object? Invoke(object instance, string name, params object[] args) =>
         instance.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(instance, args);

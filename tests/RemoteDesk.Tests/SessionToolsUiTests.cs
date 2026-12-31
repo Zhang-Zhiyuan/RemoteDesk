@@ -7,6 +7,51 @@ namespace RemoteDesk.Tests;
 public sealed class SessionToolsUiTests
 {
     [Fact]
+    public void FilePickersDependOnFileReceptionNotRemoteInputOrTargetPaste() => OnSta(() =>
+    {
+        using var client = new RemoteViewerClient();
+        using var viewer = new RemoteViewerWindow(client, "Files", false, false, true, false, false, true);
+        foreach (bool enabled in new[] { true, false, true })
+        {
+            viewer.SetFilePasteEnabled(enabled);
+            foreach (string name in new[] { "_sendFilesButton", "_sendFolderButton" })
+            {
+                var field = typeof(RemoteViewerWindow).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!;
+                Assert.Equal(enabled, ((Button)field.GetValue(viewer)!).Enabled);
+            }
+        }
+    });
+
+    [Fact]
+    public void ReusableFilesAreTheCompleteLocalBatchOnly() => OnSta(() =>
+    {
+        var root = Directory.CreateTempSubdirectory("rd-task-");
+        try
+        {
+            string[] files = [Path.Combine(root.FullName, "文档 A.txt"), Path.Combine(root.FullName, "b;c.txt")];
+            foreach (var file in files) File.WriteAllText(file, "sample");
+            var task = Snapshot() with
+            {
+                Direction = RemoteFileTransferDirection.Download, State = RemoteFileTransferTaskState.Completed,
+                CanCancel = false, Destination = files[0], LocalFiles = Array.AsReadOnly(files)
+            };
+            using var panel = Panel(() => [task]);
+            panel.RefreshTasks();
+            Assert.Contains("Ctrl+C", panel.DetailsForTests.Text);
+            Assert.Equal(files, FileTransferTasksWindow.ReceivedFiles(task));
+            Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task with { LocalFiles = [] }));
+            Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task with { Direction = RemoteFileTransferDirection.Upload }));
+            foreach (var state in Enum.GetValues<RemoteFileTransferTaskState>().Where(s => s != RemoteFileTransferTaskState.Completed))
+                Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task with { State = state }));
+            File.Delete(files[1]);
+            Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task));
+            Directory.CreateDirectory(files[1]);
+            Assert.Empty(FileTransferTasksWindow.ReceivedFiles(task));
+        }
+        finally { root.Delete(recursive: true); }
+    });
+
+    [Fact]
     public void ViewOnlyIntentIsSharedAcrossScreensAndSurvivesCapabilities() => OnSta(() =>
     {
         using var client = new RemoteViewerClient();

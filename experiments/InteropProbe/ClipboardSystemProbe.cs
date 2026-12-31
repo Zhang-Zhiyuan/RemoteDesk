@@ -130,9 +130,47 @@ internal static class ClipboardSystemProbe
         await host.WaitAsync(timeout.Token);
         string fixture = Path.GetFullPath(Path.Combine(output, "剪贴板文件😀.txt"));
         await File.WriteAllTextAsync(fixture, "owned file clipboard fixture", timeout.Token);
-        await ClipboardTextService.SetFileDropListAsync([fixture]);
+        uint sequence = await ClipboardTextService.SetFileDropListAsync([fixture], static () => true);
+        Check("file drop sequence remains valid after the STA writer returns",
+            sequence != 0 && sequence == ClipboardTextService.ReadClipboardSequenceNumber());
         Check("real Windows file clipboard keeps Unicode paths",
             (await ClipboardTextService.GetFileDropListAsync()).SequenceEqual([fixture]));
+        foreach (string change in new[] { "none", "in-flight", "queued" })
+        {
+            bool pasted = false;
+            using var receiver = new FileTransferReceiver(_ => { }, () => output,
+                readPasteTarget: () => new(17, 18, null),
+                trySendPasteShortcut: current =>
+                {
+                    // Simulate the user copying new data while Ctrl+V waits for
+                    // the native worker. No OS keystrokes are ever injected.
+                    if (change == "queued") ClipboardTextService.SetTextAsync("newer-copy").GetAwaiter().GetResult();
+                    return pasted = current();
+                });
+            receiver.BeginClipboardFilePasteBatch();
+            receiver.Start(RemoteMessageCodec.DecodeControl(
+                RemoteMessageCodec.EncodeFileTransferStart("probe", "拖放😀.txt", 0)));
+            if (change == "in-flight") await ClipboardTextService.SetTextAsync("newer-copy");
+            await receiver.CompleteAsync(RemoteMessageCodec.DecodeControl(
+                RemoteMessageCodec.EncodeFileTransferComplete("probe")), timeout.Token);
+            await receiver.CommitClipboardFilePasteBatchAsync(timeout.Token);
+            Check(change != "none" ? $"new clipboard blocks {change} drop paste" : "stable clipboard allows queued drop paste",
+                change != "none" ? !pasted && await ClipboardTextService.GetTextAsync() == "newer-copy"
+                        : pasted && (await ClipboardTextService.GetFileDropListAsync()).Single() == receiver.LastCompletedFilePath);
+        }
+        using (var receiver = new FileTransferReceiver(_ => { }, () => output))
+        {
+            receiver.BeginReturnedClipboardFileBatch();
+            receiver.Start(RemoteMessageCodec.DecodeControl(
+                RemoteMessageCodec.EncodeFileTransferStart("return", "已取回.txt", 0)));
+            await ClipboardTextService.SetTextAsync("copied-while-receiving");
+            await receiver.CompleteAsync(RemoteMessageCodec.DecodeControl(
+                RemoteMessageCodec.EncodeFileTransferComplete("return")), timeout.Token);
+            var batch = await receiver.CommitReturnedClipboardFileBatchWithResultAsync();
+            Check("download preserves newer local clipboard and the saved copy",
+                !batch.ClipboardUpdated && File.Exists(batch.LocalPaths.Single()) &&
+                await ClipboardTextService.GetTextAsync() == "copied-while-receiving");
+        }
         Program.Save(Path.Combine(output, "windows-clipboard.json"), new {
             complete = true, scope = "private Windows window station and clipboard; authenticated synthetic loopback peer; no interactive user clipboard access", checks });
         return 0;

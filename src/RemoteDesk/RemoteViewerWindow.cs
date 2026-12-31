@@ -66,7 +66,6 @@ internal sealed partial class RemoteViewerWindow : Form
     private const int RemoteDragOutCancelSettleDelayMs = 120;
     private const int RemoteDragOutClipboardSettleDelayMs = 550;
     private const int DragStatusUpdateMinIntervalMs = 120;
-    private const int RemoteDropMouseMoveFreshMs = 150;
     private const int RemoteDropFocusDelayMs = 80;
     private const int WmDisplayChange = 0x007E;
     private const int WmSettingChange = 0x001A;
@@ -95,6 +94,8 @@ internal sealed partial class RemoteViewerWindow : Form
     private readonly FlowLayoutPanel _fileTransferActionsPanel;
     private readonly Button _sendAccountPackageButton;
     private readonly Button _pullRemoteFilesButton;
+    private readonly Button _sendFilesButton;
+    private readonly Button _sendFolderButton;
     private readonly Button _openReceivedFilesButton;
     private readonly Button _remoteInputMethodButton;
     private readonly Button _switchCaptureTargetButton;
@@ -196,7 +197,6 @@ internal sealed partial class RemoteViewerWindow : Form
     // UI-thread owned. Only a video-recovery message may be cleared by a frame.
     private bool _videoRecoveryStatusPending;
     private int _h264DecodeMisses;
-    private long _lastMouseMoveAt;
     private long _lastFileDragStatusAt;
     private long _lastH264KeyFrameRequestAt;
     private readonly System.Windows.Forms.Timer _resizeRefresh = new();
@@ -265,7 +265,7 @@ internal sealed partial class RemoteViewerWindow : Form
     private string _lastFileDragStatusText = string.Empty;
     private RemoteFilePullStatusStage _remoteFilePullStatusStage;
     private Point? _lastMouseMovePoint;
-    private Point? _latestFileDragRemotePoint;
+    private (long Connection, long Target)? _fileDragOrigin;
     private Point? _remoteDragOutPressPicturePoint;
     private Point? _remoteDragOutLastRemotePoint;
     private RemoteDragOutStage _remoteDragOutStage;
@@ -341,6 +341,11 @@ internal sealed partial class RemoteViewerWindow : Form
         };
 
         _pullRemoteFilesButton = CreateStatusActionButton("取回文件");
+        _sendFilesButton = CreateStatusActionButton("发送文件…");
+        _sendFolderButton = CreateStatusActionButton("发送文件夹…");
+        _sendFilesButton.Enabled = _sendFolderButton.Enabled = filePasteEnabled;
+        _sendFilesButton.Click += async (_, _) => await PickOutgoingFilesAsync(folder: false);
+        _sendFolderButton.Click += async (_, _) => await PickOutgoingFilesAsync(folder: true);
         _pullRemoteFilesButton.Enabled = remoteFilePullEnabled;
         _openReceivedFilesButton = CreateStatusActionButton("接收目录");
         _inputPauseButton = CreateStatusActionButton("仅观看：关");
@@ -380,6 +385,8 @@ internal sealed partial class RemoteViewerWindow : Form
         _fileTransferActionsPanel.Controls.Add(_inputPauseButton);
         _fileTransferActionsPanel.Controls.Add(_privacyScreenButton);
         _fileTransferActionsPanel.Controls.Add(_transferTasksButton);
+        _fileTransferActionsPanel.Controls.Add(_sendFilesButton);
+        _fileTransferActionsPanel.Controls.Add(_sendFolderButton);
         _fileTransferActionsPanel.Controls.Add(_sendAccountPackageButton);
         _fileTransferActionsPanel.Controls.Add(_pullRemoteFilesButton);
         _fileTransferActionsPanel.Controls.Add(_openReceivedFilesButton);
@@ -1861,17 +1868,20 @@ internal sealed partial class RemoteViewerWindow : Form
 
     public void SetFilePasteEnabled(bool enabled)
     {
+        if (_filePasteEnabled == enabled) return;
         _filePasteEnabled = enabled;
+        _sendFilesButton.Enabled = _sendFolderButton.Enabled = enabled;
+        if (!enabled) ResetFileDragState();
+        UpdatePictureBoxFileDropRegistration();
+        ConfigureFilePullToolTips();
     }
 
     private Task SendAccountPackageAsync() => DeveloperLogin.ShowAsync(this, _client, ShowTransferTasks);
 
     public void SetFileDropPasteEnabled(bool enabled)
     {
-        _fileDropPasteEnabled =
-            enabled &&
-            !_fileDropRegistrationUnavailable;
-        UpdatePictureBoxFileDropRegistration();
+        if (_fileDropPasteEnabled && !enabled) _client.InvalidateDropTarget();
+        _fileDropPasteEnabled = enabled;
     }
 
     private void UpdatePictureBoxFileDropRegistration()
@@ -1882,9 +1892,9 @@ internal sealed partial class RemoteViewerWindow : Form
             return;
         }
 
-        bool shouldEnable =
-            _fileDropPasteEnabled &&
-            !_fileDropRegistrationUnavailable;
+        // Linux and Android accept uploads to their receive directories even
+        // without the optional Windows paste-at-cursor capability.
+        bool shouldEnable = _filePasteEnabled && !_fileDropRegistrationUnavailable;
         if (_pictureBox.AllowDrop == shouldEnable)
         {
             return;
@@ -1899,10 +1909,9 @@ internal sealed partial class RemoteViewerWindow : Form
             return;
         }
 
-        _fileDropPasteEnabled = false;
         _fileDropRegistrationUnavailable = true;
         string status =
-            "本机拖放注册不可用，已关闭向远端拖入文件" +
+            "无法启用拖放，请复制文件后在远控窗口按 Ctrl+V" +
             (string.IsNullOrWhiteSpace(failure)
                 ? "。"
                 : $"：{failure}");
@@ -1977,13 +1986,14 @@ internal sealed partial class RemoteViewerWindow : Form
             _fullScreenButton,
             "切换无边框全屏（F11）。4K 在默认窗口会被大幅缩小，" +
                 "细字与细线会变软；全屏可尽量按原始像素显示。");
-        _toolTip.SetToolTip(
-            _pictureBox,
-            _fileDropRegistrationUnavailable
-                ? "操作远端桌面；本机系统拒绝拖放注册，向远端拖入文件已关闭。可切换是否放大画面，按 F11 可切换全屏。"
-                : canDragOut
-                ? "操作远端桌面；在远端资源管理器中把文件拖出此窗口，可接续拖放到本机。可切换是否放大画面，按 F11 可切换全屏。"
-                : "操作远端桌面；在“画面”中调整缩放，按 F11 可切换全屏。");
+        string pictureTip = "在“画面”中调整缩放，按 F11 切换全屏。";
+        if (_filePasteEnabled)
+            pictureTip += Environment.NewLine + (_fileDropRegistrationUnavailable
+                ? "拖放不可用，可用「更多 → 发送文件」或「发送文件夹」。"
+                : "拖入文件后确认发送。若系统阻止拖入，可用「更多 → 发送文件」或「发送文件夹」。");
+        if (canDragOut)
+            pictureTip += Environment.NewLine + "从远端文件管理器拖出文件，可接续拖放到本机。";
+        _toolTip.SetToolTip(_pictureBox, pictureTip);
         UpdateStatusToolTip(_statusBar.StatusText);
     }
 
@@ -6404,6 +6414,7 @@ internal sealed partial class RemoteViewerWindow : Form
         }
 
         long inputGeneration = _client.InputConnectionGeneration;
+        long dragTargetRevision = _client.DropTargetRevision;
         if (!CanSendRemoteDragOutKeyboard(inputGeneration))
         {
             // Keep the ordinary remote drag and its mouse ownership/capture.
@@ -6439,7 +6450,7 @@ internal sealed partial class RemoteViewerWindow : Form
             if (!IsCurrentRemoteDragOut(owner, operationGeneration)) return;
             await Task.Delay(RemoteDragOutCancelSettleDelayMs, owner.Token);
             if (!IsCurrentRemoteDragOut(owner, operationGeneration)) return;
-            if (_client.InputConnectionGeneration != inputGeneration ||
+            if (_client.InputConnectionGeneration != inputGeneration || !_client.IsDropTargetCurrent(dragTargetRevision) ||
                 !_client.TryQueueKeyboardChord(
                     CreateRemoteDragOutCopyCommands(CanSendRemoteDragOutKeyboard(inputGeneration)), inputGeneration))
                 throw new IOException("连接、按键状态已变化或输入队列繁忙，未发送复制快捷键；松开按键后请用工具栏“取回文件”重试。");
@@ -6458,7 +6469,8 @@ internal sealed partial class RemoteViewerWindow : Form
 
             if (!IsCurrentRemoteDragOut(owner, operationGeneration)) return;
             ReturnedClipboardFileBatchResult result =
-                await _client.RequestRemoteClipboardFilesForDragOutAsync(owner.Token);
+                await _client.RequestRemoteClipboardFilesForDragOutAsync(owner.Token,
+                    expectedGeneration: inputGeneration, expectedTargetRevision: dragTargetRevision);
             if (!IsCurrentRemoteDragOut(owner, operationGeneration))
             {
                 return;
@@ -6785,8 +6797,8 @@ internal sealed partial class RemoteViewerWindow : Form
     {
         int count = Math.Max(0, localPathCount);
         return clipboardUpdated
-            ? $"已取回 {count} 个文件并放入本机剪贴板；鼠标已松开，可在资源管理器按 Ctrl+V。"
-            : $"已取回 {count} 个文件并保存到接收目录；鼠标已松开，本机剪贴板暂不可用。";
+            ? $"已取回 {count} 个文件并放入本机剪贴板，可按 Ctrl+V 或从「传输任务」重新拖出。"
+            : $"已取回 {count} 个文件，剪贴板暂不可用，可从「传输任务」重新拖出。";
     }
 
     internal static string FormatRemoteDragOutCompletionStatus(
@@ -6802,7 +6814,7 @@ internal sealed partial class RemoteViewerWindow : Form
 
         return clipboardUpdated
             ? $"未完成本机拖放；已取回 {count} 个文件并放入本机剪贴板，可在资源管理器按 Ctrl+V。"
-            : $"未完成本机拖放；已取回 {count} 个文件并保存在接收目录，本机剪贴板暂不可用。";
+            : $"未完成本机拖放；已取回 {count} 个文件并保存在接收目录，剪贴板暂不可用，可从「传输任务」重新拖出。";
     }
 
     internal static string FormatRemoteDragOutOleFailureStatus(
@@ -6816,7 +6828,7 @@ internal sealed partial class RemoteViewerWindow : Form
             : errorMessage.Trim();
         return clipboardUpdated
             ? $"无法启动本机拖放：{reason}；已取回 {count} 个文件并放入本机剪贴板，可按 Ctrl+V。"
-            : $"无法启动本机拖放：{reason}；已取回 {count} 个文件并保存在接收目录。";
+            : $"无法启动本机拖放：{reason}；已取回 {count} 个文件并保存在接收目录，可从「传输任务」重新拖出。";
     }
 
     internal static bool IsRemoteDragOutOleException(Exception exception)
@@ -6880,7 +6892,11 @@ internal sealed partial class RemoteViewerWindow : Form
     internal static string[] GetUsableRemoteDragOutPaths(IEnumerable<string?> paths)
     {
         return ClipboardTextService.NormalizeFileDropPaths(paths)
-            .Where(path => File.Exists(path) || Directory.Exists(path))
+            .Where(path =>
+            {
+                var file = new FileInfo(path);
+                return file.Exists && (file.Attributes & FileAttributes.ReparsePoint) == 0;
+            })
             .ToArray();
     }
 
@@ -6927,9 +6943,8 @@ internal sealed partial class RemoteViewerWindow : Form
 
     private void RemoteViewerFileDragEnter(object? sender, DragEventArgs args)
     {
-        _activeFileDragData = null;
-        _activeFileDragHasFiles = null;
-        _latestFileDragRemotePoint = null;
+        ResetFileDragState();
+        _fileDragOrigin = (_client.InputConnectionGeneration, _client.DropTargetRevision);
         args.Effect = UpdateFileDragState(args, forceStatus: true);
     }
 
@@ -6941,7 +6956,7 @@ internal sealed partial class RemoteViewerWindow : Form
     private async void RemoteViewerFileDragDrop(object? sender, DragEventArgs args)
     {
         args.Effect = UpdateFileDragState(args, forceStatus: true);
-        if (args.Effect != DragDropEffects.Copy)
+        if (args.Effect != DragDropEffects.Copy || _fileDragOrigin is not { } origin)
         {
             ResetFileDragState();
             return;
@@ -6950,18 +6965,23 @@ internal sealed partial class RemoteViewerWindow : Form
         string[] files = GetFileDropPaths(args.Data);
         if (files.Length == 0)
         {
+            args.Effect = DragDropEffects.None;
             SetStatus("拖放内容没有可发送的文件", MutedTextColor);
             ResetFileDragState();
             return;
         }
 
-        Point screenPoint = new(args.X, args.Y);
-        Point? remotePoint = TryGetRemoteDropPoint(screenPoint, out Point mappedPoint)
-            ? mappedPoint
-            : _latestFileDragRemotePoint;
+        // OLE data extraction may pump messages while the connection changes.
+        if (origin.Connection != _client.InputConnectionGeneration || !_client.IsConnected)
+        {
+            args.Effect = DragDropEffects.None;
+            ResetFileDragState();
+            return;
+        }
+        Point? remotePoint = GetFileDropPoint(args, origin.Target);
         ResetFileDragState();
 
-        await DropFilesToRemoteAsync(files, remotePoint);
+        await DropFilesToRemoteAsync(files, remotePoint, origin.Connection, origin.Target);
     }
 
     private void RemoteViewerFileDragLeave(object? sender, EventArgs args)
@@ -7370,10 +7390,48 @@ internal sealed partial class RemoteViewerWindow : Form
         }
     }
 
-    private async Task DropFilesToRemoteAsync(IReadOnlyList<string> files, Point? remotePoint)
+    private async Task PickOutgoingFilesAsync(bool folder)
     {
-        long fileGeneration = _client.InputConnectionGeneration;
-        long targetRevision = _client.DropTargetRevision;
+        if (_isClosing || !_filePasteEnabled || !_client.IsConnected || _dragFileTransferInProgress) return;
+        long generation = _client.InputConnectionGeneration;
+        long revision = _client.DropTargetRevision;
+        string[] paths;
+        try
+        {
+            if (folder)
+            {
+                using var picker = new FolderBrowserDialog
+                {
+                    UseDescriptionForTitle = true, ShowNewFolderButton = false,
+                    Description = "选择发送到被控端的文件夹（将打包为 ZIP）"
+                };
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                paths = [picker.SelectedPath];
+            }
+            else
+            {
+                using var picker = new OpenFileDialog
+                {
+                    Multiselect = true, RestoreDirectory = true, CheckFileExists = true,
+                    Title = "选择发送到被控端的文件"
+                };
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                paths = picker.FileNames;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            System.Runtime.InteropServices.ExternalException or InvalidOperationException)
+        {
+            if (!_isClosing && !IsDisposed) ShowFileTransferFailure(ex.Message);
+            return;
+        }
+        if (!_isClosing && !IsDisposed && !Disposing)
+            await DropFilesToRemoteAsync(paths, null, generation, revision, picked: true);
+    }
+
+    private async Task DropFilesToRemoteAsync(IReadOnlyList<string> files, Point? remotePoint,
+        long fileGeneration, long targetRevision, bool picked = false)
+    {
         if (_dragFileTransferInProgress)
         {
             return;
@@ -7381,7 +7439,7 @@ internal sealed partial class RemoteViewerWindow : Form
 
         if (!_filePasteEnabled)
         {
-            OnUi(() => SetStatus("远程设备未声明文件接收能力，无法拖放文件", MutedTextColor));
+            OnUi(() => SetStatus("远程设备未声明文件接收能力，无法发送文件", MutedTextColor));
             return;
         }
 
@@ -7391,7 +7449,7 @@ internal sealed partial class RemoteViewerWindow : Form
         try
         {
             EnsureFileTargetCurrent(fileGeneration);
-            OnUi(() => SetStatus("正在读取拖放文件信息...", MutedTextColor));
+            OnUi(() => SetStatus("正在读取文件信息...", MutedTextColor));
             FileTransferConfirmationPreview preview = await _client.PrepareFileTransferPreviewAsync(
                 files,
                 MaxClipboardFilePasteCount,
@@ -7400,20 +7458,21 @@ internal sealed partial class RemoteViewerWindow : Form
             if (!ConfirmOutgoingFileTransfer(
                 fileGeneration,
                 preview,
-                "确认拖放文件",
+                picked ? "确认发送文件" : "确认拖放文件",
                 pasteAtRemoteDropTarget
                     ? "即将发送以下拖放文件，并请求被控端当前位置粘贴。"
-                    : "即将发送以下拖放文件到被控端。"))
+                    : "即将发送以下文件到被控端接收目录。"))
             {
-                OnUi(() => SetStatus("已取消拖放文件传输", MutedTextColor));
+                OnUi(() => SetStatus(picked ? "已取消发送文件" : "已取消拖放文件传输", MutedTextColor));
                 return;
             }
 
             OnUi(ShowTransferTasks);
-            if (_inputEnabled && remotePoint is { } point && Volatile.Read(ref _captureTargetAvailable) != 0 &&
+            if (pasteAtRemoteDropTarget && _fileDropPasteEnabled && _inputEnabled &&
+                remotePoint is { } point && Volatile.Read(ref _captureTargetAvailable) != 0 &&
                 _client.IsDropTargetCurrent(targetRevision))
             {
-                bool focused = await FocusRemoteDropTargetAsync(point, pasteAtRemoteDropTarget, fileGeneration, targetRevision);
+                bool focused = await FocusRemoteDropTargetAsync(point, fileGeneration, targetRevision);
                 EnsureFileTargetCurrent(fileGeneration);
                 pasteAtRemoteDropTarget &= focused && _client.IsDropTargetCurrent(targetRevision);
             }
@@ -7422,7 +7481,7 @@ internal sealed partial class RemoteViewerWindow : Form
             OnUi(() => SetStatus(
                 pasteAtRemoteDropTarget
                     ? "正在发送拖放文件，完成后会请求远端当前位置粘贴..."
-                    : "正在发送拖放文件到被控端接收目录...",
+                    : "正在发送文件到被控端接收目录...",
                 MutedTextColor));
             RemoteFilePasteResult result;
             if (pasteAtRemoteDropTarget)
@@ -7440,6 +7499,7 @@ internal sealed partial class RemoteViewerWindow : Form
                 result,
                 MaxClipboardFilePasteCount,
                 remoteTargetPasteRequested);
+            if (picked) status = status.Replace("拖放", "");
             Color color = result.FailedFiles > 0
                 ? DangerTextColor
                 : result.SentFiles > 0
@@ -7466,34 +7526,16 @@ internal sealed partial class RemoteViewerWindow : Form
         }
     }
 
-    private async Task<bool> FocusRemoteDropTargetAsync(Point point, bool clickToFocus, long generation, long targetRevision)
+    private async Task<bool> FocusRemoteDropTargetAsync(Point point, long generation, long targetRevision)
     {
-        if (clickToFocus)
-        {
-            // MouseDown already positions the pointer. Keep the click together
-            // and wait for the input writer before starting the paste batch.
-            if (_remoteInputOwnership.HasPendingReleases(generation) ||
-                !_client.TryQueueDropFocusClick(point, generation, targetRevision)) return false;
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            try { await _client.FlushInputAsync(deadline.Token); }
-            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { return false; }
-            await Task.Delay(RemoteDropFocusDelayMs);
-            return true;
-        }
-
-        if (ShouldRefreshRemoteDropPoint(
-            point,
-            _lastMouseMovePoint,
-            Environment.TickCount64,
-            _lastMouseMoveAt,
-            RemoteDropMouseMoveFreshMs))
-        {
-            _client.TryQueueOwnedInput(RemoteInputCommand.MouseMove(point.X, point.Y), generation);
-            _lastMouseMoveAt = Environment.TickCount64;
-            _lastMouseMovePoint = point;
-        }
-
-        return false;
+        // MouseDown positions the pointer. Directory-only drops never move it.
+        if (_remoteInputOwnership.HasPendingReleases(generation) ||
+            !_client.TryQueueDropFocusClick(point, generation, targetRevision)) return false;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try { await _client.FlushInputAsync(deadline.Token); }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested) { return false; }
+        await Task.Delay(RemoteDropFocusDelayMs);
+        return true;
     }
 
     private bool TryHandleClipboardPasteKey(RemoteInputKind kind, KeyEventArgs args)
@@ -7928,9 +7970,11 @@ internal sealed partial class RemoteViewerWindow : Form
         bool connected,
         bool filePasteEnabled,
         bool transferInProgress,
-        bool hasFileDropData)
+        bool hasFileDropData,
+        DragDropEffects allowed = DragDropEffects.Copy)
     {
-        return connected && filePasteEnabled && !transferInProgress && hasFileDropData
+        return connected && filePasteEnabled && !transferInProgress && hasFileDropData &&
+            (allowed & DragDropEffects.Copy) != 0
             ? DragDropEffects.Copy
             : DragDropEffects.None;
     }
@@ -7942,7 +7986,9 @@ internal sealed partial class RemoteViewerWindow : Form
 
     private DragDropEffects UpdateFileDragState(DragEventArgs args, bool forceStatus)
     {
-        if (_remoteDragOutStage == RemoteDragOutStage.LocalDragging ||
+        if (_fileDragOrigin is not { } origin || origin.Connection != _client.InputConnectionGeneration ||
+            (args.AllowedEffect & DragDropEffects.Copy) == 0 ||
+            _remoteDragOutStage == RemoteDragOutStage.LocalDragging ||
             IsRemoteDragOutData(args.Data))
         {
             return DragDropEffects.None;
@@ -7958,28 +8004,25 @@ internal sealed partial class RemoteViewerWindow : Form
             _client.IsConnected,
             _filePasteEnabled,
             _dragFileTransferInProgress,
-            hasFileDropData);
+            hasFileDropData,
+            args.AllowedEffect);
         if (effect != DragDropEffects.Copy)
         {
             return effect;
         }
 
-        Point screenPoint = new(args.X, args.Y);
-        Point? remotePoint = TryGetRemoteDropPoint(screenPoint, out Point mappedPoint)
-            ? mappedPoint
-            : null;
-        if (remotePoint is { } point)
-        {
-            _latestFileDragRemotePoint = point;
-            if (_inputEnabled && _fileDropPasteEnabled && !_isAndroidRemote)
-            {
-                TrySendRemoteMouseMove(point);
-            }
-        }
-
-        UpdateFileDragStatus(remotePoint ?? _latestFileDragRemotePoint, forceStatus);
+        Point? remotePoint = GetFileDropPoint(args, origin.Target);
+        if (remotePoint is { } point) TrySendRemoteMouseMove(point);
+        UpdateFileDragStatus(remotePoint, forceStatus);
         return effect;
     }
+
+    // Never reuse a previous hover location if released in the letterbox,
+    // after switching screens, or after entering watch-only mode.
+    private Point? GetFileDropPoint(DragEventArgs args, long targetRevision) =>
+        _fileDropPasteEnabled && !_isAndroidRemote && _inputEnabled &&
+        _client.IsDropTargetCurrent(targetRevision) &&
+        TryGetRemoteDropPoint(new Point(args.X, args.Y), out Point point) ? point : null;
 
     private bool HasCachedFileDropData(IDataObject? data)
     {
@@ -8003,7 +8046,7 @@ internal sealed partial class RemoteViewerWindow : Form
     {
         _activeFileDragData = null;
         _activeFileDragHasFiles = null;
-        _latestFileDragRemotePoint = null;
+        _fileDragOrigin = null;
         _lastFileDragStatusAt = 0;
         _lastFileDragStatusText = string.Empty;
     }
@@ -8019,8 +8062,8 @@ internal sealed partial class RemoteViewerWindow : Form
         _lastFileDragStatusAt = now;
         bool canPasteAtTarget = _fileDropPasteEnabled && !_isAndroidRemote && _inputEnabled && remotePoint.HasValue;
         string status = canPasteAtTarget
-            ? "松开鼠标即可发送文件，并请求远端当前指向位置粘贴"
-            : "松开鼠标即可发送文件到被控端接收目录";
+            ? "松开后确认发送，完成后将请求在远端指向位置粘贴"
+            : "松开后确认发送到被控端接收目录";
         if (!force && string.Equals(status, _lastFileDragStatusText, StringComparison.Ordinal))
         {
             return;
@@ -8052,7 +8095,6 @@ internal sealed partial class RemoteViewerWindow : Form
             return;
         }
 
-        _lastMouseMoveAt = Environment.TickCount64;
         _lastMouseMovePoint = remotePoint;
         _ = _client.SendInputAsync(RemoteInputCommand.MouseMove(remotePoint.X, remotePoint.Y));
     }
@@ -8734,22 +8776,6 @@ internal sealed partial class RemoteViewerWindow : Form
         Point? lastRemotePoint)
     {
         return lastRemotePoint != remotePoint;
-    }
-
-    internal static bool ShouldRefreshRemoteDropPoint(
-        Point remotePoint,
-        Point? lastRemotePoint,
-        long nowMilliseconds,
-        long lastSentMilliseconds,
-        int freshnessMilliseconds)
-    {
-        if (lastRemotePoint != remotePoint)
-        {
-            return true;
-        }
-
-        long elapsed = nowMilliseconds - lastSentMilliseconds;
-        return elapsed < 0 || elapsed > Math.Max(0, freshnessMilliseconds);
     }
 
     private void OnUi(Action action)

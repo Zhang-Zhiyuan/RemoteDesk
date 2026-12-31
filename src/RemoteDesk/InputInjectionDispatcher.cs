@@ -238,6 +238,22 @@ internal sealed class InputInjectionDispatcher : IDisposable
     public void SendPasteShortcut() =>
         Dispatch(_sendPasteShortcut);
 
+    internal WindowsFilePasteTarget ReadFilePasteTarget() =>
+        WindowsInteractiveDesktopProbe.Inspect(_nativeApi).IsAvailable ? WindowsFilePasteTarget.Capture() : default;
+
+    internal bool TrySendFilePasteShortcut(Func<bool> isCurrent)
+    {
+        bool sent = false;
+        Dispatch(() =>
+        {
+            // The worker may be queued behind input or retry after a desktop change.
+            if (!isCurrent()) return;
+            _sendPasteShortcut();
+            sent = true;
+        });
+        return sent;
+    }
+
     public void ReleaseKey(RemoteInputCommand pressedCommand) =>
         Dispatch(() => ReleaseOwnedKey(pressedCommand));
 

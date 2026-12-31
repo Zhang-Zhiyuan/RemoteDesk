@@ -5,11 +5,36 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import queue
+import stat
 import threading
 import time
 from uuid import uuid4
 
 import remotedesk_protocol_probe as wire
+
+
+@dataclass(frozen=True)
+class ReceivedFile:
+    """Only created from the local receiver's committed destination."""
+    path: Path
+    identity: tuple[int, ...]
+
+    @classmethod
+    def capture(cls, path, directory, size):
+        path = Path(path).absolute()
+        try:
+            # Refuse links in both the file and its parent chain.
+            if path.parent != Path(directory).absolute() or path.resolve(strict=True) != path:
+                return None
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return cls(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
+    def unchanged(self):
+        return self.capture(self.path, self.path.parent, self.identity[2]) == self
 
 
 @dataclass
@@ -26,6 +51,7 @@ class TransferTask:
     cancel: threading.Event = field(default_factory=threading.Event)
     updated_at: float = 0.0
     transfer_id: str = ""
+    received_files: tuple[ReceivedFile, ...] = ()
 
 
 class TransferStop:
@@ -69,6 +95,7 @@ class ViewerTransferTasks:
         self.receive_transfer = None
         self.receive_budget = wire.IncomingFileTransferBudget()
         self.receive_paths = []
+        self.receive_files = []
         self.receive_expected = None
         self.receive_failed = False
         self.receive_local_error = ""
@@ -152,6 +179,7 @@ class ViewerTransferTasks:
             self.receive_failed = False
             self.receive_local_error = ""
             self.receive_paths = []
+            self.receive_files = []
             self.receive_budget = wire.IncomingFileTransferBudget()
             self.receive_overflow.clear()
             task = self.download = self._new("取回", "远端剪贴板文件")
@@ -249,7 +277,12 @@ class ViewerTransferTasks:
             message = f"取回失败：{self.receive_local_error}\n{message}"
         if self.receive_paths:
             message += "\n" + "\n".join(self.receive_paths)
-        self.finish(task, phase, message)
+        # A remote status is for display only. Never extract paths from it,
+        # and never offer a partial batch as a complete local selection.
+        files = ()
+        if phase == "已完成" and len(self.receive_files) == len(self.receive_paths):
+            files = tuple(self.receive_files)
+        self.update(task, phase=phase, detail=message, terminal=True, cancellable=False, received_files=files)
 
     def _receive_loop(self):
         cancel_sent_for = None
@@ -404,6 +437,9 @@ class ViewerTransferTasks:
             completed = wire.complete_incoming_file_transfer(payload, transfer)
             self.receive_transfer = None
             self.receive_paths.append(str(completed["path"]))
+            saved = ReceivedFile.capture(completed["path"], self.receive_directory, transfer.bytes_received)
+            if saved is not None:
+                self.receive_files.append(saved)
             self._receipt(payload, True, f"文件已保存到 Linux：{completed['path']}")
             self.update(task, phase="等待本批结束", detail="\n".join(self.receive_paths),
                         cancellable=bool(self.viewer.remote_capabilities & wire.CAPABILITY_FILE_TRANSFER_CANCEL))
@@ -457,6 +493,18 @@ class TransferTaskPanel:
         self.details.configure(yscrollcommand=details_scroll.set)
         self.cancel_button = ttk.Button(frame, text="取消选中任务", command=self.cancel, state="disabled")
         self.cancel_button.grid(row=4, column=0, sticky="e")
+        self.copy_button = ttk.Button(frame, text="复制文件", command=self.copy_files, state="disabled")
+        self.copy_button.grid(row=4, column=0, sticky="w")
+        self._drag_row = None
+        self._can_drag = False
+        try:
+            self.tree.tk.call("package", "require", "tkdnd")
+            self.tree.tk.call("tkdnd::drag_source", "register", self.tree._w, "DND_Files")
+            self.tree.bind("<ButtonPress-1>", self._remember_drag_row, add="+")
+            self.tree.tk.call("bind", self.tree._w, "<<DragInitCmd>>", (self.tree.register(self._drag_files),))
+            self._can_drag = True
+        except tk.TclError:
+            pass  # Clipboard copy works with plain Tk.
         self.tree.bind("<<TreeviewSelect>>", self.select)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.bind("<Escape>", lambda _event: self.close())
@@ -513,13 +561,57 @@ class TransferTaskPanel:
     def select(self, _event=None):
         selection = self.tree.selection()
         row = self.rows.get(selection[0]) if selection else None
+        files = row[1].received_files if row else ()
+        self.copy_button.configure(state="normal" if files else "disabled")
         if row is None:
+            self.cancel_button.configure(state="disabled")
             return
         owner, task = row
         enabled = owner is self.app.viewer and not owner.stop_event.is_set() and not task.terminal and task.cancellable
         self.progress.configure(maximum=max(1, task.total_bytes or 0), value=task.completed_bytes)
         self.cancel_button.configure(state="normal" if enabled else "disabled")
-        self._set_details(task.id, task.detail or "准备阶段尚无可报告的字节数；取消只影响本批文件。")
+        detail = task.detail or "准备阶段尚无可报告的字节数；取消只影响本批文件。"
+        if files:
+            action = "拖出此任务行，或点击“复制文件”" if self._can_drag else "点击“复制文件”"
+            detail = f"{action}，将本批 {len(files)} 个文件复制到本机其他目录。\n" + detail
+        self._set_details(task.id, detail)
+
+    def _remember_drag_row(self, event):
+        self._drag_row = self.tree.identify_row(event.y)
+
+    def _selected_file_uris(self):
+        selection = self.tree.selection()
+        row = self.rows.get(selection[0]) if selection else None
+        if not row or not row[1].received_files:
+            return ()
+        task = row[1]
+        if not all(item.unchanged() for item in task.received_files):
+            self._set_details(task.id, "文件已更改、丢失或包含链接，请检查接收目录。\n" + task.detail)
+            return ()
+        return tuple(item.path.as_uri() for item in task.received_files)
+
+    def _drag_files(self):
+        if self.tree.selection() != (self._drag_row,):
+            return ""
+        uris = self._selected_file_uris()
+        return (("copy",), ("DND_Files",), uris) if uris else ""
+
+    def copy_files(self):
+        import tkinter as tk
+        uris = self._selected_file_uris()
+        if not uris:
+            return
+        task = self.rows[self.tree.selection()[0]][1]
+        try:
+            root = self.app.root
+            root.clipboard_clear()
+            root.clipboard_append("copy\n" + "\n".join(uris), type="x-special/gnome-copied-files")
+            root.clipboard_append("\r\n".join(uris) + "\r\n", type="text/uri-list")
+        except tk.TclError:
+            message = "写入本机文件剪贴板失败，请检查接收目录。"
+        else:
+            message = f"已复制 {len(uris)} 个文件，可在本机文件管理器中粘贴。"
+        self._set_details(task.id, message + "\n" + task.detail)
 
     def _set_details(self, task_id, text):
         same_task = task_id == self.detail_task_id

@@ -14,6 +14,8 @@ internal sealed class FileTransferTasksWindow : Form
     private readonly Label _summary;
     private readonly ProgressBar _progress;
     private readonly Button _cancel;
+    private readonly Button _copyFiles;
+    private long _fileActionRevision;
     private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 250 };
     private readonly HashSet<Guid> _cancellationPending = [];
     private string? _actionNotice;
@@ -85,10 +87,14 @@ internal sealed class FileTransferTasksWindow : Form
         _cancel = new WrappingActionButton { Text = "取消所选任务", AutoSize = true, Enabled = false,
             AccessibleDescription = "已完成的文件会保留。",
             Padding = new Padding(8, 4, 8, 4) };
+        _copyFiles = new WrappingActionButton { Text = "复制已取回的文件", AutoSize = true, Visible = false,
+            AccessibleDescription = "也可以按 Ctrl+C，或把已完成的取回任务拖到本机文件夹。",
+            Padding = new Padding(8, 4, 8, 4) };
         var close = new WrappingActionButton { Text = "关闭面板（传输继续）", AutoSize = true,
             Padding = new Padding(8, 4, 8, 4) };
         var actions = new FlowLayoutPanel { Dock = DockStyle.Top, Margin = new Padding(0, 8, 0, 0) };
         actions.Controls.Add(_cancel);
+        actions.Controls.Add(_copyFiles);
         actions.Controls.Add(close);
         MainForm.ConfigureWrappingDialogActions(actions);
         root.Controls.Add(_summary, 0, 0);
@@ -101,9 +107,22 @@ internal sealed class FileTransferTasksWindow : Form
         _tasks.SelectedIndexChanged += (_, _) =>
         {
             if (_reconcilingTasks) return;
+            Interlocked.Increment(ref _fileActionRevision);
             _actionNotice = null;
             UpdateSelectedTask();
         };
+        _tasks.ItemDrag += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && e.Item is ListViewItem { Tag: RemoteFileTransferTaskSnapshot task })
+                DragReceivedFiles(task);
+        };
+        _tasks.KeyDown += async (_, e) =>
+        {
+            if (e.KeyData != (Keys.Control | Keys.C) || !_copyFiles.Visible) return;
+            e.SuppressKeyPress = true;
+            await CopyReceivedFilesAsync();
+        };
+        _copyFiles.Click += async (_, _) => await CopyReceivedFilesAsync();
         _cancel.Click += async (_, _) => await CancelSelectedTaskAsync();
         close.Click += (_, _) => Close();
         CancelButton = close;
@@ -119,13 +138,89 @@ internal sealed class FileTransferTasksWindow : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _refreshTimer.Dispose();
+        if (disposing)
+        {
+            Interlocked.Increment(ref _fileActionRevision);
+            _refreshTimer.Dispose();
+        }
         base.Dispose(disposing);
     }
 
     internal ListView TasksForTests => _tasks;
     internal Button CancelForTests => _cancel;
     internal TextBox DetailsForTests => _details;
+
+    internal static string[] ReceivedFiles(RemoteFileTransferTaskSnapshot task)
+    {
+        if (!task.CanReuseFiles) return [];
+        // A file can disappear or be replaced with a directory while the
+        // transfer remains in history. Never silently drag a partial batch.
+        try
+        {
+            foreach (string file in task.LocalFiles)
+                if (!Path.IsPathFullyQualified(file) ||
+                    (File.GetAttributes(file) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return [];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return [];
+        }
+        return task.LocalFiles.ToArray();
+    }
+
+    private void ReportFileAction(RemoteFileTransferTaskSnapshot task, string message)
+    {
+        if (IsDisposed || Disposing) return;
+        _actionNoticeTask = task.TaskId;
+        _actionNotice = message;
+        UpdateSelectedTask();
+    }
+
+    private const string MissingFiles = "接收文件已移动或不可用，请检查本机接收目录。";
+
+    private void DragReceivedFiles(RemoteFileTransferTaskSnapshot task)
+    {
+        if (!task.CanReuseFiles) return;
+        Interlocked.Increment(ref _fileActionRevision);
+        try
+        {
+            var files = ReceivedFiles(task);
+            if (files.Length == 0) { ReportFileAction(task, MissingFiles); return; }
+            var effect = _tasks.DoDragDrop(RemoteViewerWindow.CreateRemoteDragOutDataObject(files), DragDropEffects.Copy);
+            ReportFileAction(task, effect == DragDropEffects.Copy
+                ? $"已拖出 {files.Length} 个文件，接收目录中的副本仍保留。" : "未完成拖放，可重新拖出或复制文件。");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException ||
+                                   RemoteViewerWindow.IsRemoteDragOutOleException(ex))
+        {
+            ReportFileAction(task, "无法拖出文件：" + ex.Message);
+        }
+    }
+
+    private async Task CopyReceivedFilesAsync()
+    {
+        if (_tasks.SelectedItems.Count != 1 ||
+            _tasks.SelectedItems[0].Tag is not RemoteFileTransferTaskSnapshot { CanReuseFiles: true } task) return;
+        long revision = Interlocked.Increment(ref _fileActionRevision);
+        uint sequence = ClipboardTextService.ReadClipboardSequenceNumber();
+        bool Current() => revision == Interlocked.Read(ref _fileActionRevision);
+        try
+        {
+            var files = await Task.Run(() => ReceivedFiles(task));
+            if (!Current()) return;
+            if (files.Length == 0) { ReportFileAction(task, MissingFiles); return; }
+            uint written = await ClipboardTextService.SetFileDropListAsync(files, () =>
+                Current() && sequence == ClipboardTextService.ReadClipboardSequenceNumber());
+            if (Current()) ReportFileAction(task, written == 0
+                ? "剪贴板已变化，请重新复制。"
+                : $"已复制 {files.Length} 个文件，可在本机文件夹按 Ctrl+V。");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException ||
+                                   RemoteViewerWindow.IsRemoteDragOutOleException(ex))
+        {
+            if (Current()) ReportFileAction(task, "无法复制文件：" + ex.Message);
+        }
+    }
 
     private void ApplyColumnWidths()
     {
@@ -235,13 +330,18 @@ internal sealed class FileTransferTasksWindow : Form
     private void UpdateSelectedTask()
     {
         var task = _tasks.SelectedItems.Count > 0 ? _tasks.SelectedItems[0].Tag as RemoteFileTransferTaskSnapshot : null;
+        bool reusable = task?.CanReuseFiles == true;
+        _copyFiles.Visible = reusable;
+        _cancel.Visible = !reusable;
         _cancel.Enabled = task is { CanCancel: true, IsTerminal: false } && !_cancellationPending.Contains(task.TaskId);
         string details = task is null ? "选择一项任务可查看详情和取消。" :
             $"任务：{task.DisplayName}\r\n当前文件：{task.CurrentFileName}\r\n{task.Status}" +
             (_compactColumns ? $"\r\n{(task.Direction == RemoteFileTransferDirection.Upload ? "发送" : "取回")}进度：{FormatProgress(task)}" : "") +
             (string.IsNullOrWhiteSpace(task.Destination) ? "" : $"\r\n保存位置：{task.Destination}") +
             (string.IsNullOrWhiteSpace(task.CancellationUnavailableReason) ? "" : $"\r\n取消说明：{task.CancellationUnavailableReason}");
-        if (!string.IsNullOrWhiteSpace(_actionNotice) && task?.TaskId == _actionNoticeTask) details += "\r\n" + _actionNotice;
+        if (reusable) details = $"可将此行拖到本机文件夹，或按 Ctrl+C 复制全部 {task!.LocalFiles.Count} 个文件。\r\n" + details;
+        if (!string.IsNullOrWhiteSpace(_actionNotice) && task?.TaskId == _actionNoticeTask)
+            details = _actionNotice + "\r\n" + details;
         if (_details.Text != details)
         {
             // Progress can change while the user selects a receipt path to copy.

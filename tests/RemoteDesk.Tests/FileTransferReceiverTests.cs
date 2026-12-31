@@ -6,6 +6,49 @@ namespace RemoteDesk.Tests;
 public sealed class FileTransferReceiverTests
 {
     [Fact]
+    public async Task DotFilesPreserveTheirNamesWhenReceivedTwice()
+    {
+        using var temp = TemporaryDirectory.Create();
+        using var receiver = new FileTransferReceiver(_ => { }, () => temp.Path);
+        await ReceiveSmallFileAsync(receiver, "first", ".gitignore", [1]);
+        Assert.Equal(Path.Combine(temp.Path, ".gitignore"), receiver.LastCompletedFilePath);
+        await ReceiveSmallFileAsync(receiver, "second", ".gitignore", [2]);
+        Assert.Equal(Path.Combine(temp.Path, ".gitignore (1)"), receiver.LastCompletedFilePath);
+        Assert.Equal(new byte[] { 1 }, await File.ReadAllBytesAsync(Path.Combine(temp.Path, ".gitignore")));
+        Assert.Equal(new byte[] { 2 }, await File.ReadAllBytesAsync(receiver.LastCompletedFilePath!));
+        AssertNoOwnedTemporaryFiles(temp.Path);
+    }
+
+    [Fact]
+    public void ReceiverKeepsSafeUnicodeAndAvoidsDeviceAndOwnedTemporaryNames()
+    {
+        Assert.Equal("_CON.backup.txt", FileTransferReceiver.SanitizeFileName("CON.backup.txt"));
+        string temporary = FileTransferReceiver.CreateTemporaryFileName();
+        Assert.False(FileTransferReceiver.IsOwnedTemporaryFileName(FileTransferReceiver.SanitizeFileName(temporary)));
+        var strict = new System.Text.UTF8Encoding(false, true);
+        foreach (string name in new[] { new string('A', 175) + "😀.txt", "A." + new string('b', 30) + "😀" })
+            Assert.NotEmpty(strict.GetBytes(FileTransferReceiver.SanitizeFileName(name)));
+    }
+
+    [Fact]
+    public async Task DropCannotPasteADirectorySubstitutedForAReceivedFile()
+    {
+        using var temp = TemporaryDirectory.Create();
+        int clipboardWrites = 0, pastes = 0;
+        using var receiver = new FileTransferReceiver(_ => { }, () => temp.Path,
+            setFileDropListAsync: _ => { clipboardWrites++; return Task.CompletedTask; },
+            sendPasteShortcut: () => pastes++);
+        receiver.BeginClipboardFilePasteBatch();
+        await ReceiveSmallFileAsync(receiver, "drop", "note.txt", [1]);
+        string received = receiver.LastCompletedFilePath!;
+        File.Delete(received);
+        Directory.CreateDirectory(received);
+        await receiver.CommitClipboardFilePasteBatchAsync();
+        Assert.Equal(0, clipboardWrites);
+        Assert.Equal(0, pastes);
+    }
+
+    [Fact]
     public async Task WriteChunkAsyncWritesOnlyDecodedPayloadSlice()
     {
         using var temp = TemporaryDirectory.Create();
@@ -498,6 +541,59 @@ public sealed class FileTransferReceiverTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => receiver.CommitClipboardFilePasteBatchAsync(session.Token));
         Assert.Equal(0, pasted);
+    }
+
+    [Theory]
+    [InlineData(0, 0, 0)]
+    [InlineData(0, 42, 0)]
+    [InlineData(7, 42, 0)]
+    [InlineData(7, 7, 1)]
+    public async Task DropNeverPastesIntoAChangedOrUnavailableWindow(int initial, int beforeCommit, int expectedWrites)
+    {
+        using var temp = TemporaryDirectory.Create();
+        nint foreground = initial;
+        int writes = 0, pastes = 0;
+        using var receiver = new FileTransferReceiver(_ => { }, () => temp.Path,
+            readPasteTarget: () => new(foreground, foreground, null),
+            setFileDropListAsync: _ => { writes++; foreground = 99; return Task.CompletedTask; },
+            sendPasteShortcut: () => pastes++);
+        receiver.BeginClipboardFilePasteBatch();
+        await ReceiveSmallFileAsync(receiver, "drop", "drop.txt", [42]);
+        foreground = beforeCommit;
+        string message = await receiver.CommitClipboardFilePasteBatchAsync();
+        Assert.Contains("未自动粘贴", message);
+        Assert.Equal(expectedWrites, writes);
+        Assert.Equal(0, pastes);
+        Assert.Equal(new byte[] { 42 }, await File.ReadAllBytesAsync(receiver.LastCompletedFilePath!));
+    }
+
+    [Theory]
+    [InlineData(9, "New folder")]
+    [InlineData(10, "Original folder")]
+    public async Task DropChecksFocusAndExplorerCaptionEvenWhenWindowStaysOpen(int focus, string folder)
+    {
+        using var temp = TemporaryDirectory.Create();
+        var target = new WindowsFilePasteTarget(7, 9, "Original folder");
+        using var receiver = new FileTransferReceiver(_ => { }, () => temp.Path,
+            readPasteTarget: () => target,
+            setFileDropListAsync: _ => throw new InvalidOperationException("Must not overwrite clipboard"),
+            sendPasteShortcut: () => throw new InvalidOperationException("Must not paste"));
+        receiver.BeginClipboardFilePasteBatch();
+        await ReceiveSmallFileAsync(receiver, "drop", "drop.txt", [42]);
+        target = new(7, focus, folder);
+        Assert.Contains("未自动粘贴", await receiver.CommitClipboardFilePasteBatchAsync());
+        Assert.Equal(new byte[] { 42 }, await File.ReadAllBytesAsync(receiver.LastCompletedFilePath!));
+    }
+
+    [Fact]
+    public void FilePasteOnlyTrustsAStableClipboardWithTheExactSavedPaths()
+    {
+        string[] expected = ["first.txt", "文件.txt"];
+        Assert.Equal(0u, ClipboardTextService.ReadVerifiedFileSequence(expected, () => 0, () => expected));
+        Assert.Equal(0u, ClipboardTextService.ReadVerifiedFileSequence(expected, () => 7, () => ["other.txt"]));
+        uint sequence = 7;
+        Assert.Equal(0u, ClipboardTextService.ReadVerifiedFileSequence(expected, () => sequence++, () => expected));
+        Assert.Equal(7u, ClipboardTextService.ReadVerifiedFileSequence(expected, () => 7, () => expected));
     }
 
     [Fact]

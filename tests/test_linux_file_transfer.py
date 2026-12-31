@@ -23,6 +23,57 @@ sys.path.insert(0, str(LINUX_SCRIPTS))
 
 import remotedesk_linux_host as host  # noqa: E402
 import remotedesk_protocol_probe as protocol  # noqa: E402
+import remotedesk_linux_app as app  # noqa: E402
+
+
+class LinuxViewerFileActionsTests(unittest.TestCase):
+    def setUp(self):
+        self.ui = app.RemoteDeskLinuxApp.__new__(app.RemoteDeskLinuxApp)
+        self.ui.root = self.ui.viewer_window = mock.Mock()
+        self.ui.viewer = mock.Mock(generation=1, remote_capabilities=app.CAPABILITY_FILE_RECEIVE)
+        self.ui.viewer_generation = 1
+        self.ui.closing = False
+        self.ui._begin_viewer_file_transfer_preview = mock.Mock(return_value=True)
+        self.ui._set_viewer_status = mock.Mock()
+
+    def test_file_chooser_does_not_send_to_replacement_connection(self):
+        for choose, send, result in (
+            ("askopenfilenames", self.ui.send_viewer_files, ("/tmp/file",)),
+            ("askdirectory", self.ui.send_viewer_folder, "/tmp/folder"),
+        ):
+            with self.subTest(choose=choose):
+                def replace(**_):
+                    self.ui.viewer = mock.Mock()
+                    self.ui.viewer_generation += 1
+                    return result
+                with mock.patch.object(app.filedialog, choose, side_effect=replace):
+                    send()
+                self.ui._begin_viewer_file_transfer_preview.assert_not_called()
+
+    def test_paste_file_selection_never_sends_path_as_text(self):
+        self.ui.root.selection_get.return_value = "TARGETS UTF8_STRING text/uri-list"
+        self.ui.root.clipboard_get.return_value = "/tmp/selected"
+        self.ui.viewer_clipboard(paste=True)
+        self.ui._begin_viewer_file_transfer_preview.assert_called_once()
+        self.ui.root.clipboard_get.assert_not_called()
+        self.ui.viewer.request_clipboard.assert_not_called()
+
+    def test_file_drop_rejects_relative_or_non_file_targets_and_old_window(self):
+        self.ui.frame_label = mock.Mock()
+        for selection in ((), ("https://example.test/ignored",), ("relative",), ("bad\0item",)):
+            self.assertEqual("refuse_drop", self.ui._viewer_file_drop(self.ui.frame_label, selection))
+        self.assertEqual("refuse_drop", self.ui._viewer_file_drop(mock.Mock(), ("/tmp/test",)))
+        self.ui._begin_viewer_file_transfer_preview.assert_not_called()
+        paths = ("/tmp/文 件", "/tmp/a{b}")
+        self.assertEqual("copy", self.ui._viewer_file_drop(self.ui.frame_label, paths))
+        self.assertEqual(list(paths), self.ui._begin_viewer_file_transfer_preview.call_args.args[0])
+
+    def test_tkdnd_26_preserves_percent_encoded_utf8_paths(self):
+        path = "/tmp/文 件 💻.txt"
+        decode = self.ui._decode_legacy_drop_path
+        self.assertEqual(path, decode(path.encode().decode("latin1")))
+        self.assertEqual(path, decode(path))
+        self.assertEqual("/tmp/café", decode("/tmp/café"))
 
 
 class LinuxIncomingFileTransferTests(unittest.TestCase):
@@ -1122,6 +1173,16 @@ class LinuxReturnStatusTests(unittest.TestCase):
         ):
             self.assertEqual([], host.read_clipboard_file_paths())
 
+    def test_text_copy_cannot_turn_working_directory_or_path_into_return_files(self):
+        with mock.patch.object(host, "read_clipboard_target", return_value=None), \
+                mock.patch.object(host, "read_clipboard_text", return_value=f".\n..\n{Path.cwd()}\n"):
+            self.assertEqual([], host.read_clipboard_file_paths())
+
+    def test_unusable_clipboard_uri_cannot_hide_good_file_or_select_cwd(self):
+        self.assertEqual([Path("/tmp/中文 #.txt")], host.parse_clipboard_file_paths(
+            "file://[invalid\nfile:\nfile:relative\nfile://localhost\nfile:///tmp/bad%00\n"
+            "file:///tmp/%FF\nfile:///tmp/中文%20%23.txt\r\n"))
+
     def test_clipboard_file_path_deduplication_ignores_path_probe_errors(self) -> None:
         valid = Path("/tmp/valid-return-file")
         invalid = Path("/tmp/invalid-return-file")
@@ -1155,26 +1216,32 @@ class LinuxReturnStatusTests(unittest.TestCase):
             self.assertEqual([], host.resolve_return_files(["\0invalid"]))
 
     def test_wayland_clipboard_target_falls_back_to_xclip(self) -> None:
-        completed = [
-            mock.Mock(returncode=1, stdout=""),
-            mock.Mock(returncode=0, stdout="file:///tmp/returned.txt\n"),
-        ]
+        completed = [None, b"TARGETS\ntext/uri-list\n", b"file:///tmp/returned.txt\n"]
         with (
             mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}),
             mock.patch.object(host.shutil, "which", side_effect=lambda command: f"/usr/bin/{command}"),
-            mock.patch.object(host.subprocess, "run", side_effect=completed) as run_mock,
+            mock.patch.object(host, "_read_clipboard_command_bounded", side_effect=completed) as run_mock,
         ):
             result = host.read_clipboard_target("text/uri-list")
 
         self.assertEqual("file:///tmp/returned.txt\n", result)
         self.assertEqual(
-            ["wl-paste", "--no-newline", "--type", "text/uri-list"],
+            ["wl-paste", "--list-types"],
             run_mock.call_args_list[0].args[0],
         )
         self.assertEqual(
             ["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"],
-            run_mock.call_args_list[1].args[0],
+            run_mock.call_args_list[2].args[0],
         )
+
+    def test_unadvertised_file_type_is_not_requested_as_an_xclip_text_fallback(self):
+        with (
+            mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}),
+            mock.patch.object(host.shutil, "which", return_value="/usr/bin/xclip"),
+            mock.patch.object(host, "_read_clipboard_command_bounded", return_value=b"UTF8_STRING\n") as read,
+        ):
+            self.assertIsNone(host.read_clipboard_target("text/uri-list"))
+            read.assert_called_once()
 
     def test_empty_return_status_is_windows_recognizable_and_non_actionable_for_text_copy(self) -> None:
         status = host.format_empty_return_file_status()

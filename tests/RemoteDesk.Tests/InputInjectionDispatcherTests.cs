@@ -110,6 +110,25 @@ public sealed class InputInjectionDispatcherTests
         Assert.Same(expected, actual);
     }
 
+    [Fact]
+    public void FilePasteRechecksTheGuardOnTheNativeInputWorker()
+    {
+        int worker = 0, pasted = 0;
+        using var dispatcher = new InputInjectionDispatcher(
+            new FakeInputDesktopNativeApi(), (_, _, _) => { },
+            () => { pasted++; Assert.Equal(worker, Environment.CurrentManagedThreadId); },
+            _ => { }, _ => { });
+        Assert.False(dispatcher.TrySendFilePasteShortcut(() => false));
+        Assert.Equal(0, pasted);
+        Assert.True(dispatcher.TrySendFilePasteShortcut(() =>
+        {
+            worker = Environment.CurrentManagedThreadId;
+            return true;
+        }));
+        Assert.NotEqual(Environment.CurrentManagedThreadId, worker);
+        Assert.Equal(1, pasted);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, true)]

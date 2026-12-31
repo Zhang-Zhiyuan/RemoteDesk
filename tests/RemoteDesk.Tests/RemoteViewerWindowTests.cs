@@ -1011,7 +1011,7 @@ public sealed class RemoteViewerWindowTests
         {
             Assert.Equal(
                 [existingFile],
-                RemoteViewerWindow.GetUsableRemoteDragOutPaths([existingFile, missingFile]));
+                RemoteViewerWindow.GetUsableRemoteDragOutPaths([existingFile, missingFile, directory]));
         }
         finally
         {
@@ -1549,8 +1549,11 @@ public sealed class RemoteViewerWindowTests
         Assert.False(target.AllowDrop);
     }
 
-    [Fact]
-    public async Task FileDropRegistersOnlyPictureBoxOnRealStaWindow()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task FileDropRegistersOnlyPictureBoxOnRealStaWindow(bool android, bool targetPaste)
     {
         var completed =
             new TaskCompletionSource<(bool Form, bool Picture)>(
@@ -1568,22 +1571,28 @@ public sealed class RemoteViewerWindowTests
                             "drag-drop-sta-test",
                             inputEnabled: false,
                             clipboardTextEnabled: false,
-                            filePasteEnabled: false,
-                            fileDropPasteEnabled: true,
+                            filePasteEnabled: true,
+                            fileDropPasteEnabled: targetPaste,
                             remoteFilePullEnabled: false,
-                            isAndroidRemote: false)
+                            isAndroidRemote: android)
                         {
                             ShowInTaskbar = false
                         })
                     {
-                        window.Show();
-                        Application.DoEvents();
+                        _ = window.Handle;
                         PictureBox picture =
                             window.Controls
                                 .OfType<PictureBox>()
                                 .Single();
+                        _ = picture.Handle;
                         result =
                             (window.AllowDrop, picture.AllowDrop);
+                        window.SetFileDropPasteEnabled(false);
+                        Assert.True(picture.AllowDrop);
+                        window.SetFilePasteEnabled(false);
+                        Assert.False(picture.AllowDrop);
+                        window.SetFilePasteEnabled(true);
+                        Assert.True(picture.AllowDrop);
                         window.Close();
                         Application.DoEvents();
                     }
@@ -1863,32 +1872,15 @@ public sealed class RemoteViewerWindowTests
         Assert.Equal(burst[^1].Y, command.Y);
     }
 
-    [Fact]
-    public void ShouldRefreshRemoteDropPointSkipsFreshMatchingMove()
-    {
-        Assert.False(RemoteViewerWindow.ShouldRefreshRemoteDropPoint(
-            new Point(20, 30),
-            new Point(20, 30),
-            nowMilliseconds: 1100,
-            lastSentMilliseconds: 1000,
-            freshnessMilliseconds: 150));
-    }
-
     [Theory]
-    [InlineData(20, 31, 1100, 1000)]
-    [InlineData(20, 30, 1200, 1000)]
-    public void ShouldRefreshRemoteDropPointRefreshesChangedOrStaleMove(
-        int lastX,
-        int lastY,
-        long nowMilliseconds,
-        long lastSentMilliseconds)
+    [InlineData(DragDropEffects.None, DragDropEffects.None)]
+    [InlineData(DragDropEffects.Move, DragDropEffects.None)]
+    [InlineData(DragDropEffects.Link, DragDropEffects.None)]
+    [InlineData(DragDropEffects.Copy | DragDropEffects.Move, DragDropEffects.Copy)]
+    public void FileDropMustNeverMoveOrDeleteLocalSource(DragDropEffects allowed, DragDropEffects expected)
     {
-        Assert.True(RemoteViewerWindow.ShouldRefreshRemoteDropPoint(
-            new Point(20, 30),
-            new Point(lastX, lastY),
-            nowMilliseconds,
-            lastSentMilliseconds,
-            freshnessMilliseconds: 150));
+        Assert.Equal(expected, RemoteViewerWindow.GetFileDragDropEffect(
+            connected: true, filePasteEnabled: true, transferInProgress: false, hasFileDropData: true, allowed));
     }
 
     [Theory]

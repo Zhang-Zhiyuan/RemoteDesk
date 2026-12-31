@@ -30,6 +30,12 @@ internal sealed record RemoteFileTransferTaskSnapshot(
     string? CancellationUnavailableReason = null,
     string? Destination = null)
 {
+    // Only paths returned by our local receiver. Never derive file operations
+    // from Destination: it can contain an untrusted peer's receipt or status.
+    internal IReadOnlyList<string> LocalFiles { get; init; } = Array.Empty<string>();
+    internal bool CanReuseFiles => Direction == RemoteFileTransferDirection.Download &&
+        State == RemoteFileTransferTaskState.Completed && LocalFiles.Count > 0;
+
     public bool IsTerminal => State is RemoteFileTransferTaskState.Completed or
         RemoteFileTransferTaskState.Cancelled or RemoteFileTransferTaskState.Failed;
 }

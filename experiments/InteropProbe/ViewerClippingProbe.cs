@@ -26,6 +26,7 @@ internal static class ViewerClippingProbe
         var expectedActions = new[] {
             "_androidBackButton", "_androidHomeButton", "_androidRecentsButton",
             "_inputPauseButton", "_transferTasksButton",
+            "_sendFilesButton", "_sendFolderButton",
             "_pullRemoteFilesButton", "_openReceivedFilesButton", "_remoteInputMethodButton",
             "_switchCaptureTargetButton", "_additionalScreenButton", "_displayScaleButton",
             "_fullScreenButton", "_privacyScreenButton", "_sendAccountPackageButton"

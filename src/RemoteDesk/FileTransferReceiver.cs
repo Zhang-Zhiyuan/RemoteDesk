@@ -26,6 +26,8 @@ internal sealed class FileTransferReceiver : IDisposable
     private static readonly HashSet<string> ReservedFileNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "CON",
+        "CONIN$",
+        "CONOUT$",
         "PRN",
         "AUX",
         "NUL",
@@ -46,13 +48,17 @@ internal sealed class FileTransferReceiver : IDisposable
         "LPT6",
         "LPT7",
         "LPT8",
-        "LPT9"
+        "LPT9",
+        "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"
     };
 
     private readonly Action<string> _log;
     private readonly Func<string> _receiveDirectoryProvider;
     private readonly Func<IEnumerable<string>, Task>? _setFileDropListAsync;
-    private readonly Action _sendPasteShortcut;
+    private readonly Func<Func<bool>, bool> _trySendPasteShortcut;
+    private readonly Func<WindowsFilePasteTarget>? _readPasteTarget;
+    private WindowsFilePasteTarget _pasteTarget;
+    private uint? _clipboardAtDrop;
     private readonly Func<string, long> _availableFreeSpaceProvider;
     private readonly string _savedLocationName;
     private readonly object _returnedClipboardFilesLock = new();
@@ -65,6 +71,7 @@ internal sealed class FileTransferReceiver : IDisposable
     private bool _collectReturnedClipboardFiles;
     private bool _returnedClipboardCommitRetryPending;
     private long _returnedClipboardBatchVersion;
+    private uint _clipboardBeforeReturn;
     private int _acceptedTransferCount;
     private long _acceptedDeclaredBytes;
     private DateTimeOffset _lastStaleTemporaryFileCleanupAt = DateTimeOffset.MinValue;
@@ -116,12 +123,20 @@ internal sealed class FileTransferReceiver : IDisposable
         string savedLocationName = "被控端",
         Func<IEnumerable<string>, Task>? setFileDropListAsync = null,
         Action? sendPasteShortcut = null,
-        Func<string, long>? availableFreeSpaceProvider = null)
+        Func<string, long>? availableFreeSpaceProvider = null,
+        Func<WindowsFilePasteTarget>? readPasteTarget = null,
+        Func<Func<bool>, bool>? trySendPasteShortcut = null)
     {
         _log = log;
         _receiveDirectoryProvider = receiveDirectoryProvider;
         _setFileDropListAsync = setFileDropListAsync;
-        _sendPasteShortcut = sendPasteShortcut ?? InputInjector.SendPasteShortcut;
+        _readPasteTarget = readPasteTarget;
+        _trySendPasteShortcut = trySendPasteShortcut ?? (isCurrent =>
+        {
+            if (!isCurrent()) return false;
+            (sendPasteShortcut ?? InputInjector.SendPasteShortcut)();
+            return true;
+        });
         _availableFreeSpaceProvider =
             availableFreeSpaceProvider ?? GetAvailableFreeSpace;
         _savedLocationName = string.IsNullOrWhiteSpace(savedLocationName) ? "本机" : savedLocationName.Trim();
@@ -340,6 +355,9 @@ internal sealed class FileTransferReceiver : IDisposable
     public string BeginClipboardFilePasteBatch()
     {
         Interlocked.Increment(ref _pasteBatchVersion);
+        _pasteTarget = _readPasteTarget?.Invoke() ?? default;
+        _clipboardAtDrop = _readPasteTarget != null && _setFileDropListAsync == null
+            ? ClipboardTextService.ReadClipboardSequenceNumber() : null;
         _collectClipboardPasteFiles = true;
         _completedClipboardPasteFiles.Clear();
         return "已准备接收拖放文件并粘贴到远端当前位置。";
@@ -358,6 +376,11 @@ internal sealed class FileTransferReceiver : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         long batch = Volatile.Read(ref _pasteBatchVersion);
         bool Current() => !cancellationToken.IsCancellationRequested && batch == Volatile.Read(ref _pasteBatchVersion);
+        var target = _pasteTarget;
+        uint? baseline = _clipboardAtDrop;
+        bool SameTarget() => _readPasteTarget is null || target.Window != 0 && _readPasteTarget() == target;
+        bool CanWrite() => Current() && SameTarget() &&
+            (baseline is null || ClipboardTextService.ReadClipboardSequenceNumber() == baseline);
         string[] originalFiles = _completedClipboardPasteFiles.ToArray();
         string[] files = FilterExistingFileDropPaths(originalFiles);
         int missingFiles = originalFiles.Length - files.Length;
@@ -373,12 +396,19 @@ internal sealed class FileTransferReceiver : IDisposable
 
         // A replacement session or a newer drop can supersede the batch while
         // the STA writer is busy. Never paste or clear the replacement's files.
-        if (_setFileDropListAsync != null) await _setFileDropListAsync(files);
-        else await ClipboardTextService.SetFileDropListAsync(files, Current);
-        await Task.Delay(ClipboardPasteSettleDelayMs, cancellationToken);
+        bool pasted = false;
+        if (CanWrite())
+        {
+            uint? sequence = null;
+            if (_setFileDropListAsync != null) await _setFileDropListAsync(files);
+            else sequence = await ClipboardTextService.SetFileDropListAsync(files, CanWrite);
+            await Task.Delay(ClipboardPasteSettleDelayMs, cancellationToken);
+            pasted = _trySendPasteShortcut(() => Current() && SameTarget() &&
+                (sequence is null || sequence != 0 && ClipboardTextService.ReadClipboardSequenceNumber() == sequence));
+        }
         if (!Current()) return "已取消远端当前位置拖放粘贴。";
-        _sendPasteShortcut();
-        if (Current()) _completedClipboardPasteFiles.Clear();
+        _completedClipboardPasteFiles.Clear();
+        if (!pasted) return "文件已保存到被控端接收目录。目标窗口或剪贴板已变化，未自动粘贴。";
         string message = $"已把 {files.Length} 个拖放文件放入远程剪贴板，并触发当前位置粘贴。";
         return missingFiles > 0 ? $"{message}（跳过 {missingFiles} 个已不存在的暂存文件）" : message;
     }
@@ -388,6 +418,8 @@ internal sealed class FileTransferReceiver : IDisposable
         lock (_returnedClipboardFilesLock)
         {
             _returnedClipboardBatchVersion++;
+            if (_setFileDropListAsync is null)
+                _clipboardBeforeReturn = ClipboardTextService.ReadClipboardSequenceNumber();
             _collectReturnedClipboardFiles = true;
             _returnedClipboardCommitRetryPending = false;
             _completedReturnedClipboardFiles.Clear();
@@ -437,9 +469,13 @@ internal sealed class FileTransferReceiver : IDisposable
         {
             string[] originalFiles;
             long batchVersion;
+            uint baseline;
             lock (_returnedClipboardFilesLock)
             {
                 batchVersion = _returnedClipboardBatchVersion;
+                // An explicit retry is a fresh user request to copy the saved files.
+                baseline = _returnedClipboardCommitRetryPending && _setFileDropListAsync is null
+                    ? ClipboardTextService.ReadClipboardSequenceNumber() : _clipboardBeforeReturn;
                 originalFiles = _completedReturnedClipboardFiles.ToArray();
                 _collectReturnedClipboardFiles = false;
                 _returnedClipboardCommitRetryPending = false;
@@ -464,7 +500,25 @@ internal sealed class FileTransferReceiver : IDisposable
             Exception? clipboardFailure = null;
             try
             {
-                await (_setFileDropListAsync ?? ClipboardTextService.SetFileDropListAsync)(files).ConfigureAwait(false);
+                if (_setFileDropListAsync != null)
+                    await _setFileDropListAsync(files).ConfigureAwait(false);
+                else
+                {
+                    bool StillCurrent()
+                    {
+                        lock (_returnedClipboardFilesLock)
+                            return _returnedClipboardBatchVersion == batchVersion &&
+                                ClipboardTextService.ReadClipboardSequenceNumber() == baseline;
+                    }
+                    uint written = await ClipboardTextService.SetFileDropListAsync(files, StillCurrent).ConfigureAwait(false);
+                    if (written == 0)
+                    {
+                        ClearReturnedClipboardFilesIfCurrentBatch(batchVersion);
+                        return new ReturnedClipboardFileCommitResult(
+                            $"已接收 {files.Length} 个文件，剪贴板已变化。可从「传输任务」拖出或复制。",
+                            Array.AsReadOnly(files), ClipboardUpdated: false);
+                    }
+                }
             }
             catch (Exception ex) when (IsRecoverableClipboardWriteException(ex))
             {
@@ -605,8 +659,7 @@ internal sealed class FileTransferReceiver : IDisposable
         string directory,
         string fileName)
     {
-        string baseName = Path.GetFileNameWithoutExtension(fileName);
-        string extension = Path.GetExtension(fileName);
+        (string baseName, string extension) = SplitFileName(fileName);
         string? finalPath = null;
         for (int index = 0; index < MaxUniqueFilePathAttempts; index++)
         {
@@ -653,8 +706,7 @@ internal sealed class FileTransferReceiver : IDisposable
     {
         string directory = Path.GetDirectoryName(desiredFinalPath)
             ?? throw new InvalidOperationException("文件接收目录不可用。");
-        string baseName = Path.GetFileNameWithoutExtension(fileName);
-        string extension = Path.GetExtension(fileName);
+        (string baseName, string extension) = SplitFileName(fileName);
 
         for (int index = 0; index < MaxUniqueFilePathAttempts; index++)
         {
@@ -681,9 +733,13 @@ internal sealed class FileTransferReceiver : IDisposable
 
     private static string[] FilterExistingFileDropPaths(IEnumerable<string> paths)
     {
-        return paths
-            .Where(path => File.Exists(path) || Directory.Exists(path))
-            .ToArray();
+        // A received folder is always an archive. A directory or a link
+        // replacing a saved file must never be included in a clipboard batch.
+        return paths.Where(path =>
+        {
+            var file = new FileInfo(path);
+            return file.Exists && (file.Attributes & FileAttributes.ReparsePoint) == 0;
+        }).ToArray();
     }
 
     private void ValidateReceiveBudget(string receiveDirectory, long fileLength)
@@ -846,6 +902,20 @@ internal sealed class FileTransferReceiver : IDisposable
             Guid.TryParseExact(fileName.AsSpan(tokenStart, tokenLength), "N", out _);
     }
 
+    private static (string BaseName, string Extension) SplitFileName(string fileName)
+    {
+        // A dotfile such as .gitignore is its own stem, including for collision suffixes.
+        int dot = fileName.LastIndexOf('.');
+        return dot > 0 ? (fileName[..dot], fileName[dot..]) : (fileName, string.Empty);
+    }
+
+    private static string TruncateFilePart(string value, int length)
+    {
+        if (value.Length <= length) return value;
+        if (char.IsHighSurrogate(value[length - 1])) length--;
+        return value[..length].TrimEnd('.', ' ');
+    }
+
     internal static string SanitizeFileName(string fileName)
     {
         string sanitized = Path.GetFileName(fileName.Trim());
@@ -860,30 +930,24 @@ internal sealed class FileTransferReceiver : IDisposable
             return "remote-file";
         }
 
-        string extension = Path.GetExtension(sanitized);
-        if (extension.Length > MaxSafeExtensionLength)
-        {
-            extension = extension[..MaxSafeExtensionLength];
-        }
-
-        string baseName = Path.GetFileNameWithoutExtension(sanitized).Trim().TrimEnd('.', ' ');
+        (string baseName, string extension) = SplitFileName(sanitized);
+        extension = TruncateFilePart(extension, MaxSafeExtensionLength);
+        baseName = baseName.Trim().TrimEnd('.', ' ');
         if (string.IsNullOrWhiteSpace(baseName))
         {
             baseName = "remote-file";
         }
 
-        if (ReservedFileNames.Contains(baseName))
+        // Windows reserves the device name before the *first* extension.
+        int dot = baseName.IndexOf('.');
+        string device = dot < 0 ? baseName : baseName[..dot].TrimEnd();
+        if (ReservedFileNames.Contains(device) || IsOwnedTemporaryFileName(sanitized))
         {
             baseName = $"_{baseName}";
         }
 
         int maxBaseLength = Math.Max(1, MaxSafeFileNameLength - extension.Length);
-        if (baseName.Length > maxBaseLength)
-        {
-            baseName = baseName[..maxBaseLength];
-        }
-
-        return $"{baseName}{extension}";
+        return TruncateFilePart(baseName, maxBaseLength) + extension;
     }
 
     private static string RequireText(string? value, string message)

@@ -5186,26 +5186,7 @@ def read_clipboard_file_paths(
         if paths:
             break
 
-    if not paths:
-        if cancel_event is not None and cancel_event.is_set():
-            raise TransferCancelledError("file transfer operation was cancelled")
-        text = read_clipboard_text()
-        if text:
-            paths.extend(parse_clipboard_file_paths(text))
-            for line in text.splitlines():
-                candidate_text = line.strip()
-                if not candidate_text:
-                    continue
-                try:
-                    candidate = Path(candidate_text).expanduser()
-                    if candidate.exists():
-                        paths.append(candidate)
-                except (OSError, ValueError):
-                    # Plain-text clipboard contents are often arbitrary prose.
-                    # Treat an invalid or overlong line as non-file text rather
-                    # than allowing a filesystem probe to abort the whole return.
-                    continue
-
+    # A text copy (even ".", "~" or a path) is not a file selection.
     seen: set[str] = set()
     unique: list[Path] = []
     for path in paths:
@@ -5231,34 +5212,42 @@ def parse_clipboard_file_paths(text: str) -> list[Path]:
         line = line.strip()
         if not line or line.startswith("#") or line.casefold() in {"copy", "cut"}:
             continue
-        parsed = urlparse(line)
-        if parsed.scheme.casefold() != "file":
+        try:
+            parsed = urlparse(line)
+            path = unquote(parsed.path, errors="strict")
+        except (ValueError, UnicodeError):
+            continue
+        if (parsed.scheme.casefold() != "file" or not path.startswith("/")
+                or "\0" in path or parsed.query or parsed.fragment):
             continue
         if parsed.netloc and parsed.netloc.casefold() not in {"", "localhost"}:
             continue
-        paths.append(Path(unquote(parsed.path)))
+        paths.append(Path(path))
     return paths
 
 
 def read_clipboard_target(target: str) -> str | None:
-    commands: list[list[str]] = []
+    # Some X11 owners answer *any* requested target with their plain text.
+    # Verify the advertised MIME type before interpreting bytes as files.
+    commands: list[tuple[list[str], list[str]]] = []
     if os.environ.get("WAYLAND_DISPLAY"):
-        commands.append(["wl-paste", "--no-newline", "--type", target])
-    commands.append(["xclip", "-selection", "clipboard", "-t", target, "-o"])
-    for command in commands:
+        commands.append((["wl-paste", "--list-types"], ["wl-paste", "--no-newline", "--type", target]))
+    commands.append((["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                     ["xclip", "-selection", "clipboard", "-t", target, "-o"]))
+    deadline = time.monotonic() + 2
+    for inventory, command in commands:
         if not shutil.which(command[0]):
             continue
         try:
-            result = subprocess.run(
-                command,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-            if result.returncode == 0:
-                return result.stdout
-        except Exception:
+            formats = _read_clipboard_command_bounded(inventory, deadline, lambda: True, 16384)
+            if formats is None:
+                continue
+            if target.encode() not in formats.splitlines():
+                return None
+            data = _read_clipboard_command_bounded(command, deadline, lambda: True, 1024 * 1024)
+            if data is not None:
+                return data.decode("utf-8")
+        except (OSError, UnicodeError, ProtocolError):
             continue
     return None
 

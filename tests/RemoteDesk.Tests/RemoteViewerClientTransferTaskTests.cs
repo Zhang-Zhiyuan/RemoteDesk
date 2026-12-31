@@ -470,6 +470,49 @@ public sealed class RemoteViewerClientTransferTaskTests
     }
 
     [Fact]
+    public async Task DragOutCannotResumeAnUnsentRequestAfterPausingInput()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        await peer.ClientWriteGate.WaitAsync(peer.Token);
+        Task<ReturnedClipboardFileBatchResult> request;
+        try
+        {
+            request = peer.Client.RequestRemoteClipboardFilesForDragOutAsync(peer.Token);
+            Assert.True(peer.Client.IsRemoteClipboardFileRequestPending);
+            peer.Client.SetLocalInputPaused(true);
+            peer.Client.SetLocalInputPaused(false);
+        }
+        finally { peer.ClientWriteGate.Release(); }
+        await peer.WaitUntilAsync(() => request.IsCompleted || peer.Controls.Any(
+            c => c.Kind == RemoteControlKind.FileTransferRequestClipboardFiles));
+        Assert.DoesNotContain(peer.Controls, c => c.Kind == RemoteControlKind.FileTransferRequestClipboardFiles);
+        Assert.Equal(ReturnedClipboardFileBatchOutcome.Cancelled, (await request.WaitAsync(peer.Token)).Outcome);
+        Assert.False(peer.Client.IsRemoteClipboardFileRequestPending);
+        await peer.AssertInputStillWorksAsync();
+    }
+
+    [Fact]
+    public async Task DragOutRejectsPreviewIfScreenChangesBeforeConfirmation()
+    {
+        await using var peer = await Peer.StartAsync(Modern);
+        var request = peer.Client.RequestRemoteClipboardFilesForDragOutAsync(peer.Token);
+        await peer.WaitControlAsync(RemoteControlKind.FileTransferRequestClipboardFiles);
+        await peer.Client.SelectCaptureTargetAsync("another");
+        await peer.WaitControlAsync(RemoteControlKind.SelectCaptureTarget);
+        await peer.SendAsync(RemoteMessageCodec.EncodeCaptureTargetChanged(new("another", "Another")));
+        await peer.WaitUntilAsync(() => !peer.Client.ScreenSelectionPending);
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferClipboardFilesPreview(
+            [new("文件", "/remote/different.bin", "different.bin", 4, "unused")], null));
+        await peer.WaitUntilAsync(() => peer.Controls.Any(c => c.Kind is
+            RemoteControlKind.FileTransferConfirmClipboardFiles or RemoteControlKind.FileTransferRejectClipboardFiles));
+        Assert.DoesNotContain(peer.Controls, c => c.Kind == RemoteControlKind.FileTransferConfirmClipboardFiles);
+        await peer.SendAsync(RemoteMessageCodec.EncodeFileTransferStatus(false, "远端文件回传已取消"));
+        Assert.Equal(ReturnedClipboardFileBatchOutcome.Cancelled, (await request.WaitAsync(peer.Token)).Outcome);
+        await peer.AssertInputStillWorksAsync();
+        Assert.True(await peer.Client.RequestRemoteClipboardFilesAsync());
+    }
+
+    [Fact]
     public async Task CancelDragPullBeforeWriterAdmissionReleasesSlotWithoutAnyWireRequest()
     {
         await using var peer = await Peer.StartAsync(Modern);

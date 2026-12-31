@@ -241,7 +241,7 @@ internal static class WindowsInputIntegrityGuard
         NativePoint point);
 
     [DllImport("user32.dll")]
-    private static extern nint GetForegroundWindow();
+    internal static extern nint GetForegroundWindow();
 
     [DllImport("user32.dll")]
     private static extern nint GetAncestor(

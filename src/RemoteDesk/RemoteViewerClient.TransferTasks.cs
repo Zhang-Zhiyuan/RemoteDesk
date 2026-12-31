@@ -142,12 +142,13 @@ internal sealed partial class RemoteViewerClient
     }
 
     private void FinishFileTransferTask(FileTransferTaskContext? task, RemoteFileTransferTaskState state,
-        string status, string? destination = null)
+        string status, string? destination = null, IReadOnlyList<string>? localFiles = null)
     {
         UpdateFileTransferTask(task, value => value with
         {
             State = state, Status = status, CanCancel = false,
-            Destination = destination ?? value.Destination
+            Destination = destination ?? value.Destination,
+            LocalFiles = localFiles ?? Array.Empty<string>()
         });
     }
 

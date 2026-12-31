@@ -1042,8 +1042,8 @@ internal sealed partial class RemoteHostServer : IDisposable
                     using var fileTransferReceiver = new FileTransferReceiver(
                         message => Log?.Invoke(message),
                         FileTransferReceiver.GetReceiveDirectory,
-                        sendPasteShortcut:
-                            inputInjectionDispatcher.SendPasteShortcut);
+                        readPasteTarget: inputInjectionDispatcher.ReadFilePasteTarget,
+                        trySendPasteShortcut: inputInjectionDispatcher.TrySendFilePasteShortcut);
                     var viewerState = new ViewerSessionState {
                         ScreenSessionToken = activeClientGate.GetAttachmentToken(candidateOwner),
                         RequestPrivacyScreen = action => _privacyScreen.RequestAsync(action, candidateOwner, clientCancellation.Token)

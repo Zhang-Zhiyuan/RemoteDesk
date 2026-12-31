@@ -474,6 +474,48 @@ public final class AndroidFileTransferReceiverTest {
     }
 
     @Test
+    public void completedFileCannotBeMistakenForAnExpiredPartialTransfer() throws IOException {
+        File directory = Files.createTempDirectory("RemoteDesk.AndroidFileTransferReceiverTest.").toFile();
+        try {
+            AndroidFileTransferReceiver receiver = new AndroidFileTransferReceiver(directory);
+            String name = ".remotedesk-0123456789abcdef0123456789abcdef.rdtransfer";
+            byte[] data = {1, 2, 3};
+            receiver.start(startMessage("collision", name, data.length));
+            receiver.writeChunk(chunkMessage("collision", 0, data));
+            receiver.setExpectedChecksum(checksumMessage("collision", sha256Hex(data)));
+            String receipt = receiver.complete(completeMessage("collision"));
+            assertEquals(0, AndroidFileTransferReceiver.cleanupStaleTemporaryFiles(
+                directory, System.currentTimeMillis() + TimeUnit.DAYS.toMillis(2)));
+            File[] files = directory.listFiles();
+            assertEquals(1, files.length);
+            assertFalse(AndroidFileTransferReceiver.isOwnedTemporaryFileName(files[0].getName()));
+            assertTrue(receipt.contains(files[0].getAbsolutePath()));
+            assertArrayEquals(data, Files.readAllBytes(files[0].toPath()));
+        } finally {
+            deleteRecursively(directory);
+        }
+    }
+
+    @Test
+    public void multiExtensionDeviceNamesStayPortableWithoutRenamingDotFiles() throws IOException {
+        File directory = Files.createTempDirectory("RemoteDesk.AndroidFileTransferReceiverTest.").toFile();
+        try {
+            AndroidFileTransferReceiver receiver = new AndroidFileTransferReceiver(directory);
+            for (String name : new String[] {"CON.backup.txt", "com1 .txt", ".gitignore"}) {
+                String expected = name.startsWith(".") ? name : "_" + name;
+                receiver.start(startMessage(name, name, 0));
+                receiver.setExpectedChecksum(checksumMessage(name, sha256Hex(new byte[0])));
+                String receipt = receiver.complete(completeMessage(name));
+                File file = new File(directory, expected);
+                assertTrue(receipt.contains(file.getAbsolutePath()));
+                assertTrue(file.isFile());
+            }
+        } finally {
+            deleteRecursively(directory);
+        }
+    }
+
+    @Test
     public void cleanupStaleTemporaryFilesDeletesOnlyOldOwnedTransferFiles() throws IOException {
         File receiveDirectory = Files.createTempDirectory("RemoteDesk.AndroidFileTransferReceiverTest.").toFile();
         try {
