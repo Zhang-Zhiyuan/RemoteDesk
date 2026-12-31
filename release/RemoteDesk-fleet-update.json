@@ -1,44 +1,44 @@
 {
   "tickets": {
     "win-x64": {
-      "version": "1.0.124",
-      "build": "20261231180636",
+      "version": "1.0.125",
+      "build": "20261231183501",
       "platform": "win-x64",
-      "size": 152300692,
-      "sha256": "c68192afbd41fe07fd4887c8ce29f6dfaafe59255903afabd2744aa7d1980100",
-      "signature": "kJjatUFwC+5I2uL6TZTdfSeWehs70cT+dsUYQPZyTkQAwf3VfHoZajqlsYsrvm7ucx6YlUGw4AB7nGhh1ND5TKsFtRQk2mXk39pSyrtHVeonq2TSUr3cHkIF9z4Ib+RRRablg9PxcJtCjbuQIhWz1A8QoHDECvNJ0KIKYRIpxzDdzEK/7qyfz3WLuN0hRDJHg8tn7s3IHCjaqWjdsHV0TkKVBQH44Q2mJxgRjrNm8UtHYpiuL0V+e/+zB3NCBOgfwxp46pjrAtqQnGe2l2esr5qYtyUIrAR8xfcRGfGayo/DNC360Lm2mmfWVw5N/J20GHACIYhSei2QhahTBY3IeGmTVtbJ9KAam226JZH5423X8qvHbAnk5h/D2A5lRl6EXflyyHmVpNOwgvBlSLsYkLGOlabw3D0OiShVcUdF7w4xZyOlN5Gs5yiyP1traIq0OXUiBI1DSr6iJrUw9TRkpddfpi8yGUFGBj+YxY0E6WdimYHgbR7zJANufQh1Rstj/ny4dWPbUVuCx/Wqo+nlUX41rNSkw+P4bHVT3JbT/iUdLinH/LbD/ZkLIuHuC2vHguznwZNDBsW46qpuDztoUuCFy7UOEhHDG0A8xz3wtrBGYtmyo10SAt6RfD+tx/RUSQQx7jt/HFPq+0AR9emohXJDfERawefBX/+SyMvuYT8="
+      "size": 152366225,
+      "sha256": "d096e25f0593bbb7f1c56eafe539a47788da5ccd20e1310a1738350a93ca7796",
+      "signature": "aLOhM4qhWvFlg0ZSAGXQS8eNrBIdYZnUbuPQiXOiCXAFhvgki3y3ttRkZHou9BK/8C/TVhpYOBE1CiUTI7UrQaOa6ThPTW8+VCbIJ9VBnK9zyDKB7mIExuc9xXMzWM01aYWVQKDY/IjPq+uWJWGNUCkOlohLvmZZLBO7eL/YjDKUZfU1ONEpUd1udUhVqw8CQ1Zt+pB6ofOUr1FDJsiHXi6WcDpAyREBt15rtAXhQyrmyk4/3GzDqQtbU1wV53yykRgFqBE9e/YjWEqcuwmHcdPyuljxcwY8QfmSrF1PS2yMlRXNBMnDWoDq54TQUUH+bDLtt42xqN8eqtYfmYJ4HcLVhkpusk8G2/73VpfeeyZ6JJ2BBmCo27V3yL1McyY60cUkkm4AF3KI1Q2K2v322WAOhEtPgr6pM7RpL5PFT8GV2WD9pjUjj1NF7b/oSixL46uVKqm0YydX3LQfkxsKg9AllsiL7agim+F37VcFMezFF27C3uRwtHGyBb86nGNFbegrMeDRmDrl85hGnsgZw2VmWB6H7YeanLOqjd9M1jSKBUh13tIB44Leykx9SxzVjIB7d1mk8pSwWQhY62iSw4bvTNk7pz6y8xN5T9hpWtrX+fa4m5u2cYEJHmDVgDeusl65gw9QXmYzdGTCbglbwhnnCD4P8skV44ZsNgMAhUs="
     },
     "android": {
-      "version": "1.0.124",
-      "build": "20261231180636",
+      "version": "1.0.125",
+      "build": "20261231183501",
       "platform": "android",
-      "size": 3135616,
-      "sha256": "e24a4210fad72c4c22b5dd4a14cdbb1434eabdc7501a5ae75c322c92993a9895",
-      "signature": "cGzoOJ2W0y9eZlxZ6jSO+rxEZDX283LMD/Aq3OWpvXZr7O42/mChhCNiLHW7TxNyPzJKzgoIJwob8TZSebxO5Xgrn0Me+5WQYf0foPXRk473zepCHKXNK0afQnTnjyQXaVmpZtDiPxrf7U4IBrAj2NEB5gSiGC3T7mfCn6DPdrvBR6Hpg63G1dr6DiuPXWl6g9zk1Coi1dcmJoqm9fN3RNQHFiIfJjP5aYRypco63+UUURV+fP1x3/JxiVFJBhIX27gyUMPA+dXfFqe1lEosPLzBZGJEe+R8twuZ8duSnyCRyho11KDqj5tavyjck0+EJTyQHDVuihcrhYZsLsehwvprL/546IQojYhSMg9sQaaL41wZ1PjK38ikfeGjb88EwqJnUJmnF5ry3sWPK4cbx2bRLEGQQkqmg95QOueFJ2kMo5iywxol0rqjaWJTd5aL4CP8UXGnX7Z/5bdDIO5Fy38duHqTPw+lQ55lPn6aKAzd3avc8bsw2+Y70Nfo9lMXn81qqx9n/KvK6eJM+HDq2VaIpHAOdWvrLgf1lbNEgRxRWvBuh1Wu/gV3RElsg32CW39ieDdySSiwV7Le8nAs2KBnqYTxl7jQ+e4WqVeNObWSf7ZgUM6kzdVJskaQEForrqcM+ea6+/pOx7rLYcPWyDy4SsATHyR7T3j7FpLjGaA="
+      "size": 3137428,
+      "sha256": "d62d45cc43cb861ec9a625ce6bfe5ece4f7abf72b63aef9b90255ee784a3ee90",
+      "signature": "g6liv3TMUV0yVUofH2Er6ZkL0Drx0VQxoDKRMXJIKtTrsp3j4ZHyiIo1q7IOu3flkD5wv7gqftjjFqGwcAudoQlczBewOzsdOLcVGx3eEg5KMl42eZCYMKzsKTY0qMMthskJFt1KIwokccylP8ITAf1c+w4qvrUQ2E8Fc5arUEs+YJbqiVYxKwWQptLf8pFxwZ4lGEG9l/e+Ww0NPDBwtxxSNjf6T2jqamW+bCtS2X+mZ00481DXIfGhU+DXDM6JPC/PHYpRVHbQSb3FLA2+1EPFhvg8H2cAet77VWpT4ymKNrDzXd0PlCNCk5p2gnoofo02/EdYxaTEEqA16WuNnslRmPrG1tHFKKcb/SuQ5sfZNvJPmtjLKLW2M1bM1qsDAwxrGGZzWgJpmpBo8h8Yk89AIKtmcgXX22bDVkoIk0N5rRwKdtSVPGCXeSWaiuFTZ0rkecigFEaQ9T3I86+ZbAAx2rNwCb7pwwTqwuO6XTIK0Zi9wm0lzRi+R2XYf3hmIj+2t2gth3VgmWsI8/ETEei2WYQ3x9rQjQdQqAN7Ignw89WmLJUy8oYAuLQp2rNhGMARdDbUMTfY0jELNQZ8s2xurVB++B0o41E2E00rm56OpaZLITJdEBefUqT+3/tageNgfTGOl/mg6FbVuzwlfpqHk+UFH6FilCznOh+VtV0="
     },
     "linux-deb-amd64": {
-      "version": "1.0.124",
-      "build": "20261231180636",
+      "version": "1.0.125",
+      "build": "20261231183501",
       "platform": "linux-deb-amd64",
-      "size": 6731360,
-      "sha256": "78e4be1edb12488f50404fff977f2b99e86bc70d1b76375eebef47d7ec930d01",
-      "signature": "Ct4GJdIVp5P8f3zigZKUvvuobG8W9kNqLEdO50J6LMv9cheDGdUZ7g0Ml+w3WyPhfcSq3oeY57HJFE+i+FO1IAh81pbw3XbxjT9uR8qUpSb6Xxjef4pkZxuBFhGnwjVi+DTl7caCSbDyGyGFRxaf7x4K1atAU/zBwRNHDXyIZdu8YruRQtkjO6EBnT9pxJZjYiyKqVvLOSY4mRH0EPYgXxu6Q+rp4k40LpszG8p5K378j9HWwmhfk67waGtfn56KD8x8Mh2enK01qK542f+Z97IxL8WFKfdwFe0KtMe8UgzrmxKfbUWVeufR3wki3sQu6eLtzjFP4k27jMFhfNpaDSUdBMf/FgCFW+9J0G1ETrt21C1Pez2yrEskyeOj+f5yYe8UP0Wss/nkYFJ9TfWoEvenBb/ILmUIxJoqktDoErRMT+QKHd83IncBVRMNWWYMzTbKItQrtPiWObaWqzz9dwehX/najyIP2/fHo+bnEQZDRJWqFzeG6WhhO9pCMmiP1OjMOBzBbYvg44nKwMcjcVXye6ePiiwsnlwCoVFaxhDKtGef1uepfq48pziW/cUMntyI2hizh+ZWN/KTaNrB7DCOvEOWbCdG541dF89wRJGUpHjlC/aLh40rhqgXVpI9CRwf4j0zw3Cc9gIjC8CIRlfLRW72IKRT+1NlJJO7/nE="
+      "size": 6738426,
+      "sha256": "7a50818ed9b4c785f3374336675d62dbd2c402c2fa4a9aa2c9f607a6762cd080",
+      "signature": "KRFCYBxlG6AFXsqaBvKwESQUB9mgDhsfXusUAAn8imhc44mI0mz7HwH0Sy/Z/BO3LO7j/in1yjIIvz4WtXx4GHdXVGYkYtNjfd0dYTUnIgShKoHr/ErpPb6treMTZTYX5clMBk3nroDTnvy7q27p8As6uNrSQg76IQDeIMMgg9Ovqg20UGsbO7M+L6fVdYWN6DMkjpRdFH155+bBOD2m7fuIvHN/j13KN3F7tc58zoQfWx2V8qZ2HjXHljZun0veoQECKN86Z9EMG1c3jHKCZlqemok6rkDl0SldzgI5qPIHG4ALrzfs5N1XyFfpjKE9zUS8TKzAb4x77z97LC+L/qsKN6vx15zaNq3MGBlMFK51BzGGa0stTHslQfwjKZuvtgeI+qIyrYohpYzGS2kCWlxRGMq1RHQf5Jtv+aecYTfZ3T5Gv2ui2CGVcQiOO4mha2WtgBsXXU6VXOt2llXSZV/r9A3YnGvZOHoVrM9K8tGTox7uqI+HNQ2byzglC6ZLBwUPbypvXXe2WwyebAdSgeytDDZIa7P3nOs8yyqLLU/ZoKG5Nl55gW9RhVFfmsc+jmV8OiVCSZQjjAmELs/jJhF4fe1YxBCpE43EVvFaXbqp1FhhbkdLgUaLMdu4yRiFbsKXA9Cadc23P1dMoFJeb3e0a21M3Sv13HqaO78Me+E="
     },
     "linux-amd64": {
-      "version": "1.0.124",
-      "build": "20261231180636",
+      "version": "1.0.125",
+      "build": "20261231183501",
       "platform": "linux-amd64",
-      "size": 11531731,
-      "sha256": "f318c0990af653a3498106dd6afcde539f8a5415142a7fdcfb49076faa28b330",
-      "signature": "mxvW1r9JxicJNHYRQd5+1ytKbCVYcuaJoDfcv0Uj25odD94ttSMmOcXV6EKxrZ0b2NE19K5Sr5qnL35LD1eITzy6dIAadKqei/F1XZumHP0LDGZIh2PPwjxcpcuOukA0zToQOxsKdsDP7EzuoJrNJLqyDMUxiCcKefUnpafIMz0wEp60YuuEb9aI0m8ScjXpEoHd1HhmzmJ8pHTmFa/TV8Yb6dnzK4Lz9bFUnOZrd8ZaAGfLLDBWfhMaXMOsWNWcWZqSazBXTz6OwArp+LhPGDBCOIT0JAwQT+UPl8hR07JyideufHvLDMPpVhx5228vbB812DyW6GfVaK1nvilraM4kokxOYBLbH7ce/c+YOTTPaerRVdFuE51EErVDHikTDLlDmxSJpNYi00ag9CH2zbq88SDUN5CeIaYKm3gIWLy6w+NGJSpS3Ba3WHS4bFiIEVtwE0LCQx0IJhWeBhfwRGmU9xfgOdTA7RLbIDsV181BelXrDESVWz1epouO91PV4vjW0ZsUuoefx9sCRYlN5eV7C68VOaimvpHNQDuOwUkxrP3dmOh7J07M+V3WLLXlJxc/KYwBI2shta4lT6WX8lFWGlonFw4Vxf1isalRH8HXqNC5P3WrRzUBBjbnReTehJOY8HoPHuJTJ6cbWBryJBt4Lfr6AU15/7+TWWILthQ="
+      "size": 11538641,
+      "sha256": "dd99ad5987afb224635a8a8ac471327b439addc0753da274496a79b4767d3a03",
+      "signature": "F/MLeS5lNoWQoplcoVivA70auoeoJSIbNzhOykAOqa2/NG3JRkCOAyZxy8IwKngvzlmUSBQwYD3ierbSUURHi8xDoCm1kDWzl995Gyi7HllnzRWC+BH/tsuLAIpCqZGaLN6+sQ0OeL7f5roz9A8hyBazrHXdNfoBETcI5bWppcCcQ3h81IADxR7A9bJ+yWZFbw+43o7u+2WUGnjhWGKyLt4FCM5L8QV77TAbfcTqcyfdtfTecnxzsPR2RVa4Ole1CYhCKhklhraP/NKXzX8h5koBW+pmJlppcYR7iiqlrF1ENOkOAIcaTv5siqO8MkoVT3/JCS00Nz6Ygfsyzb5idAv+MjgLfsTEQKphTfZzaOoyGVvyYjQJu6bxBJscSQ2zTPqLWm8kvQ8LpUYVaeopVyuV3aanGhWuP9e7qqvfjB/Wc9ZlGnJ1VKoR+QocXsbza7Al4/jWyVk9cKs2JY2aCuyfqgSr6iDCgSWsTh5zqDeMXuXToSH1wuFdUzv6FInbAPpuMtcCJJn8qPD704EtO3Av7pniM68fqV+d4U9zMuae3Gh3EuqdqNEg1h3+PfoE4x3rgQtfsLwmDY6bMcouapqHEB+cUJWcC24lqCUWlnEFXCT2EE24YnSwK2aZlv12pnDA3Aon8eSSULTXFhFOiN5z3bA6pkxrQcPVLEPY62c="
     },
     "linux-python": {
-      "version": "1.0.124",
-      "build": "20261231180636",
+      "version": "1.0.125",
+      "build": "20261231183501",
       "platform": "linux-python",
-      "size": 425017,
-      "sha256": "7b2a592a4137e0e3f2c855a0c1bbc711f84ffde95e0f6e27a6a68776ba76c9cb",
-      "signature": "Z0vUi8cbWJmDODBP4c/dg2Ebx1xf+K2186Ar2M8SsGR1Z0LDdlgy1YbFdAWp0ehgFevVsg+p9HIKI3c3D7IrqcYoD7B0a5CvyuCF6kaQH0Y/XaiF8+RoJooZthBMnQBpBAOujhLiy6T8VWIUSfFXqZYnuJocTc8wAC8+wJndiub9UDiP+UkQH4I3uxp027MpW+jHAfZhRE+iUL9tMwDCjZxrqqhrP8icM9j+WEmXpo9npGzyesnWHBptlgkeoDJy74XyvDwDD9Q6wrLhZ/gP3llLRKExc+ps4TqSS9qze4GUvPI1KbOoV9D5+RJlYuCCXi+uZQKVuorna3mXCAGvQN5AEapLjT+qSVdaM2CiC0L1VpiH4sSBooaOn3f8j0H9c4uPMRI0wrRizxyp7LkLsluM2wly+kpA+YxaO6bAgPLH23sH1uIGzwyiRInrpK90amVXdlP1KDrqYXG0To7RHib2Mb5xdRCCunNECvvHTjHo5W+SnRJyrDNikmtUSyG8UovYePywyawinXKbcw0FVVRsmpk6YyrO3F1S14IXCPLYgGp0hQTjvma/IynE2e5xUUx05oeCM+tDhG8vQa5GLIBsSn88LrJzuPY2uJMLgHQgLuwFaLQ2AEzu2OiUtpbH9/raKyulOQS1Oe28681hWL9zpe1yJSFTO9s/hOrYyF0="
+      "size": 429675,
+      "sha256": "20c89aef846ac90d65fb28174afc92d1b9268de60109e3abfd0c86066f6ff657",
+      "signature": "Tt2CKfRk0OupKi6SVFXq/p3s9Igj8ii0tLrzxKdPeDbUsCfzvmzlWZBObiR5CpfgSiOaEsMYfYQj5OnhTG6TohvYknyvfzPxQDx7hWf0h68YmC/Rc2XJ+WzC3ygPI8roITgmNa53As2jz/wO/Xaf0lEoqLI03n7FcO6388mC4qujnITW8nkpuNJu/H8n6xcQij3tpnI5zV8zFOkG4kL2v2ORbPmf9LoykSkyoJpTPLgImUHXxV/oLczGY5KE30TBjuSihk9ndV3P/Zk9PbkJPY30HZcmUwv0Sji4gsPeY+CXjg0+KVLesotZclxU9Or+aYzeK1CYX7pQiS77uo2+Pc+y5WhxMz5qTf3pkniaHrB2dYIBrhEIJuJ7J43GEjhmjNN95xdL1eiZu0Ra2RX/C+7Sf15owRkDrmdW96wpzHtAPITLni7KQ8TtbiU7LkgVh9mhrQ6BXNEDqhnHOs5RDJb5Bqm+TVJMAEiTlEjQWRco7PfNPom8d/0lT2Lj6y/3sC7nJ/qSP5V2en5H6Tupn35+SM2gnWsdXZJRjKYRiCjnIfQ0DyWxnSRroI77OrycQIr76a2wsC8zKrQFIzLB6kjE5hOuGZ/lopbn7rjxCmiSDUgAuVWJGYZXYxlhwIMIOX2pTm83sRvoe31ny0H76BFzVKomD+TkUHt/UatCreU="
     }
   }
 }
