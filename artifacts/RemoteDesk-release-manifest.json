@@ -1,15 +1,15 @@
 {
-  "generatedAtUtc": "2026-12-31T23:38:11.304833+08:00",
-  "buildStamp": "20261231152904",
+  "generatedAtUtc": "2027-01-01T00:37:41.6858274+08:00",
+  "buildStamp": "20261231162840",
   "scope": "Windows host/viewer; Android; Linux host/viewer package",
   "androidReleaseRequested": true,
-  "sourceRevision": "efea3d29ada077e93ee8afb49baefb72b776a9dc",
+  "sourceRevision": "5007c58686aa5e0cac265591abdc1446cf254168",
   "sourceDirty": false,
   "internalCandidate": false,
   "sourceFingerprintVersion": 1,
   "sourceFingerprintAlgorithm": "SHA256",
-  "sourceFingerprint": "4e33fe85877b205101d69b85cc7c5c0075806105fb3be8702f928dc3804c8b60",
-  "sourceFileCount": 1202,
+  "sourceFingerprint": "4f7c73328f966d8db016e6d7f09734ce301820b15b17f13f61d5db9d6b19f859",
+  "sourceFileCount": 1205,
   "toolchain": {
     "dotnetSdk": "8.0.428",
     "gradle": "8.11.1",
@@ -28,8 +28,8 @@
   },
   "windowsSshProxy": {
     "resourceName": "RemoteDesk.SshProxy.exe",
-    "sha256": "57c8defb06562d1665ac7aa6530855b627233ed7b937acb0d12d4325e16b2418",
-    "length": 59734086,
+    "sha256": "92027af0286d929c6841c58783e6e43d2560f6a6e9e0cfa71cc7ba68469f9cbf",
+    "length": 59735228,
     "executionLevel": "asInvoker",
     "authenticode": {
       "status": "NotSigned",
@@ -44,80 +44,80 @@
   "artifacts": [
     {
       "name": "RemoteDesk.exe",
-      "path": "artifacts\\release-1.0.121\\RemoteDesk-win-x64\\RemoteDesk.exe",
-      "length": 152296593,
-      "sha256": "0c9c5d5e05b698cdeca11b9919b178bb344ee72d4f1cd872ad5efecedfe80ab2",
-      "lastWriteTimeUtc": "2026-12-31T15:37:19.0153158Z"
+      "path": "artifacts\\release-1.0.122\\RemoteDesk-win-x64\\RemoteDesk.exe",
+      "length": 152296594,
+      "sha256": "0ee266154eba991320b5e560423c14e921d8e516fa7f52499f305d01aceb9efb",
+      "lastWriteTimeUtc": "2026-12-31T16:36:51.694535Z"
     },
     {
       "name": "RemoteDesk-win-x64.zip",
-      "path": "artifacts\\release-1.0.121\\RemoteDesk-win-x64.zip",
-      "length": 139451111,
-      "sha256": "1c0533860ba84e9295cbfdaf68f0803bcdad873cbaea28fdcf40cf01616cb85c",
-      "lastWriteTimeUtc": "2026-12-31T15:37:23.6527136Z"
+      "path": "artifacts\\release-1.0.122\\RemoteDesk-win-x64.zip",
+      "length": 139450825,
+      "sha256": "f2b22a3b01d5bb8783b4ced0848266ccc1a4ea3ae34483dcde1739e7210bcf88",
+      "lastWriteTimeUtc": "2026-12-31T16:36:56.2356852Z"
     },
     {
       "name": "RemoteDesk-linux-host.zip",
-      "path": "artifacts\\release-1.0.121\\RemoteDesk-linux-host.zip",
-      "length": 11992625,
-      "sha256": "231ac4a88392aeda35e2751902dd0ac7426f2e198c47f422a30c795898a1eb47",
-      "lastWriteTimeUtc": "2026-12-31T15:37:45.5599728Z"
+      "path": "artifacts\\release-1.0.122\\RemoteDesk-linux-host.zip",
+      "length": 11993651,
+      "sha256": "eb9209b2b938fec8635d139dfeb1f1b61c996e48437c6361935b9e7829b597c6",
+      "lastWriteTimeUtc": "2026-12-31T16:37:16.7375353Z"
     },
     {
       "name": "RemoteDesk-linux-host.tar.gz",
-      "path": "artifacts\\release-1.0.121\\RemoteDesk-linux-host.tar.gz",
-      "length": 11528781,
-      "sha256": "225dfa27a8a56f960f492a7763dd0af8ca25c70f7a327454427eb1593feaa5d2",
-      "lastWriteTimeUtc": "2026-12-31T15:37:52.2175884Z"
+      "path": "artifacts\\release-1.0.122\\RemoteDesk-linux-host.tar.gz",
+      "length": 11528768,
+      "sha256": "5677d669b38526d9e220a714e2caf8a0280687a4e7c7c885f6a9930873eb8874",
+      "lastWriteTimeUtc": "2026-12-31T16:37:23.1117124Z"
     },
     {
-      "name": "remotedesk-linux-host_1.0.121_amd64.deb",
-      "path": "artifacts\\release-1.0.121\\remotedesk-linux-host_1.0.121_amd64.deb",
-      "length": 6726834,
-      "sha256": "1900a2d4d104e3e0f822740d656963e93f0a9fde164d1d00eef28ee435e1e310",
-      "lastWriteTimeUtc": "2026-12-31T15:38:07.3708525Z"
+      "name": "remotedesk-linux-host_1.0.122_amd64.deb",
+      "path": "artifacts\\release-1.0.122\\remotedesk-linux-host_1.0.122_amd64.deb",
+      "length": 6726470,
+      "sha256": "9e4cf1870c12b19802d39a1eb9b53d6bec1ec0df80f6b3cc87b38b7dec298270",
+      "lastWriteTimeUtc": "2026-12-31T16:37:37.8628464Z"
     },
     {
       "name": "RemoteDesk-android-release.apk",
-      "path": "artifacts\\release-1.0.121\\RemoteDesk-android-release.apk",
-      "length": 3119874,
-      "sha256": "672cd8ab4691202206ca06b61b18891607c63e2ffb725b96cb1a84d430eb7275",
-      "lastWriteTimeUtc": "2026-12-31T15:35:09.3166634Z"
+      "path": "artifacts\\release-1.0.122\\RemoteDesk-android-release.apk",
+      "length": 3126258,
+      "sha256": "ec14df4279c5736a6f3df9647054100921cfe49dc6bc0278ef96aafbe02fcfa5",
+      "lastWriteTimeUtc": "2026-12-31T16:34:46.1038647Z"
     },
     {
       "name": "RemoteDesk-linux-system-python.tar.gz",
-      "path": "artifacts\\release-1.0.121\\RemoteDesk-linux-system-python.tar.gz",
-      "length": 420820,
-      "sha256": "58748064eeed76a263b3363814d2e81cd7ba70603274f83d91207a626e0f66c8",
-      "lastWriteTimeUtc": "2026-12-31T15:38:13.2919243Z"
+      "path": "artifacts\\release-1.0.122\\RemoteDesk-linux-system-python.tar.gz",
+      "length": 421587,
+      "sha256": "00cc889397b53b6ab6bc170d7d23b1cb52297c743209955e5d342696446708ee",
+      "lastWriteTimeUtc": "2026-12-31T16:37:43.6193054Z"
     }
   ],
-  "version": "1.0.121",
+  "version": "1.0.122",
   "distribution": [
     {
       "path": "release/RemoteDesk-Android.apk",
-      "length": 3119874,
-      "sha256": "672cd8ab4691202206ca06b61b18891607c63e2ffb725b96cb1a84d430eb7275"
+      "length": 3126258,
+      "sha256": "ec14df4279c5736a6f3df9647054100921cfe49dc6bc0278ef96aafbe02fcfa5"
     },
     {
       "path": "release/RemoteDesk-linux-amd64.tar.gz",
-      "length": 11528781,
-      "sha256": "225dfa27a8a56f960f492a7763dd0af8ca25c70f7a327454427eb1593feaa5d2"
+      "length": 11528768,
+      "sha256": "5677d669b38526d9e220a714e2caf8a0280687a4e7c7c885f6a9930873eb8874"
     },
     {
       "path": "release/RemoteDesk-linux-system-python.tar.gz",
-      "length": 420820,
-      "sha256": "58748064eeed76a263b3363814d2e81cd7ba70603274f83d91207a626e0f66c8"
+      "length": 421587,
+      "sha256": "00cc889397b53b6ab6bc170d7d23b1cb52297c743209955e5d342696446708ee"
     },
     {
       "path": "release/RemoteDesk-linux-amd64.deb",
-      "length": 6726834,
-      "sha256": "1900a2d4d104e3e0f822740d656963e93f0a9fde164d1d00eef28ee435e1e310"
+      "length": 6726470,
+      "sha256": "9e4cf1870c12b19802d39a1eb9b53d6bec1ec0df80f6b3cc87b38b7dec298270"
     },
     {
       "path": "release/windows-x64/RemoteDesk.exe",
-      "length": 152296593,
-      "sha256": "0c9c5d5e05b698cdeca11b9919b178bb344ee72d4f1cd872ad5efecedfe80ab2"
+      "length": 152296594,
+      "sha256": "0ee266154eba991320b5e560423c14e921d8e516fa7f52499f305d01aceb9efb"
     },
     {
       "path": "release/windows-x64/DOTNET-RUNTIME-LICENSE.TXT",
